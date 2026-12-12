@@ -111,8 +111,21 @@ func runRetainedMutationSSH(ctx context.Context, role string, args []string, std
 
 // runRetainedReadOnlySSH is the adapter for retainedRemote's non-mutating reads.
 // Mutation paths have separate rules that require proof a command could not start.
+func retainedReadOnlyPolicy(role string) operatorssh.Policy {
+	policy := operatorssh.DefaultPolicy
+	if role == "database" {
+		// A stalled jump-host banner can consume a whole attempt. Give the
+		// read-only preservation gates time to survive a burst of such stalls
+		// during VPN downtime without rerunning the replacement.
+		policy.ReadonlyAttempts = 6
+		policy.ReadonlyTotalTimeoutSeconds = 390
+		policy.ReadonlyBackoffSeconds = []int{1, 3, 5, 10, 20}
+	}
+	return policy
+}
+
 func runRetainedReadOnlySSH(ctx context.Context, role string, args []string, stdin []byte, log func(string)) ([]byte, error) {
-	executor := operatorssh.Executor{Policy: operatorssh.DefaultPolicy, Runner: replacementSSHRunner()}
+	executor := operatorssh.Executor{Policy: retainedReadOnlyPolicy(role), Runner: replacementSSHRunner()}
 	if log != nil {
 		executor.Log = func(role string, attempt, max, rc int, kind, reason string, elapsed time.Duration) {
 			log(
