@@ -228,7 +228,7 @@ test-replacement-ssh:
 # every configured non-DB host while preserving the PostgreSQL primary.
 .PHONY: deploy deploy-build test-manual-deploy
 deploy:
-	python3 scripts/manual-deploy.py $(if $(INSTALL_CONFIG),--config "$(INSTALL_CONFIG)",)
+	python3 scripts/manual-deploy.py $(if $(INSTALL_CONFIG),--config "$(INSTALL_CONFIG)",) $(if $(filter 1,$(RECOVER_VPN_WITHOUT_HAPP_PING)),--recover-vpn-without-happ-ping,)
 
 deploy-build:
 	python3 scripts/manual-deploy.py --build-only
