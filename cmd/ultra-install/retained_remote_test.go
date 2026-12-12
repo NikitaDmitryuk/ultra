@@ -93,3 +93,15 @@ func TestRetainedSSHUsesSharedPolicyProfiles(t *testing.T) {
 		t.Fatalf("mutate proxy did not carry profile: %s", proxy)
 	}
 }
+
+func TestPrimaryReadOnlyProbesTolerateSSHStallBursts(t *testing.T) {
+	primary := retainedReadOnlyPolicy("database")
+	if primary.ReadonlyAttempts <= operatorssh.DefaultPolicy.ReadonlyAttempts ||
+		primary.ReadonlyTotalTimeoutSeconds <= operatorssh.DefaultPolicy.ReadonlyTotalTimeoutSeconds ||
+		len(primary.ReadonlyBackoffSeconds) != primary.ReadonlyAttempts-1 {
+		t.Fatal("primary probe retries must have a bounded budget and backoff")
+	}
+	if bridge := retainedReadOnlyPolicy("bridge"); bridge.ReadonlyAttempts != operatorssh.DefaultPolicy.ReadonlyAttempts {
+		t.Fatal("direct SSH probe budget changed")
+	}
+}
