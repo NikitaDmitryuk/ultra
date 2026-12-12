@@ -74,6 +74,18 @@ class ManualReplacement(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             D.main()
 
+    def test_vpn_recovery_disables_happ_ping_and_preserves_operator_config(self):
+        original = self.original + b'HAPP_EXIT_PING_ENABLE=true\nEXIT_PING_ENABLE=true\n'
+        self.config.write_bytes(original)
+        self.run_main(['--recover-vpn-without-happ-ping'])
+        candidate = self.config.read_bytes()
+        self.assertIn(b'\nHAPP_EXIT_PING_ENABLE=false\n', candidate)
+        self.assertIn(b'\nEXIT_PING_ENABLE=false\n', candidate)
+        saved = self.manual_root / ('happ-ping-before-recovery-' + hashlib.sha256(original).hexdigest() + '.config')
+        self.assertEqual(saved.read_bytes(), original)
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.last_deployed.read_bytes(), candidate)
+
     def test_replacement_output_is_private_and_preserves_exit_status(self):
         for returncode in (0, 17):
             with self.subTest(returncode=returncode):
