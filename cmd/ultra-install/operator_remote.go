@@ -23,20 +23,8 @@ func quoteRetainedArgs(args []string) []string {
 
 func retainedSSH(p *installplan.InstallPlan, address, key string, proxy, destination bool, profiles ...string) []string {
 	profile := "probe"
-	policy := operatorssh.DefaultPolicy
-	if len(profiles) > 0 {
-		switch profiles[0] {
-		case "mutate":
-			profile = "mutate"
-		case "jump-probe":
-			policy.ProbeConnectTimeoutSeconds = policy.MutateConnectTimeoutSeconds
-		}
-	}
-	if proxy {
-		// The outer SSH handshake budget includes the bastion handshake.
-		budget := policy.ProbeConnectTimeoutSeconds + policy.MutateConnectTimeoutSeconds
-		policy.ProbeConnectTimeoutSeconds = budget
-		policy.MutateConnectTimeoutSeconds = budget
+	if len(profiles) > 0 && profiles[0] == "mutate" {
+		profile = "mutate"
 	}
 	args := []string{
 		"ssh", "-F", "/dev/null", "-T",
@@ -46,7 +34,7 @@ func retainedSSH(p *installplan.InstallPlan, address, key string, proxy, destina
 		"-o", "ControlPath=none",
 		"-o", "GlobalKnownHostsFile=/dev/null",
 	}
-	args = append(args, policy.Options(profile)...)
+	args = append(args, operatorssh.DefaultPolicy.Options(profile)...)
 	args = append(args, "-o", "UserKnownHostsFile="+p.Automation.KnownHostsFile, "-i", key)
 	if proxy {
 		args = append(args, "-o", "ProxyCommand="+retainedProxyCommand(p, profile))
@@ -58,7 +46,7 @@ func retainedSSH(p *installplan.InstallPlan, address, key string, proxy, destina
 }
 
 func retainedProxyCommand(p *installplan.InstallPlan, profiles ...string) string {
-	profile := "jump-probe"
+	profile := "probe"
 	if len(profiles) > 0 && profiles[0] == "mutate" {
 		profile = "mutate"
 	}
@@ -113,7 +101,7 @@ func retainedRemoteOperation(
 	}
 	run := runRetainedReadOnlySSH
 	if mutate {
-		run = runRetainedMutationBeforeBannerRetry
+		run = runRetainedMutationSSH
 	}
 	out, err := run(ctx, role, args, []byte(program), func(line string) { fmt.Fprintln(os.Stderr, line) })
 	if err != nil {

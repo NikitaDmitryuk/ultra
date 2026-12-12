@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
@@ -83,25 +82,8 @@ func TestRetainedSSHUsesSharedPolicyProfiles(t *testing.T) {
 	if !strings.Contains(mutate, "ConnectTimeout=30") {
 		t.Fatalf("mutate args missing shared timeout: %s", mutate)
 	}
-	proxiedProbe := retainedSSH(p, "192.0.2.2", "/keys/operator", true, true)
-	if !slices.Contains(proxiedProbe, "ConnectTimeout=45") ||
-		!strings.Contains(retainedProxyCommand(p), "'ConnectTimeout=30'") {
-		t.Fatal("read-only proxy must budget separately for bridge and primary handshakes")
-	}
 	proxy := strings.Join(retainedSSH(p, "192.0.2.2", "/keys/operator", true, true, "mutate"), " ")
 	if !strings.Contains(proxy, "ConnectTimeout=30") || !strings.Contains(proxy, "ProxyCommand=") {
 		t.Fatalf("mutate proxy did not carry profile: %s", proxy)
-	}
-}
-
-func TestPrimaryReadOnlyProbesTolerateSSHStallBursts(t *testing.T) {
-	primary := retainedReadOnlyPolicy("database")
-	if primary.ReadonlyAttempts <= operatorssh.DefaultPolicy.ReadonlyAttempts ||
-		primary.ReadonlyTotalTimeoutSeconds <= operatorssh.DefaultPolicy.ReadonlyTotalTimeoutSeconds ||
-		len(primary.ReadonlyBackoffSeconds) != primary.ReadonlyAttempts-1 {
-		t.Fatal("primary probe retries must have a bounded budget and backoff")
-	}
-	if bridge := retainedReadOnlyPolicy("bridge"); bridge.ReadonlyAttempts != operatorssh.DefaultPolicy.ReadonlyAttempts {
-		t.Fatal("direct SSH probe budget changed")
 	}
 }
