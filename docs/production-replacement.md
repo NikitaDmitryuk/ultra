@@ -61,6 +61,11 @@ execution namespace. Повреждённый fence, running или отсутс
 может быть автоматически оставлена как evidence: её неизменяемый request должен
 описывать только текущие и явно сохранённые предыдущие цели с pinned root transport,
 а `primary-before.json` именно её workspace — ту же identity primary.
+При закрытии подтверждённой failed generation сгенерированный Python-кэш рядом
+с исходниками может остаться в архиве. Пропускаются только обычные файлы
+`__pycache__/*.cpython-*.pyc` с соответствующим исходником и безопасными правами.
+Хеш исходного комплекта и все остальные проверки retirement обязательны.
+Проверка допуска к исполнению по-прежнему учитывает весь комплект.
 
 Перед остановкой приложений replacement проверяет SSH primary и всего non-DB парка:
 глобальный pre-authentication deadline `LoginGraceTime 30` и root SSH liveness: `ClientAliveInterval 10`, `ClientAliveCountMax 2`.
@@ -78,6 +83,10 @@ pidfd, независимо от ExecReload unit. Активация обяза�
 Primary получает ту же SSH policy отдельно и никогда не включается в destructive inventory.
 LoginGraceTime ограничивает время аутентификации всех пользователей; это не idle timeout
 для уже аутентифицированных клиентов. Receipt version 2 связывает policy с ролью хоста.
+
+Read-only SSH к primary через bridge отводит до 30 секунд на handshake
+с bridge и ещё до 15 секунд на handshake с primary. Общий лимит попытки и
+число автоматических повторов остаются ограничены общей SSH policy.
 
 До первого app fencing выполняется SSH-only census всего non-DB парка и primary;
 эта ранняя проверка допускает работающие app workers и транзакции VPN.
