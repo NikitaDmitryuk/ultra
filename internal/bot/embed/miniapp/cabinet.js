@@ -44,6 +44,11 @@ async function api(path, method = "GET", body) {
     },
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: "no-store",
+    signal: globalThis.AbortSignal?.timeout?.(25000),
+  }).catch((error) => {
+    if (error.name === "TimeoutError")
+      throw new Error(method === "GET" ? "Сервер долго отвечает. Повторите загрузку." : "Ответ сервера не получен. Обновите экран, чтобы проверить результат.");
+    throw error;
   });
   if (!r.ok) {
     const e = new Error(
@@ -105,8 +110,16 @@ function confirm(title, text, label, action) {
     `<h2>${esc(title)}</h2><p>${esc(text)}</p><button id="confirm-action" class="btn danger">${esc(label)}</button>`,
   );
   button("confirm-action", async () => {
-    dialog.close();
-    await action();
+    const control = document.getElementById("confirm-action");
+    control.textContent = "Отправляем…";
+    document.getElementById("dialog-error").hidden = true;
+    try {
+      await action();
+      if (dialog.open && document.getElementById("confirm-action") === control)
+        dialog.close();
+    } finally {
+      control.textContent = label;
+    }
   });
 }
 async function copy(text) {
@@ -407,16 +420,17 @@ function person(m) {
   window.scrollTo?.(0, 0);
   currentPerson = m.telegram_id;
   clearTimeout(refreshTimer);
-  app.innerHTML = `<button class="back-link" id="back-people">← Люди</button><div class="person-heading"><h1>${esc(m.name)}</h1><small>ID ${m.telegram_id} · ${esc(groupLabel(m).split(" · проверка")[0])}</small></div><div class="row wrap person-status">${status(m)}<small>${esc(usage(m))}</small></div><section id="person-traffic" aria-live="polite">Загружаем статистику…</section><div class="card person-controls"><h2>Управление доступом</h2><button class="btn ${m.active ? "danger" : ""}" id="toggle-access">${m.active ? "Отключить" : "Включить"} доступ</button><button class="btn secondary" id="reset-access">Сбросить на всех устройствах</button></div>`;
+  app.innerHTML = `<button class="back-link" id="back-people">← Люди</button><div class="person-heading"><h1>${esc(m.name)}</h1><small>ID ${m.telegram_id} · ${esc(groupLabel(m).split(" · проверка")[0])}</small></div><div class="row wrap person-status">${status(m)}<small>${esc(usage(m))}</small></div><section id="person-traffic" aria-live="polite">Загружаем статистику…</section><div class="card person-controls"><h2>Управление доступом</h2><button class="btn ${m.active ? "danger" : ""}" id="toggle-access" ${m.pending ? "disabled" : ""}>${m.active ? "Отключить" : "Включить"} доступ</button><button class="btn secondary" id="reset-access" ${m.pending || !m.active ? "disabled" : ""}>Аварийно перевыпустить подписку</button></div>`;
   loadPersonTraffic(m.telegram_id);
   button("back-people", people);
   async function act(action) {
+    const version = viewVersion;
     const updated = await api(`/api/members/${m.telegram_id}/action`, "POST", {
       action,
       expected_uuid: m.uuid,
     });
     subscription = null;
-    person(updated);
+    if (version === viewVersion) person(updated);
   }
   button("toggle-access", () =>
     confirm(
@@ -430,9 +444,9 @@ function person(m) {
   );
   button("reset-access", () =>
     confirm(
-      "Сбросить доступ на всех устройствах?",
-      "Старые конфиги и подписка перестанут работать. Пользователю потребуется заново импортировать подписку.",
-      "Сбросить доступ",
+      "Аварийно перевыпустить подписку?",
+      "Старая ссылка будет отозвана. Xray отключит доступ по скачанным профилям после применения. Новая ссылка появится в «Мой VPN» пользователя.",
+      "Перевыпустить и отозвать доступ",
       () => act("reset"),
     ),
   );
@@ -441,10 +455,9 @@ function person(m) {
     const poll = async () => {
       if (version !== viewVersion || currentPerson !== m.telegram_id) return;
       try {
-        const members = await api("/api/members");
+        const updated = await api(`/api/members/${m.telegram_id}`);
         if (version !== viewVersion || currentPerson !== m.telegram_id) return;
-        const updated = members.find((member) => member.telegram_id === m.telegram_id);
-        if (updated) {
+        if (!updated.pending) {
           person(updated);
           return;
         }

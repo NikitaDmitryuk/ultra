@@ -193,6 +193,10 @@
       preferred = body.exit_id;
       value = {};
     } else if (path === "/api/members") value = people;
+    else if (/^\/api\/members\/\d+$/.test(path)) {
+      value = people.find((p) => String(p.telegram_id) === path.split("/")[3]);
+      if (!value) status = 404;
+    }
     else if (/^\/api\/members\/\d+\/action$/.test(path)) {
       const person = people.find(
         (p) => String(p.telegram_id) === path.split("/")[3],
@@ -274,6 +278,10 @@
           },
         ],
       };
+    else if (path.startsWith("/api/users/") && path.split("?")[0].endsWith("/subscription/reissue"))
+      value = options.method === "POST"
+        ? { uuid: "demo-reissued" }
+        : { pending: false, url: "https://example.invalid/sub/" + "B".repeat(43) };
     else if (path.startsWith("/api/users/") && path.endsWith("/subscription"))
       value = { url: "https://example.invalid/sub/" + "A".repeat(43) };
     else if (path.startsWith("/api/users/") && path.includes("/traffic?month="))

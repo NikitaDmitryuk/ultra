@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	"github.com/jackc/pgx/v5"
 	"github.com/xtls/xray-core/common/uuid"
@@ -279,10 +280,21 @@ func (r *MemberRepo) Snapshot(ctx context.Context) (map[string]int64, error) {
 	}
 	return out, nil
 }
-func (r *MemberRepo) Acknowledge(ctx context.Context, snapshot map[string]int64) error {
-	for id, revision := range snapshot {
-		if e := r.db.orm.WithContext(ctx).Table("users").Where("uuid = ? AND member_revision = ?", id, revision).Update("member_pending", false).Error; e != nil {
-			return e
+
+// Acknowledge clears only revisions present in the committed runtime input.
+func (r *MemberRepo) Acknowledge(ctx context.Context, snapshot map[string]int64, applied []auth.User) error {
+	if len(snapshot) == 0 {
+		return nil
+	}
+	for _, user := range applied {
+		revision, pending := snapshot[user.UUID]
+		if !pending {
+			continue
+		}
+		if err := r.db.orm.WithContext(ctx).Table("users").
+			Where("uuid = ? AND member_revision = ? AND is_active = ?", user.UUID, revision, user.IsActive).
+			Update("member_pending", false).Error; err != nil {
+			return err
 		}
 	}
 	return nil
@@ -318,28 +330,37 @@ func (r *MemberRepo) SetActive(ctx context.Context, id, actor int64, active bool
 
 // ExpectedUUID makes an uncertain reset retry safe: an already replaced UUID is not rotated again.
 func (r *MemberRepo) Reset(ctx context.Context, id, actor int64, expected string) error {
+	_, err := r.ResetSubscription(ctx, id, actor, expected)
+	return err
+}
+
+func (r *MemberRepo) ResetSubscription(ctx context.Context, id, actor int64, expected string) (string, error) {
 	if expected == "" {
-		return ErrEnrollmentDenied
+		return "", ErrEnrollmentDenied
 	}
 	tx, e := r.db.Pool.Begin(ctx)
 	if e != nil {
-		return e
+		return "", e
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 	if _, e = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, id); e != nil {
-		return e
+		return "", e
 	}
 	if _, e = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(817365007)`); e != nil {
-		return e
+		return "", e
 	}
 	var current string
 	e = tx.QueryRow(ctx, `SELECT uuid::text FROM users WHERE telegram_id=$1 AND enrollment_source IS NOT NULL FOR UPDATE`, id).
 		Scan(&current)
 	if e != nil {
-		return e
+		return "", e
 	}
 	if current != expected {
-		return tx.Commit(ctx)
+		return "", tx.Commit(ctx)
+	}
+	digest, e := subscriptionDigestTx(ctx, tx, current)
+	if e != nil {
+		return "", e
 	}
 	nextID := uuid.New()
 	next := nextID.String()
@@ -348,12 +369,16 @@ func (r *MemberRepo) Reset(ctx context.Context, id, actor int64, expected string
 			return WithPersonalNotificationSuppressed(ctx)
 		}
 		return ctx
-	}(), tx, current, next); e != nil {
-		return e
+	}(), tx, current, next, false); e != nil {
+		return "", e
 	}
 	_, e = tx.Exec(ctx, `INSERT INTO vpn_member_audit(actor,member_id,action) VALUES($1,$2,'reset')`, actor, id)
 	if e != nil {
-		return e
+		return "", e
 	}
-	return tx.Commit(ctx)
+	return digest, tx.Commit(ctx)
+}
+
+func (r *MemberRepo) ReissueManualSubscription(ctx context.Context, id string) (string, string, error) {
+	return NewUserRepo(r.db, r.Subscriptions).ReissueManualSubscription(ctx, id)
 }

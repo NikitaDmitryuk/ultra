@@ -193,6 +193,12 @@ func (c *subscriptionCache) setBotUsername(username string) error {
 	}
 	return nil
 }
+func (b *Bot) invalidateRevokedSubscription(digest string) {
+	if b.subscriptionCache != nil && len(digest) == sha256.Size*2 {
+		b.subscriptionCache.invalidate(digest)
+	}
+}
+
 func (c *subscriptionCache) invalidate(digest string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

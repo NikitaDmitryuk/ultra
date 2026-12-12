@@ -71,9 +71,15 @@ func (m *DBManager) Refresh(ctx context.Context) error { return m.refresh(ctx) }
 
 // refresh reloads the full user list from the DB into the in-memory cache.
 func (m *DBManager) refresh(ctx context.Context) error {
+	_, err := m.RefreshSnapshot(ctx)
+	return err
+}
+
+// RefreshSnapshot returns the same users loaded into the cache by this call.
+func (m *DBManager) RefreshSnapshot(ctx context.Context) ([]User, error) {
 	users, err := m.repo.ListAll(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	byID := make(map[string]User, len(users))
 	active := make([]User, 0, len(users))
@@ -91,7 +97,7 @@ func (m *DBManager) refresh(ctx context.Context) error {
 	m.cacheActive = active
 	m.byID = byID
 	m.mu.Unlock()
-	return nil
+	return users, nil
 }
 
 func (m *DBManager) notify() error {
