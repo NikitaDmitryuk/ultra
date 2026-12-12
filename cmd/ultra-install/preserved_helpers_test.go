@@ -143,7 +143,7 @@ func TestRetainedProxyCommandPreservesPinnedArgv(t *testing.T) {
 	if err = json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	want := retainedSSH(p, p.Bridge.SSHHost, p.BridgeSSHIdentity(), false, false, "jump-probe")
+	want := retainedSSH(p, p.Bridge.SSHHost, p.BridgeSSHIdentity(), false, false)
 	want = append(want, "-W", "%h:%p", "root@192.0.2.1")
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatal("proxy tokenization changed pinned argv")
