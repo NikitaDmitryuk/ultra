@@ -233,7 +233,7 @@ printf '{"verified":true,"version":2,"role":"%s","global_pre_auth":true,"login_g
 	}
 }
 
-func TestSSHPreparationRetriesOnlyBeforeServerBanner(t *testing.T) {
+func TestRetainedMutationRetriesOnlyBeforeServerBanner(t *testing.T) {
 	for _, authenticated := range []bool{false, true} {
 		dir := t.TempDir()
 		count := filepath.Join(dir, "calls")
@@ -256,7 +256,7 @@ printf 'receipt'
 		if err := os.WriteFile(ssh, []byte(program), 0700); err != nil {
 			t.Fatal(err)
 		}
-		output, err := runReplacementSSHPreparation(context.Background(), "database", []string{ssh, "root@example.com"})
+		output, err := runRetainedMutationBeforeBannerRetry(context.Background(), "database", []string{ssh, "root@example.com"}, nil, nil)
 		calls, readErr := os.ReadFile(count)
 		if readErr != nil {
 			t.Fatal(readErr)

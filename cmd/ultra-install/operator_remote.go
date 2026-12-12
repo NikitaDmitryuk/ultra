@@ -113,7 +113,7 @@ func retainedRemoteOperation(
 	}
 	run := runRetainedReadOnlySSH
 	if mutate {
-		run = runRetainedMutationSSH
+		run = runRetainedMutationBeforeBannerRetry
 	}
 	out, err := run(ctx, role, args, []byte(program), func(line string) { fmt.Fprintln(os.Stderr, line) })
 	if err != nil {

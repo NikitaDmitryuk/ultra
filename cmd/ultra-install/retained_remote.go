@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/deployansible"
@@ -13,7 +16,63 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/operatorssh"
 )
 
-// A lost mutation response never authorizes replay, even for a guarded SQL transaction.
+// A fresh SSH connection may be retried only when its private local trace
+// proves the server banner never arrived. A lost command reply is ambiguous.
+func runRetainedMutationBeforeBannerRetry(ctx context.Context, role string, args []string, stdin []byte, log func(string)) ([]byte, error) {
+	directory, err := os.MkdirTemp("", "ultra-ssh-mutation-")
+	if err != nil {
+		return nil, errors.New("replacement_ssh_trace_unavailable")
+	}
+	defer os.RemoveAll(directory) //nolint:errcheck
+	attempts := operatorssh.DefaultPolicy.ReadonlyAttempts
+	for attempt := 1; attempt <= attempts; attempt++ {
+		trace := filepath.Join(directory, fmt.Sprintf("attempt-%d.log", attempt))
+		withTrace := append([]string{args[0], "-v", "-E", trace}, args[1:]...)
+		raw, runErr := runRetainedMutationSSH(ctx, role, withTrace, stdin, log)
+		if runErr == nil || attempt == attempts || ctx.Err() != nil {
+			return raw, runErr
+		}
+		var status *operatorssh.Error
+		if !errors.As(runErr, &status) || status.ExitCode != 255 || !replacementSSHFailedBeforeBanner(trace) {
+			return nil, runErr
+		}
+		if log != nil {
+			log(fmt.Sprintf("remote role=%s retry=ssh_before_banner attempt=%d/%d", role, attempt+1, attempts))
+		}
+	}
+	return nil, errors.New("replacement_ssh_mutation_unavailable")
+}
+
+func replacementSSHFailedBeforeBanner(trace string) bool {
+	info, err := os.Stat(trace)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64*1024 {
+		return false
+	}
+	raw, err := os.ReadFile(trace)
+	if err != nil {
+		return false
+	}
+	seenLocalVersion, failed := false, false
+	for _, line := range strings.Split(string(raw), "\n") {
+		switch {
+		case strings.HasPrefix(line, "debug1: Local version string SSH-2.0-OpenSSH_"):
+			seenLocalVersion = true
+		case strings.HasPrefix(line, "debug1: Remote protocol version"),
+			strings.HasPrefix(line, "debug1: Sending command:"):
+			return false
+		default:
+			switch strings.TrimSpace(line) {
+			case "Connection timed out during banner exchange",
+				"kex_exchange_identification: Connection closed by remote host",
+				"kex_exchange_identification: read: Connection reset by peer":
+				failed = true
+			}
+		}
+	}
+	return seenLocalVersion && failed
+}
+
+// One mutation attempt. A lost response never authorizes replay.
 func runRetainedMutationSSH(ctx context.Context, role string, args []string, stdin []byte, log func(string)) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
@@ -51,7 +110,7 @@ func runRetainedMutationSSH(ctx context.Context, role string, args []string, std
 }
 
 // runRetainedReadOnlySSH is the adapter for retainedRemote's non-mutating reads.
-// Mutation paths must continue using direct SSH execution without retries.
+// Mutation paths have separate rules that require proof a command could not start.
 func runRetainedReadOnlySSH(ctx context.Context, role string, args []string, stdin []byte, log func(string)) ([]byte, error) {
 	executor := operatorssh.Executor{Policy: operatorssh.DefaultPolicy, Runner: replacementSSHRunner()}
 	if log != nil {
