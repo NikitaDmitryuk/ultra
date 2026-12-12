@@ -32,9 +32,11 @@ func retainedSSH(p *installplan.InstallPlan, address, key string, proxy, destina
 			policy.ProbeConnectTimeoutSeconds = policy.MutateConnectTimeoutSeconds
 		}
 	}
-	if proxy && profile == "probe" {
+	if proxy {
 		// The outer SSH handshake budget includes the bastion handshake.
-		policy.ProbeConnectTimeoutSeconds += policy.MutateConnectTimeoutSeconds
+		budget := policy.ProbeConnectTimeoutSeconds + policy.MutateConnectTimeoutSeconds
+		policy.ProbeConnectTimeoutSeconds = budget
+		policy.MutateConnectTimeoutSeconds = budget
 	}
 	args := []string{
 		"ssh", "-F", "/dev/null", "-T",

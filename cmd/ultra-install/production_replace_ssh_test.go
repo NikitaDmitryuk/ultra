@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/NikitaDmitryuk/ultra/internal/installplan"
 )
 
 func TestReplacementSSHLivenessTransaction(t *testing.T) {
@@ -187,5 +192,43 @@ with tempfile.TemporaryDirectory()as directory:
 	command.Stdin = strings.NewReader(replacementSSHLivenessDefinitions)
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("actual sshd config: %v\n%s", err, output)
+	}
+}
+
+func TestPrepareReplacementSSHUsesBridgeForPrimary(t *testing.T) {
+	dir := t.TempDir()
+	ssh := filepath.Join(dir, "ssh")
+	const probe = `#!/bin/sh
+proxy=no
+role=
+for arg do
+    case "$arg" in
+        ProxyCommand=*) proxy=yes ;;
+        *"'primary'"*) role=primary ;;
+        *"'bridge'"*) role=bridge ;;
+    esac
+done
+case "$role:$proxy" in
+    primary:yes|bridge:no) ;;
+    *) exit 1 ;;
+esac
+printf '{"verified":true,"version":2,"role":"%s","global_pre_auth":true,"login_grace":30,"interval":10,"count":2}\n' "$role"
+`
+	if err := os.WriteFile(ssh, []byte(probe), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	plan := &installplan.InstallPlan{
+		Bridge:     installplan.BridgeConfig{SSHHost: "192.0.2.1", SSHIdentity: "/keys/bridge"},
+		Database:   installplan.DatabaseConfig{PrimaryHost: "192.0.2.2"},
+		Automation: &installplan.AutomationConfig{KnownHostsFile: "/keys/pins"},
+	}
+	for _, target := range []replacementTarget{
+		{Role: "primary", Address: "192.0.2.2", Identity: "/keys/primary"},
+		{Role: "bridge", Address: "192.0.2.1", Identity: "/keys/bridge"},
+	} {
+		if _, err := prepareReplacementSSH(context.Background(), plan, target); err != nil {
+			t.Fatalf("%s used the wrong route: %v", target.Role, err)
+		}
 	}
 }

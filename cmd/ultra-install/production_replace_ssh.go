@@ -14,7 +14,7 @@ func prepareReplacementSSH(ctx context.Context, plan *installplan.InstallPlan, t
 		plan,
 		target.Address,
 		target.Identity,
-		false,
+		target.Role == "primary",
 		replacementSSHLivenessProgram,
 		[]string{target.Role, plan.Database.PrimaryHost},
 	)
