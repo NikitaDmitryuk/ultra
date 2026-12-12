@@ -232,3 +232,41 @@ printf '{"verified":true,"version":2,"role":"%s","global_pre_auth":true,"login_g
 		}
 	}
 }
+
+func TestSSHPreparationRetriesOnlyBeforeServerBanner(t *testing.T) {
+	for _, authenticated := range []bool{false, true} {
+		dir := t.TempDir()
+		count := filepath.Join(dir, "calls")
+		ssh := filepath.Join(dir, "ssh")
+		t.Setenv("ULTRA_TEST_SSH_CALLS", count)
+		failure := "Connection timed out during banner exchange"
+		if authenticated {
+			failure = "debug1: Remote protocol version 2.0, remote software version OpenSSH_10.0\n" +
+				"debug1: Sending command: python3 -\n" + failure
+		}
+		t.Setenv("ULTRA_TEST_SSH_TRACE", failure)
+		const program = `#!/bin/sh
+echo call >> "$ULTRA_TEST_SSH_CALLS"
+if [ "$(wc -l < "$ULTRA_TEST_SSH_CALLS")" -eq 1 ]; then
+    printf '%s\n' 'debug1: Local version string SSH-2.0-OpenSSH_10.0' "$ULTRA_TEST_SSH_TRACE" > "$3"
+    exit 255
+fi
+printf 'receipt'
+`
+		if err := os.WriteFile(ssh, []byte(program), 0700); err != nil {
+			t.Fatal(err)
+		}
+		output, err := runReplacementSSHPreparation(context.Background(), "database", []string{ssh, "root@example.com"})
+		calls, readErr := os.ReadFile(count)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if authenticated {
+			if err == nil || string(calls) != "call\n" {
+				t.Fatalf("possible remote mutation was retried: %q, %v", calls, err)
+			}
+		} else if err != nil || string(output) != "receipt" || string(calls) != "call\ncall\n" {
+			t.Fatalf("pre-banner failure was not retried safely: %q, %q, %v", output, calls, err)
+		}
+	}
+}

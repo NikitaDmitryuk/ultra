@@ -4,20 +4,29 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/NikitaDmitryuk/ultra/internal/operatorssh"
 
 	"github.com/NikitaDmitryuk/ultra/internal/installplan"
 )
 
 func prepareReplacementSSH(ctx context.Context, plan *installplan.InstallPlan, target replacementTarget) ([]byte, error) {
-	raw, err := retainedMutation(
-		ctx,
-		plan,
-		target.Address,
-		target.Identity,
-		target.Role == "primary",
-		replacementSSHLivenessProgram,
-		[]string{target.Role, plan.Database.PrimaryHost},
-	)
+	primary := target.Role == "primary"
+	role := "exit"
+	if primary {
+		role = "database"
+	} else if target.Role == "bridge" {
+		role = "bridge"
+	}
+	args := retainedSSH(plan, target.Address, target.Identity, primary, true, "mutate")
+	args = append(args, strings.Join(quoteRetainedArgs([]string{
+		"python3", "-", target.Role, plan.Database.PrimaryHost,
+	}), " "))
+	raw, err := runReplacementSSHPreparation(ctx, role, args)
 	if err != nil {
 		return nil, err
 	}
@@ -25,6 +34,62 @@ func prepareReplacementSSH(ctx context.Context, plan *installplan.InstallPlan, t
 		return nil, err
 	}
 	return raw, nil
+}
+
+// A fresh SSH connection may be retried only when its private local trace
+// proves the server banner never arrived. A lost command reply is ambiguous.
+func runReplacementSSHPreparation(ctx context.Context, role string, args []string) ([]byte, error) {
+	directory, err := os.MkdirTemp("", "ultra-ssh-prepare-")
+	if err != nil {
+		return nil, errors.New("replacement_ssh_prepare_trace_unavailable")
+	}
+	defer os.RemoveAll(directory) //nolint:errcheck
+	attempts := operatorssh.DefaultPolicy.ReadonlyAttempts
+	for attempt := 1; attempt <= attempts; attempt++ {
+		trace := filepath.Join(directory, fmt.Sprintf("attempt-%d.log", attempt))
+		withTrace := append([]string{args[0], "-v", "-E", trace}, args[1:]...)
+		raw, runErr := runRetainedMutationSSH(ctx, role, withTrace, []byte(replacementSSHLivenessProgram), func(line string) {
+			fmt.Fprintln(os.Stderr, line)
+		})
+		if runErr == nil || attempt == attempts || ctx.Err() != nil {
+			return raw, runErr
+		}
+		var status *operatorssh.Error
+		if !errors.As(runErr, &status) || status.ExitCode != 255 || !replacementSSHFailedBeforeBanner(trace) {
+			return nil, runErr
+		}
+		fmt.Fprintf(os.Stderr, "remote role=%s retry=ssh_before_banner attempt=%d/%d\n", role, attempt+1, attempts)
+	}
+	return nil, errors.New("replacement_ssh_prepare_unavailable")
+}
+
+func replacementSSHFailedBeforeBanner(trace string) bool {
+	info, err := os.Stat(trace)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64*1024 {
+		return false
+	}
+	raw, err := os.ReadFile(trace)
+	if err != nil {
+		return false
+	}
+	seenLocalVersion, failed := false, false
+	for _, line := range strings.Split(string(raw), "\n") {
+		switch {
+		case strings.HasPrefix(line, "debug1: Local version string SSH-2.0-OpenSSH_"):
+			seenLocalVersion = true
+		case strings.HasPrefix(line, "debug1: Remote protocol version"),
+			strings.HasPrefix(line, "debug1: Sending command:"):
+			return false
+		default:
+			switch strings.TrimSpace(line) {
+			case "Connection timed out during banner exchange",
+				"kex_exchange_identification: Connection closed by remote host",
+				"kex_exchange_identification: read: Connection reset by peer":
+				failed = true
+			}
+		}
+	}
+	return seenLocalVersion && failed
 }
 
 func validateReplacementSSHReceipt(raw []byte, role string) error {
