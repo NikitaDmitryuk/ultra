@@ -1,13 +1,11 @@
 package adminapi
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db"
@@ -18,39 +16,15 @@ import (
 type MemberService struct {
 	Repo          *db.MemberRepo
 	Subscriptions *db.SubscriptionRepo
-	Apply         func(context.Context) error
-	mu            sync.Mutex
+	Wake          func()
 }
 
-func (m *MemberService) reconcile(ctx context.Context) error {
-	snapshot, e := m.Repo.Snapshot(ctx)
-	if e != nil || len(snapshot) == 0 {
-		return e
-	}
-	if m.Apply == nil {
-		return errors.New("configuration application unavailable")
-	}
-	if e = m.Apply(ctx); e != nil {
-		return e
-	}
-	return m.Repo.Acknowledge(ctx, snapshot)
-}
-func (m *MemberService) Run(ctx context.Context) {
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			m.mu.Lock()
-			c, cancel := context.WithTimeout(ctx, 20*time.Second)
-			_ = m.reconcile(c)
-			cancel()
-			m.mu.Unlock()
-		}
+func (m *MemberService) changed() {
+	if m.Wake != nil {
+		m.Wake()
 	}
 }
+
 func (s *Server) memberRoutes() {
 	s.mux.HandleFunc("GET /v1/enrollment/group", s.memberGroup)
 	s.mux.HandleFunc("PUT /v1/enrollment/group", s.memberGroup)
@@ -151,20 +125,13 @@ func (s *Server) memberEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := s.Members
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	v, e := m.Repo.Enroll(r.Context(), b.ID, b.Name, b.Source, b.Token, b.ChatID)
 	if e != nil {
 		memberJSON(w, nil, e)
 		return
 	}
-	// Persisted enrollment remains retryable when the core is unavailable.
-	if e = m.reconcile(r.Context()); e == nil {
-		v, e = m.Repo.Get(r.Context(), b.ID)
-	} else {
-		e = nil
-	}
-	memberJSON(w, v, e)
+	m.changed()
+	memberJSON(w, v, nil)
 }
 func (s *Server) memberRead(w http.ResponseWriter, r *http.Request) {
 	if !s.requireMembers(w) {
@@ -205,8 +172,7 @@ func (s *Server) memberAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := s.Members
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	var digest string
 	switch b.Action {
 	case "enable", "disable":
 		e = m.Repo.SetActive(r.Context(), id, b.Actor, b.Action == "enable")
@@ -215,7 +181,7 @@ func (s *Server) memberAction(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "subscription key unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		e = m.Repo.Reset(r.Context(), id, b.Actor, b.ExpectedUUID)
+		digest, e = m.Repo.ResetSubscription(r.Context(), id, b.Actor, b.ExpectedUUID)
 	default:
 		http.Error(w, "bad action", http.StatusBadRequest)
 		return
@@ -224,9 +190,12 @@ func (s *Server) memberAction(w http.ResponseWriter, r *http.Request) {
 		memberJSON(w, nil, e)
 		return
 	}
-	_ = m.reconcile(r.Context())
+	m.changed()
 	v, e := m.Repo.Get(r.Context(), id)
-	memberJSON(w, v, e)
+	memberJSON(w, struct {
+		db.Member
+		RevokedDigest string `json:"revoked_digest,omitempty"`
+	}{v, digest}, e)
 }
 func (s *Server) memberSubscription(w http.ResponseWriter, r *http.Request) {
 	if !s.requireMembers(w) {

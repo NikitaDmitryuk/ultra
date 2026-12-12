@@ -7,6 +7,7 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/db/sqlc"
+	"github.com/NikitaDmitryuk/ultra/internal/subscriptionkey"
 	"github.com/jackc/pgx/v5"
 	"github.com/xtls/xray-core/common/uuid"
 	"gorm.io/gorm"
@@ -188,6 +189,22 @@ func (r *UserRepo) SetPreferredExit(ctx context.Context, id string, exitID *stri
 
 // RotateUUID replaces a user's UUID and updates references in related tables.
 func (r *UserRepo) RotateUUID(ctx context.Context, id string) (string, error) {
+	return r.rotateUUID(ctx, id, nil)
+}
+
+var ErrSubscriptionReissuePending = errors.New("subscription reissue awaiting runtime application")
+
+// ReissueManualSubscription replaces the VLESS credential and its subscription atomically.
+func (r *UserRepo) ReissueManualSubscription(ctx context.Context, id string) (string, string, error) {
+	if r.subscriptions == nil || !r.subscriptions.Ready() {
+		return "", "", subscriptionkey.ErrUnavailable
+	}
+	var revoked string
+	next, err := r.rotateUUID(ctx, id, &revoked)
+	return next, revoked, err
+}
+
+func (r *UserRepo) rotateUUID(ctx context.Context, id string, revoked *string) (string, error) {
 	u, ok, err := r.Lookup(ctx, id)
 	if err != nil {
 		return "", err
@@ -211,14 +228,37 @@ func (r *UserRepo) RotateUUID(ctx context.Context, id string) (string, error) {
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(817365007)`); err != nil {
 		return "", err
 	}
-	result, err := r.rotateUUIDTx(ctx, tx, id, newUUID)
+	if revoked != nil {
+		var eligible, pending bool
+		err = tx.QueryRow(ctx, `SELECT is_active AND kind='vless' AND enrollment_source IS NULL
+			AND NOT EXISTS(SELECT 1 FROM service_access s WHERE s.account_id=users.account_id), member_pending
+			FROM users WHERE uuid=$1 FOR UPDATE`, id).Scan(&eligible, &pending)
+		if err != nil {
+			return "", err
+		}
+		if !eligible {
+			return "", pgx.ErrNoRows
+		}
+		if pending {
+			return "", ErrSubscriptionReissuePending
+		}
+		if *revoked, err = subscriptionDigestTx(ctx, tx, id); err != nil {
+			return "", err
+		}
+	}
+	result, err := r.rotateUUIDTx(ctx, tx, id, newUUID, revoked != nil)
 	if err != nil {
 		return "", err
+	}
+	if revoked != nil {
+		if _, err = tx.Exec(ctx, `UPDATE users SET member_pending=true WHERE uuid=$1`, newUUID); err != nil {
+			return "", err
+		}
 	}
 	return result, tx.Commit(ctx)
 }
 
-func (r *UserRepo) rotateUUIDTx(ctx context.Context, tx pgx.Tx, id, newUUID string) (string, error) {
+func (r *UserRepo) rotateUUIDTx(ctx context.Context, tx pgx.Tx, id, newUUID string, reissueManual bool) (string, error) {
 	qtx := r.db.Queries.WithTx(tx)
 	oldPGUUID := mustPGUUID(id)
 	newPGUUID := mustPGUUID(newUUID)
@@ -246,11 +286,20 @@ func (r *UserRepo) rotateUUIDTx(ctx context.Context, tx pgx.Tx, id, newUUID stri
 	if err := qtx.MoveLeakSignalsUserUUID(ctx, sqlc.MoveLeakSignalsUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID}); err != nil {
 		return "", err
 	}
-	if _, err := qtx.DeleteUser(ctx, oldPGUUID); err != nil {
+	deleted, err := qtx.DeleteUser(ctx, oldPGUUID)
+	if err != nil {
 		return "", err
 	}
+	if deleted == 0 {
+		return "", auth.ErrUserNotFound
+	}
 
-	if err := r.prepareRotatedSubscription(ctx, tx, newUUID); err != nil {
+	if reissueManual {
+		err = r.subscriptions.insertFresh(ctx, tx, newUUID)
+	} else {
+		err = r.prepareRotatedSubscription(ctx, tx, newUUID)
+	}
+	if err != nil {
 		return "", err
 	}
 	if err := personalCredentialChange(ctx, tx, newUUID, "uuid", personalSuppressed(ctx)); err != nil {

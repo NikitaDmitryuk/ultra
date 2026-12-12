@@ -9,6 +9,9 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
+	"github.com/NikitaDmitryuk/ultra/internal/db"
+	"github.com/NikitaDmitryuk/ultra/internal/subscriptionkey"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -36,6 +39,44 @@ func (s *Server) handleRotateSubscription(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{"token": token})
 }
+func (s *Server) handleManualSubscriptionReissue(w http.ResponseWriter, r *http.Request) {
+	if !s.requireMembers(w) {
+		return
+	}
+	m := s.Members
+	id := r.PathValue("uuid")
+	if _, err := uuid.Parse(id); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if m.Subscriptions == nil {
+		memberJSON(w, nil, subscriptionkey.ErrUnavailable)
+		return
+	}
+	if r.Method == http.MethodPost {
+		next, digest, err := m.Repo.ReissueManualSubscription(r.Context(), id)
+		if errors.Is(err, db.ErrSubscriptionReissuePending) {
+			http.Error(w, "subscription reissue pending", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, auth.ErrUserNotFound) {
+			err = pgx.ErrNoRows
+		}
+		if err != nil {
+			memberJSON(w, nil, err)
+			return
+		}
+		m.changed()
+		memberJSON(w, map[string]string{"uuid": next, "revoked_digest": digest}, nil)
+		return
+	}
+	pending, token, err := m.Subscriptions.ManualReissueStatus(r.Context(), id, r.URL.Query().Get("link") == "1")
+	memberJSON(w, struct {
+		Pending bool   `json:"pending"`
+		Token   string `json:"token,omitempty"`
+	}{pending, token}, err)
+}
+
 func (s *Server) handleRevokeSubscription(w http.ResponseWriter, r *http.Request) {
 	if s.Subscriptions == nil {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)

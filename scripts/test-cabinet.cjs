@@ -1493,7 +1493,7 @@ test("pending person polls completion and ignores responses after navigation", a
   await flush();
   p.context.member = member;
   vm.runInContext("person(member)", p.context);
-  p.responses["/api/members"] = [{ ...member, uuid: "new", pending: false }];
+  p.responses["/api/members/42"] = { ...member, uuid: "new", pending: false };
   const timer = p.timers.at(-1);
   await timer.callback();
   assert.doesNotMatch(p.el("#app").innerHTML, /Подтверждаем|Применяется/);
@@ -1511,4 +1511,50 @@ test("pending person polls completion and ignores responses after navigation", a
   const calls = p.calls.length;
   await staleTimer.callback();
   assert.equal(p.calls.length, calls);
+});
+
+test("emergency reissue waits for runtime acknowledgement before showing the new link", async () => {
+  const user = { uuid: "old", name: "Manual", is_active: true, kind: "vless" };
+  const path = "/api/users/new/subscription/reissue?link=1";
+  const link = "https://example.invalid/sub/" + "A".repeat(43);
+  const p = page(false, {
+    "/api/me": { is_admin: true },
+    "/api/users/old/subscription/reissue": { uuid: "new" },
+    [path]: { pending: true },
+  });
+  await flush();
+  p.context.user = user;
+  await vm.runInContext("configDetail(user)", p.context);
+  await p.el("#reissue-config-sub").click();
+  await p.el("#confirm-action").click();
+  await flush();
+  assert.equal(p.el("#dialog").open, false);
+  assert.match(p.el("#config-reissue-status").textContent, /Ждём подтверждения/);
+  assert.equal(p.el("#reissue-config-sub").disabled, true);
+  assert.equal(p.calls.filter((c) => c.options.method === "POST").length, 1);
+  p.responses[path] = { pending: false, url: link };
+  await p.timers.at(-1).callback();
+  assert.equal(p.el("#dialog").open, true);
+  await p.el("#copy-config-sub").click();
+  assert.deepEqual(p.copied, [link]);
+});
+
+test("reopening a manual config disables credential controls until Xray status is known", async () => {
+  const path = "/api/users/manual/subscription/reissue";
+  const p = page(false, {
+    "/api/me": { is_admin: true },
+    [path]: new Error("temporary failure"),
+  });
+  await flush();
+  p.context.user = { uuid: "manual", name: "Manual", is_active: true, kind: "vless" };
+  await vm.runInContext("configDetail(user)", p.context);
+  assert.equal(p.el("#reissue-config-sub").disabled, true);
+  assert.match(p.el("#config-access-status").textContent, /недоступен/);
+  p.responses[path] = { pending: true };
+  await p.timers.at(-1).callback();
+  assert.equal(p.el("#reissue-config-sub").disabled, true);
+  assert.match(p.el("#config-access-status").textContent, /Ожидаем Xray/);
+  p.responses[path] = { pending: false };
+  await p.timers.at(-1).callback();
+  assert.equal(p.el("#reissue-config-sub").disabled, false);
 });

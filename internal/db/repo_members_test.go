@@ -12,6 +12,8 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/subscriptionkey"
 	"github.com/google/uuid"
+
+	"github.com/NikitaDmitryuk/ultra/internal/auth"
 )
 
 func TestMemberEnrollmentAndReset(t *testing.T) {
@@ -65,7 +67,7 @@ func TestMemberEnrollmentAndReset(t *testing.T) {
 	if e = r.SetActive(ctx, 123, 1, false); e != nil {
 		t.Fatal(e)
 	}
-	if e = r.Acknowledge(ctx, snapshot); e != nil {
+	if e = r.Acknowledge(ctx, snapshot, []auth.User{{UUID: m.UUID, IsActive: m.Active}}); e != nil {
 		t.Fatal(e)
 	}
 	m, e = r.Get(ctx, 123)
