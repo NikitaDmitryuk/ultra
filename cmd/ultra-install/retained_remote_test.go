@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -81,6 +82,11 @@ func TestRetainedSSHUsesSharedPolicyProfiles(t *testing.T) {
 	mutate := strings.Join(retainedSSH(p, "192.0.2.2", "/keys/operator", false, true, "mutate"), " ")
 	if !strings.Contains(mutate, "ConnectTimeout=30") {
 		t.Fatalf("mutate args missing shared timeout: %s", mutate)
+	}
+	proxiedProbe := retainedSSH(p, "192.0.2.2", "/keys/operator", true, true)
+	if !slices.Contains(proxiedProbe, "ConnectTimeout=45") ||
+		!strings.Contains(retainedProxyCommand(p), "'ConnectTimeout=30'") {
+		t.Fatal("read-only proxy must budget separately for bridge and primary handshakes")
 	}
 	proxy := strings.Join(retainedSSH(p, "192.0.2.2", "/keys/operator", true, true, "mutate"), " ")
 	if !strings.Contains(proxy, "ConnectTimeout=30") || !strings.Contains(proxy, "ProxyCommand=") {

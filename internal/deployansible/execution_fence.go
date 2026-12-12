@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 )
 
 // ExecutionFence survives controller/process death. Only a matching normal
@@ -54,6 +55,32 @@ func executionReadOnly(operation string) bool {
 func executionHash(raw []byte) string { h := sha256.Sum256(raw); return hex.EncodeToString(h[:]) }
 
 func executionBinding(directory string) (ExecutionFence, error) {
+	return executionBundleBinding(directory, false)
+}
+
+var pythonBytecodeName = regexp.MustCompile(`^([a-zA-Z_][a-zA-Z0-9_]*)\.cpython-[0-9]+(?:\.opt-[12])?\.pyc$`)
+
+// Retiring an already failed job can disregard ordinary Python bytecode
+// corresponding to a source file in the frozen bundle. Executable paths use
+// the strict binding because Python can read an existing cache even with -B.
+func isRetiredPythonBytecode(path string, entry fs.DirEntry) bool {
+	cache := filepath.Dir(path)
+	if filepath.Base(cache) != "__pycache__" {
+		return false
+	}
+	match := pythonBytecodeName.FindStringSubmatch(entry.Name())
+	if match == nil {
+		return false
+	}
+	info, err := entry.Info()
+	if err != nil || !info.Mode().IsRegular() || !ownedByProcess(info) || info.Mode().Perm()&0022 != 0 {
+		return false
+	}
+	source, err := os.Lstat(filepath.Join(filepath.Dir(cache), match[1]+".py"))
+	return err == nil && source.Mode().IsRegular()
+}
+
+func executionBundleBinding(directory string, retiring bool) (ExecutionFence, error) {
 	raw, err := readRetryPrivate(filepath.Join(directory, "job.json"))
 	if err != nil {
 		return ExecutionFence{}, err
@@ -80,6 +107,9 @@ func executionBinding(directory string) (ExecutionFence, error) {
 		}
 		if !d.Type().IsRegular() {
 			return ErrExecutionFenced
+		}
+		if retiring && isRetiredPythonBytecode(path, d) {
+			return nil
 		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
