@@ -102,15 +102,21 @@ func (r *MemberRepo) PutGroup(ctx context.Context, g VPNGroup, actor int64) (VPN
 		return g, e
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	_, e = tx.Exec(
+	e = tx.QueryRow(
 		ctx,
-		`INSERT INTO vpn_group(singleton,chat_id,title,code,enabled,updated_by) VALUES(true,$1,$2,$3,$4,$5) ON CONFLICT(singleton) DO UPDATE SET chat_id=$1,title=$2,code=$3,enabled=$4,updated_by=$5`,
+		`INSERT INTO vpn_group(singleton,chat_id,title,code,enabled,updated_by)
+		 VALUES(true,$1,$2,$3,$4,$5)
+		 ON CONFLICT(singleton) DO UPDATE SET
+		   chat_id=EXCLUDED.chat_id, title=EXCLUDED.title, enabled=EXCLUDED.enabled,
+		   updated_by=EXCLUDED.updated_by,
+		   code=CASE WHEN vpn_group.chat_id=EXCLUDED.chat_id THEN vpn_group.code ELSE EXCLUDED.code END
+		 RETURNING code`,
 		g.ChatID,
 		g.Title,
 		g.Code,
 		g.Enabled,
 		actor,
-	)
+	).Scan(&g.Code)
 	if e != nil {
 		return g, e
 	}
@@ -343,22 +349,35 @@ func (r *MemberRepo) ResetSubscription(ctx context.Context, id, actor int64, exp
 		return "", e
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	if _, e = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, id); e != nil {
+	if e = observeUUIDRotationStep("lock_member", func() error {
+		_, lockErr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, id)
+		return lockErr
+	}); e != nil {
 		return "", e
 	}
-	if _, e = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(817365007)`); e != nil {
+	if e = observeUUIDRotationStep("lock_uuid_rotation", func() error {
+		_, lockErr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(817365007)`)
+		return lockErr
+	}); e != nil {
 		return "", e
 	}
 	var current string
-	e = tx.QueryRow(ctx, `SELECT uuid::text FROM users WHERE telegram_id=$1 AND enrollment_source IS NOT NULL FOR UPDATE`, id).
-		Scan(&current)
+	e = observeUUIDRotationStep("load_member", func() error {
+		return tx.QueryRow(ctx, `SELECT uuid::text FROM users WHERE telegram_id=$1 AND enrollment_source IS NOT NULL FOR UPDATE`, id).
+			Scan(&current)
+	})
 	if e != nil {
 		return "", e
 	}
 	if current != expected {
-		return "", tx.Commit(ctx)
+		return "", observeUUIDRotationStep("commit_stale_request", func() error { return tx.Commit(ctx) })
 	}
-	digest, e := subscriptionDigestTx(ctx, tx, current)
+	var digest string
+	e = observeUUIDRotationStep("read_old_subscription", func() error {
+		var digestErr error
+		digest, digestErr = subscriptionDigestTx(ctx, tx, current)
+		return digestErr
+	})
 	if e != nil {
 		return "", e
 	}
@@ -372,11 +391,15 @@ func (r *MemberRepo) ResetSubscription(ctx context.Context, id, actor int64, exp
 	}(), tx, current, next, false); e != nil {
 		return "", e
 	}
-	_, e = tx.Exec(ctx, `INSERT INTO vpn_member_audit(actor,member_id,action) VALUES($1,$2,'reset')`, actor, id)
+	e = observeUUIDRotationStep("write_member_audit", func() error {
+		_, auditErr := tx.Exec(ctx, `INSERT INTO vpn_member_audit(actor,member_id,action) VALUES($1,$2,'reset')`, actor, id)
+		return auditErr
+	})
 	if e != nil {
 		return "", e
 	}
-	return digest, tx.Commit(ctx)
+	e = observeUUIDRotationStep("commit", func() error { return tx.Commit(ctx) })
+	return digest, e
 }
 
 func (r *MemberRepo) ReissueManualSubscription(ctx context.Context, id string) (string, string, error) {

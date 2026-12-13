@@ -3,12 +3,15 @@ package db
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/db/sqlc"
 	"github.com/NikitaDmitryuk/ultra/internal/subscriptionkey"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/xtls/xray-core/common/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -262,31 +265,52 @@ func (r *UserRepo) rotateUUIDTx(ctx context.Context, tx pgx.Tx, id, newUUID stri
 	qtx := r.db.Queries.WithTx(tx)
 	oldPGUUID := mustPGUUID(id)
 	newPGUUID := mustPGUUID(newUUID)
-	if err := qtx.CloneUserForUUIDRotation(ctx, sqlc.CloneUserForUUIDRotationParams{Uuid: oldPGUUID, Uuid_2: newPGUUID}); err != nil {
+	if err := observeUUIDRotationStep("clone_user", func() error {
+		return qtx.CloneUserForUUIDRotation(ctx, sqlc.CloneUserForUUIDRotationParams{Uuid: oldPGUUID, Uuid_2: newPGUUID})
+	}); err != nil {
 		return "", err
 	}
-	if err := qtx.MoveTrafficStatsUserUUID(ctx, sqlc.MoveTrafficStatsUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID}); err != nil {
+	if err := observeUUIDRotationStep("traffic_stats", func() error {
+		return qtx.MoveTrafficStatsUserUUID(ctx, sqlc.MoveTrafficStatsUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID})
+	}); err != nil {
 		return "", err
 	}
-	if err := qtx.MoveUserExitQuotasUUID(ctx, sqlc.MoveUserExitQuotasUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID}); err != nil {
+	if err := observeUUIDRotationStep("user_exit_quotas", func() error {
+		return qtx.MoveUserExitQuotasUUID(ctx, sqlc.MoveUserExitQuotasUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID})
+	}); err != nil {
 		return "", err
 	}
-	if err := qtx.MoveDailyRouteTrafficUserUUID(ctx, sqlc.MoveDailyRouteTrafficUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID}); err != nil {
+	if err := observeUUIDRotationStep("daily_route_traffic", func() error {
+		return qtx.MoveDailyRouteTrafficUserUUID(ctx, sqlc.MoveDailyRouteTrafficUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID})
+	}); err != nil {
 		return "", err
 	}
-	if err := qtx.MoveMonthlyTrafficUserUUID(ctx, sqlc.MoveMonthlyTrafficUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID}); err != nil {
+	if err := observeUUIDRotationStep("monthly_traffic", func() error {
+		return qtx.MoveMonthlyTrafficUserUUID(ctx, sqlc.MoveMonthlyTrafficUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID})
+	}); err != nil {
 		return "", err
 	}
-	if err := qtx.MoveNotificationsUserUUID(ctx, sqlc.MoveNotificationsUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID}); err != nil {
+	if err := observeUUIDRotationStep("notifications", func() error {
+		return qtx.MoveNotificationsUserUUID(ctx, sqlc.MoveNotificationsUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID})
+	}); err != nil {
 		return "", err
 	}
-	if err := qtx.MoveIPObservationsUserUUID(ctx, sqlc.MoveIPObservationsUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID}); err != nil {
+	if err := observeUUIDRotationStep("user_ip_observations", func() error {
+		return qtx.MoveIPObservationsUserUUID(ctx, sqlc.MoveIPObservationsUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID})
+	}); err != nil {
 		return "", err
 	}
-	if err := qtx.MoveLeakSignalsUserUUID(ctx, sqlc.MoveLeakSignalsUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID}); err != nil {
+	if err := observeUUIDRotationStep("user_leak_signals", func() error {
+		return qtx.MoveLeakSignalsUserUUID(ctx, sqlc.MoveLeakSignalsUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID})
+	}); err != nil {
 		return "", err
 	}
-	deleted, err := qtx.DeleteUser(ctx, oldPGUUID)
+	var deleted int64
+	err := observeUUIDRotationStep("delete_old_user", func() error {
+		var e error
+		deleted, e = qtx.DeleteUser(ctx, oldPGUUID)
+		return e
+	})
 	if err != nil {
 		return "", err
 	}
@@ -295,17 +319,52 @@ func (r *UserRepo) rotateUUIDTx(ctx context.Context, tx pgx.Tx, id, newUUID stri
 	}
 
 	if reissueManual {
-		err = r.subscriptions.insertFresh(ctx, tx, newUUID)
+		err = observeUUIDRotationStep("insert_subscription", func() error {
+			return r.subscriptions.insertFresh(ctx, tx, newUUID)
+		})
 	} else {
-		err = r.prepareRotatedSubscription(ctx, tx, newUUID)
+		err = observeUUIDRotationStep("prepare_subscription", func() error {
+			return r.prepareRotatedSubscription(ctx, tx, newUUID)
+		})
 	}
 	if err != nil {
 		return "", err
 	}
-	if err := personalCredentialChange(ctx, tx, newUUID, "uuid", personalSuppressed(ctx)); err != nil {
+	if err := observeUUIDRotationStep("credential_notification", func() error {
+		return personalCredentialChange(ctx, tx, newUUID, "uuid", personalSuppressed(ctx))
+	}); err != nil {
 		return "", err
 	}
 	return newUUID, nil
+}
+
+// observeUUIDRotationStep logs slow or failed phases without including UUIDs or raw DB errors.
+func observeUUIDRotationStep(stage string, run func() error) error {
+	started := time.Now()
+	err := run()
+	elapsed := time.Since(started)
+	if err != nil {
+		slog.Warn("UUID rotation step failed", "stage", stage, "duration_ms", elapsed.Milliseconds(), "failure_class", uuidRotationFailureClass(err))
+		return err
+	}
+	if elapsed >= 250*time.Millisecond {
+		slog.Warn("slow UUID rotation step", "stage", stage, "duration_ms", elapsed.Milliseconds())
+	}
+	return nil
+}
+
+func uuidRotationFailureClass(err error) string {
+	if errors.Is(err, context.Canceled) {
+		return "context_canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "deadline_exceeded"
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return "postgres_" + pgErr.Code
+	}
+	return "other"
 }
 
 // List returns all active users ordered by creation time.

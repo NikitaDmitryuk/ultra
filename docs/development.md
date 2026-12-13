@@ -22,6 +22,20 @@
 
 Сборка бинарников: `make build`, `make build-install`, `make build-bot`.
 
+[Компоненты ручного обновления](manual-update.md) собирают роли из выбранной
+ревизии и сверяют инвентарь exit с PostgreSQL.
+
+Если аварийный перевыпуск подписки из «Люди» завершается по тайм-ауту, журналы
+relay показывают этап транзакции, длительность и класс ошибки без UUID и токенов.
+`TestManualReissueLogsBlockedTrafficStatsAndRollsBack` на выделенной тестовой
+PostgreSQL удерживает блокировку строки в `traffic_stats` и проверяет, что после
+отмены прежняя подписка продолжает действовать.
+
+Действия Mini App возвращают `X-Ultra-Action-ID`. Медленные запросы и сбои
+логируются в боте с этим ID, шаблоном маршрута и статусом, без тела запроса
+и параметров пользователя. ID связывает сообщение в интерфейсе с записью
+журнала. Он не подтверждает, что сервер применил изменение.
+
 Для полной production-замены используй только описанный в
 [production replacement](production-replacement.md) `make deploy`. Старые
 upgrade, rollback, resume и retained-primary deployment workflows удалены.

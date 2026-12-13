@@ -117,10 +117,20 @@ func planReplacementPing(
 	if p.Features.ExitPing == nil || !*p.Features.ExitPing || len(before.PingRoutes) == 0 {
 		return nil, errors.New("replacement_exit_ping_coverage_required")
 	}
-	r := &replacementPingRollout{Binding: binding, BinarySHA256: binarySHA, BotEnabled: p.Bot.Enabled}
+	nodes, err := classifyLiveExitRoutes(p, before.PingRoutes)
+	if err != nil {
+		return nil, err
+	}
+	return &replacementPingRollout{
+		Binding: binding, BinarySHA256: binarySHA, BotEnabled: p.Bot.Enabled, Nodes: nodes,
+	}, nil
+}
+
+func classifyLiveExitRoutes(p *installplan.InstallPlan, routes []replacementPingRoute) ([]replacementPingRoute, error) {
+	nodes := make([]replacementPingRoute, 0, len(routes))
 	seenID, seenAddress := map[string]bool{}, map[string]bool{}
 	uuid := regexp.MustCompile(`^[a-fA-F0-9-]{36}$`)
-	for _, node := range before.PingRoutes {
+	for _, node := range routes {
 		if !uuid.MatchString(node.ID) || !uuid.MatchString(node.TunnelUUID) || net.ParseIP(node.Address) == nil || node.Port < 1 ||
 			node.Port > 65535 ||
 			seenID[node.ID] ||
@@ -148,9 +158,9 @@ func planReplacementPing(
 			}
 			node.Retained = true
 		}
-		r.Nodes = append(r.Nodes, node)
+		nodes = append(nodes, node)
 	}
-	return r, nil
+	return nodes, nil
 }
 
 func captureReplacementPing(ctx context.Context, p *installplan.InstallPlan, rollout *replacementPingRollout, state string) error {
