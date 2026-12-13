@@ -24,6 +24,14 @@ func TestMemberEnrollmentAndReset(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	saved, e := r.PutGroup(ctx, VPNGroup{ChatID: group.ChatID, Title: "renamed", Enabled: false}, 1)
+	if e != nil || saved.Code != group.Code || saved.Enabled || saved.Title != "renamed" {
+		t.Fatalf("same chat should preserve its enrollment code: %v", e)
+	}
+	group, e = r.PutGroup(ctx, VPNGroup{ChatID: group.ChatID, Title: "test", Enabled: true}, 1)
+	if e != nil || group.Code != saved.Code {
+		t.Fatalf("enabling the same chat should preserve its enrollment code: %v", e)
+	}
 	token, e := r.Invite(ctx, 123, 1)
 	if e != nil {
 		t.Fatal(e)

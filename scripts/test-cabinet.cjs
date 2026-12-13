@@ -188,6 +188,29 @@ test("subscription recovery tells the user the previous URL was invalidated", as
   assert.deepEqual(p.copied, ["https://vpn.example/sub/new"]);
   assert.match(p.el("#notice").textContent, /Старая ссылка подписки отозвана/);
 });
+
+test("uncertain mutation shows a support ID and offers a read-only refresh instead of retry", async () => {
+  const p = page(false, { "/api/me": { is_admin: true } });
+  await flush();
+  p.el("#test-action").textContent = "Сохранить";
+  vm.runInContext(
+    'button("test-action", () => api("/api/test-mutation", "POST", {}))',
+    p.context,
+  );
+  await p.el("#test-action").click();
+  const mutation = p.calls.find((call) => call.path === "/api/test-mutation");
+  assert.ok(mutation.options.headers["X-Ultra-Action-ID"]);
+  assert.equal(p.calls.filter((call) => call.path === "/api/test-mutation").length, 1);
+  assert.match(p.el("#notice").innerHTML, /Результат действия неизвестен/);
+  assert.match(p.el("#notice").innerHTML, /Код обращения:/);
+  assert.match(p.el("#notice").innerHTML, /Обновить состояние/);
+  assert.equal(p.el("#test-action").disabled, true);
+  assert.equal(p.el("#test-action").textContent, "Проверьте результат");
+  await p.el("#test-action").click();
+  await p.el("button").click();
+  assert.equal(p.calls.filter((call) => call.path === "/api/test-mutation").length, 1);
+});
+
 test("disabled access cannot issue a subscription", async () => {
   const p = page(true, {
     "/api/self": {

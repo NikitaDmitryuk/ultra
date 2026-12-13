@@ -36,18 +36,36 @@ const esc = (v) =>
       ],
   );
 async function api(path, method = "GET", body) {
+  const changesState = method !== "GET";
+  const actionId = changesState
+    ? globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+    : null;
+  const headers = {
+    "X-Telegram-Init-Data": tg?.initData || "",
+    "Content-Type": "application/json",
+  };
+  if (actionId) headers["X-Ultra-Action-ID"] = actionId;
   const r = await fetch(path, {
     method,
-    headers: {
-      "X-Telegram-Init-Data": tg?.initData || "",
-      "Content-Type": "application/json",
-    },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: "no-store",
     signal: globalThis.AbortSignal?.timeout?.(25000),
   }).catch((error) => {
-    if (error.name === "TimeoutError")
-      throw new Error(method === "GET" ? "Сервер долго отвечает. Повторите загрузку." : "Ответ сервера не получен. Обновите экран, чтобы проверить результат.");
+    if (error.name === "TimeoutError") {
+      const timeout = new Error(changesState
+        ? "Ответ не получен вовремя. Результат действия неизвестен."
+        : "Сервер долго отвечает. Повторите загрузку.");
+      timeout.resultUnknown = changesState;
+      timeout.actionId = actionId;
+      throw timeout;
+    }
+    if (changesState) {
+      const unknown = new Error("Связь прервалась до подтверждения. Результат действия неизвестен.");
+      unknown.resultUnknown = true;
+      unknown.actionId = actionId;
+      throw unknown;
+    }
     throw error;
   });
   if (!r.ok) {
@@ -61,6 +79,11 @@ async function api(path, method = "GET", body) {
             : "Операция временно недоступна. Попробуйте ещё раз.",
     );
     e.status = r.status;
+    e.actionId = actionId;
+    if (changesState && (r.status === 408 || r.status >= 500)) {
+      e.resultUnknown = true;
+      e.message = "Сервер не подтвердил результат. Возможно, действие уже выполнено.";
+    }
     if (path.startsWith("/api/cloud/")) {
       try {
         const detail = await r.json();
@@ -79,21 +102,52 @@ function notice(t) {
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => (n.hidden = true), 5000);
 }
+function showActionError(error, dialogError) {
+  const message = error.resultUnknown
+    ? `${error.message} Не повторяйте действие, пока не проверите состояние.${error.actionId ? ` Код обращения: ${error.actionId}.` : ""}`
+    : error.message;
+  const target = dialogError || document.querySelector("#notice");
+  if (error.resultUnknown) {
+    target.innerHTML = `${esc(message)} <button class="notice-refresh" type="button">Обновить состояние</button>`;
+    target.hidden = false;
+    target.querySelector("button").onclick = () => location.reload();
+    if (!dialogError) {
+      clearTimeout(noticeTimer);
+      noticeTimer = setTimeout(() => (target.hidden = true), 15000);
+    }
+    return;
+  }
+  if (dialogError) {
+    dialogError.textContent = message;
+    dialogError.hidden = false;
+  } else notice(message);
+}
 function button(id, fn) {
   const el = document.getElementById(id);
   if (el)
     el.onclick = async () => {
+      if (el.disabled) return;
+      const label = typeof el.textContent === "string" ? el.textContent : "";
+      let outcomeUnknown = false;
       el.disabled = true;
+      el.setAttribute("aria-busy", "true");
+      if (label.trim()) el.textContent = "Выполняется…";
       try {
         await fn();
       } catch (e) {
+        outcomeUnknown = e.resultUnknown === true;
         if (dialog.open) {
           const error = document.getElementById("dialog-error");
-          error.textContent = e.message;
-          error.hidden = false;
-        } else notice(e.message);
+          showActionError(e, error);
+        } else showActionError(e);
       } finally {
-        el.disabled = false;
+        el.removeAttribute?.("aria-busy");
+        if (el.isConnected !== false && !outcomeUnknown) {
+          el.textContent = label;
+          el.disabled = false;
+        } else if (el.isConnected !== false && outcomeUnknown) {
+          el.textContent = "Проверьте результат";
+        }
       }
     };
 }
@@ -308,9 +362,11 @@ async function loadNotifications(version) {
   save.onclick = async () => {
     if (!notificationLoaded || notificationBusy || version !== viewVersion) return;
     notificationBusy = true;
+    let outcomeUnknown = false;
     const selected = Object.fromEntries(notificationKeys.map((key) => [key, document.querySelector(`#notify-${key}`).checked === true]));
     save.disabled = true;
     save.textContent = "Сохраняем…";
+    save.setAttribute("aria-busy", "true");
     error.hidden = true;
     for (const key of notificationKeys) document.querySelector(`#notify-${key}`).disabled = true;
     try {
@@ -320,15 +376,19 @@ async function loadNotifications(version) {
       status.textContent = "Настройки сохранены.";
     } catch (e) {
       if (version !== viewVersion || document.querySelector("#notifications-card") !== card) return;
-      error.textContent = e.message;
-      error.hidden = false;
-      status.textContent = "Не удалось сохранить настройки. Ваш выбор остался на экране.";
+      outcomeUnknown = e.resultUnknown === true;
+      showActionError(e, error);
+      status.textContent = e.resultUnknown
+        ? "Результат сохранения неизвестен. Обновите экран и проверьте настройки перед повтором."
+        : "Не удалось сохранить настройки. Ваш выбор остался на экране.";
     } finally {
       notificationBusy = false;
       if (version === viewVersion && document.querySelector("#notifications-card") === card) {
-        save.disabled = false;
-        save.textContent = "Сохранить настройки";
-        for (const key of notificationKeys) document.querySelector(`#notify-${key}`).disabled = false;
+        save.removeAttribute?.("aria-busy");
+        save.textContent = outcomeUnknown ? "Проверьте результат" : "Сохранить настройки";
+        save.disabled = outcomeUnknown;
+        if (!outcomeUnknown)
+          for (const key of notificationKeys) document.querySelector(`#notify-${key}`).disabled = false;
       }
     }
   };
