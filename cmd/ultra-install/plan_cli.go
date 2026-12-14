@@ -29,6 +29,10 @@ func handlePlanSubcommand(args []string) bool {
 		exitOnErr("manual update inventory", runManualUpdateInventory(args[1:], os.Stdout))
 	case "manual-update-prepare":
 		exitOnErr("manual update preparation", runManualUpdatePrepare(args[1:], os.Stdout))
+	case "manual-update-migrate":
+		exitOnErr("manual update schema migration", runManualUpdateMigrate(args[1:], os.Stdout))
+	case "manual-update-close-rollback":
+		exitOnErr("manual update rollback closure", runManualUpdateCloseRollback(args[1:], os.Stdout))
 	case "manual-update-apply":
 		exitOnErr("manual update", runManualUpdate(args[1:], os.Stdout, true))
 	case "manual-update-happ-probe":

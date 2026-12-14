@@ -265,6 +265,9 @@ func (r *UserRepo) rotateUUIDTx(ctx context.Context, tx pgx.Tx, id, newUUID stri
 	qtx := r.db.Queries.WithTx(tx)
 	oldPGUUID := mustPGUUID(id)
 	newPGUUID := mustPGUUID(newUUID)
+	if err := qtx.SkipLegacyTrafficUUIDMirror(ctx); err != nil {
+		return "", err
+	}
 	if err := observeUUIDRotationStep("clone_user", func() error {
 		return qtx.CloneUserForUUIDRotation(ctx, sqlc.CloneUserForUUIDRotationParams{Uuid: oldPGUUID, Uuid_2: newPGUUID})
 	}); err != nil {

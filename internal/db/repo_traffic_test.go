@@ -90,7 +90,15 @@ func TestCompactTrafficBatchPreservesTotalsAndResumes(t *testing.T) {
 	if err := database.Pool.QueryRow(ctx, `SELECT max(id) FROM traffic_stats WHERE user_uuid=$1`, userUUID).Scan(&high); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.Pool.Exec(ctx, `UPDATE traffic_compaction_state SET phase='backfill',high_id=$1,cursor_id=0,delete_cursor=0 WHERE singleton`, high); err != nil {
+	if _, err := database.Pool.Exec(ctx, `UPDATE traffic_stats SET compacted=false WHERE user_uuid=$1`, userUUID); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{`DELETE FROM traffic_hourly WHERE user_uuid=$1`, `DELETE FROM traffic_last_seen WHERE user_uuid=$1`} {
+		if _, err := database.Pool.Exec(ctx, query, userUUID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := database.Pool.Exec(ctx, `UPDATE traffic_compaction_state SET phase='backfill',high_id=$1,cursor_id=0,delete_cursor=0,allow_delete=true WHERE singleton`, high); err != nil {
 		t.Fatal(err)
 	}
 	if err := repo.CompactTrafficBatch(ctx, 2); err != nil {
@@ -160,6 +168,12 @@ func TestTrafficTimelinesMergeUncompactedHistoryAndGroupBuckets(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := database.Pool.Exec(ctx, `UPDATE traffic_stats SET compacted=false WHERE user_uuid=$1`, userUUID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Pool.Exec(ctx, `DELETE FROM traffic_hourly WHERE user_uuid=$1 AND bucket_start >= $2`, userUUID, day.Add(8*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	var high int64
 	if err := database.Pool.QueryRow(ctx, `SELECT max(id) FROM traffic_stats`).Scan(&high); err != nil {
 		t.Fatal(err)
@@ -196,6 +210,15 @@ func TestLastSeenUsesLegacyFallbackDuringBackfill(t *testing.T) {
 	if _, err := database.Pool.Exec(ctx, `INSERT INTO traffic_stats(user_uuid,collected_at,uplink_bytes) VALUES($1,$2,1)`, userUUID, at); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := database.Pool.Exec(ctx, `UPDATE traffic_stats SET compacted=false WHERE user_uuid=$1`, userUUID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Pool.Exec(ctx, `DELETE FROM traffic_hourly WHERE user_uuid=$1`, userUUID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Pool.Exec(ctx, `DELETE FROM traffic_last_seen WHERE user_uuid=$1`, userUUID); err != nil {
+		t.Fatal(err)
+	}
 	var oldPhase string
 	var oldHigh, oldCursor, oldDelete int64
 	if err := database.Pool.QueryRow(ctx, `SELECT phase,high_id,cursor_id,delete_cursor FROM traffic_compaction_state WHERE singleton`).Scan(&oldPhase, &oldHigh, &oldCursor, &oldDelete); err != nil {
@@ -211,6 +234,12 @@ func TestLastSeenUsesLegacyFallbackDuringBackfill(t *testing.T) {
 			oldDelete,
 		)
 	})
+	if _, err := database.Pool.Exec(ctx, `DELETE FROM traffic_hourly WHERE user_uuid=$1`, userUUID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Pool.Exec(ctx, `DELETE FROM traffic_last_seen WHERE user_uuid=$1`, userUUID); err != nil {
+		t.Fatal(err)
+	}
 	var high int64
 	if err := database.Pool.QueryRow(ctx, `SELECT max(id) FROM traffic_stats`).Scan(&high); err != nil {
 		t.Fatal(err)
@@ -236,4 +265,148 @@ func TestLastSeenUsesLegacyFallbackDuringBackfill(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertLastSeen()
+}
+
+func TestLegacyTrafficWriterMirrorsUntilRollbackWindowCloses(t *testing.T) {
+	database := openTestDB(t)
+	ctx := context.Background()
+	userUUID := uuid.NewString()
+	t.Cleanup(func() { _, _ = database.Pool.Exec(context.Background(), `DELETE FROM users WHERE uuid=$1`, userUUID) })
+	if _, err := database.Pool.Exec(ctx, `INSERT INTO users(uuid,name) VALUES($1,'legacy-writer-test')`, userUUID); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Hour)
+	if _, err := database.Pool.Exec(ctx, `INSERT INTO traffic_stats(user_uuid,exit_tag,collected_at,uplink_bytes) VALUES($1,'exit',$2,11)`, userUUID, at); err != nil {
+		t.Fatal(err)
+	}
+	var compacted bool
+	if err := database.Pool.QueryRow(ctx, `SELECT compacted FROM traffic_stats WHERE user_uuid=$1`, userUUID).Scan(&compacted); err != nil ||
+		!compacted {
+		t.Fatalf("legacy row not marked mirrored: compacted=%v err=%v", compacted, err)
+	}
+	var rawCount int
+	if err := database.Pool.QueryRow(ctx, `SELECT count(*) FROM traffic_stats WHERE user_uuid=$1`, userUUID).Scan(&rawCount); err != nil ||
+		rawCount != 1 {
+		t.Fatalf("rollback history raw count=%d err=%v", rawCount, err)
+	}
+	if _, err := database.Pool.Exec(ctx, `UPDATE traffic_compaction_state SET allow_delete=true WHERE singleton`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Pool.Exec(ctx, `INSERT INTO traffic_stats(user_uuid,exit_tag,collected_at,uplink_bytes) VALUES($1,'exit',$2,13)`, userUUID, at.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Pool.QueryRow(ctx, `SELECT count(*) FROM traffic_stats WHERE user_uuid=$1`, userUUID).Scan(&rawCount); err != nil ||
+		rawCount != 1 {
+		t.Fatalf("post-close raw count=%d err=%v", rawCount, err)
+	}
+	var total int64
+	if err := database.Pool.QueryRow(ctx, `SELECT sum(uplink_bytes) FROM traffic_hourly WHERE user_uuid=$1`, userUUID).Scan(&total); err != nil ||
+		total != 24 {
+		t.Fatalf("mirrored hourly total=%d err=%v", total, err)
+	}
+}
+
+func TestLegacyUUIDRotationMovesMirroredHourlyTraffic(t *testing.T) {
+	database := openTestDB(t)
+	ctx := context.Background()
+	oldUUID, newUUID := uuid.NewString(), uuid.NewString()
+	for _, userUUID := range []string{oldUUID, newUUID} {
+		if _, err := database.Pool.Exec(ctx, `INSERT INTO users(uuid,name) VALUES($1,'legacy-rotation-test')`, userUUID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = database.Pool.Exec(context.Background(), `DELETE FROM users WHERE uuid IN ($1,$2)`, oldUUID, newUUID)
+	})
+	at := time.Now().UTC().Truncate(time.Hour)
+	for i, bytes := range []int{11, 13} {
+		if _, err := database.Pool.Exec(ctx, `INSERT INTO traffic_stats(user_uuid,exit_tag,collected_at,uplink_bytes) VALUES($1,'exit',$2,$3)`, oldUUID, at.Add(time.Duration(i)*time.Hour), bytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := database.Pool.Exec(ctx, `UPDATE traffic_stats SET user_uuid=$2 WHERE user_uuid=$1`, oldUUID, newUUID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Pool.Exec(ctx, `DELETE FROM users WHERE uuid=$1`, oldUUID); err != nil {
+		t.Fatal(err)
+	}
+	var sum int64
+	if err := database.Pool.QueryRow(ctx, `SELECT COALESCE(sum(uplink_bytes),0) FROM traffic_hourly WHERE user_uuid=$1`, newUUID).Scan(&sum); err != nil || sum != 24 {
+		t.Fatalf("rotated hourly sum=%d err=%v", sum, err)
+	}
+	var oldCount int
+	if err := database.Pool.QueryRow(ctx, `SELECT count(*) FROM traffic_hourly WHERE user_uuid=$1`, oldUUID).Scan(&oldCount); err != nil || oldCount != 0 {
+		t.Fatalf("old hourly rows=%d err=%v", oldCount, err)
+	}
+	var last time.Time
+	if err := database.Pool.QueryRow(ctx, `SELECT last_seen_at FROM traffic_last_seen WHERE user_uuid=$1`, newUUID).Scan(&last); err != nil || !last.Equal(at.Add(time.Hour)) {
+		t.Fatalf("new last seen=%s err=%v", last, err)
+	}
+}
+
+func TestUncompactedUUIDRotationDoesNotDoubleCountTail(t *testing.T) {
+	database := openTestDB(t)
+	ctx := context.Background()
+	oldUUID, newUUID := uuid.NewString(), uuid.NewString()
+	for _, userUUID := range []string{oldUUID, newUUID} {
+		if _, err := database.Pool.Exec(ctx, `INSERT INTO users(uuid,name) VALUES($1,'uncompacted-rotation-test')`, userUUID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = database.Pool.Exec(context.Background(), `DELETE FROM users WHERE uuid IN ($1,$2)`, oldUUID, newUUID)
+	})
+	at := time.Now().UTC().Truncate(time.Hour)
+	if _, err := database.Pool.Exec(ctx, `INSERT INTO traffic_stats(user_uuid,exit_tag,collected_at,uplink_bytes) VALUES($1,'exit',$2,17)`, oldUUID, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Pool.Exec(ctx, `UPDATE traffic_stats SET compacted=false WHERE user_uuid=$1`, oldUUID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Pool.Exec(ctx, `DELETE FROM traffic_hourly WHERE user_uuid=$1`, oldUUID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Pool.Exec(ctx, `DELETE FROM traffic_last_seen WHERE user_uuid=$1`, oldUUID); err != nil {
+		t.Fatal(err)
+	}
+	var high int64
+	if err := database.Pool.QueryRow(ctx, `SELECT max(id) FROM traffic_stats`).Scan(&high); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Pool.Exec(ctx, `UPDATE traffic_compaction_state SET phase='backfill',high_id=$1,cursor_id=0,delete_cursor=0,allow_delete=false WHERE singleton`, high); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Pool.Exec(ctx, `UPDATE traffic_stats SET user_uuid=$2 WHERE user_uuid=$1`, oldUUID, newUUID); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewTrafficRepo(database)
+	points, err := repo.TrafficTimelineByBuckets(ctx, newUUID, 48*time.Hour, "1h")
+	if err != nil || len(points) != 1 || points[0].UplinkBytes != 17 {
+		t.Fatalf("before backfill points=%+v err=%v", points, err)
+	}
+	if err = repo.CompactTrafficBatch(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	points, err = repo.TrafficTimelineByBuckets(ctx, newUUID, 48*time.Hour, "1h")
+	if err != nil || len(points) != 1 || points[0].UplinkBytes != 17 {
+		t.Fatalf("after backfill points=%+v err=%v", points, err)
+	}
+}
+
+func TestTrafficTimelineIncludesHourOverlappingWindowStart(t *testing.T) {
+	database := openTestDB(t)
+	ctx := context.Background()
+	userUUID := uuid.NewString()
+	t.Cleanup(func() { _, _ = database.Pool.Exec(context.Background(), `DELETE FROM users WHERE uuid=$1`, userUUID) })
+	if _, err := database.Pool.Exec(ctx, `INSERT INTO users(uuid,name) VALUES($1,'traffic-window-edge-test')`, userUUID); err != nil {
+		t.Fatal(err)
+	}
+	bucket := time.Now().UTC().Truncate(time.Hour).Add(-time.Hour)
+	if _, err := database.Pool.Exec(ctx, `INSERT INTO traffic_hourly(user_uuid,bucket_start,uplink_bytes) VALUES($1,$2,23)`, userUUID, bucket); err != nil {
+		t.Fatal(err)
+	}
+	points, err := NewTrafficRepo(database).TrafficTimelineByBuckets(ctx, userUUID, time.Hour, "1h")
+	if err != nil || len(points) != 1 || points[0].UplinkBytes != 23 {
+		t.Fatalf("overlapping hour points=%+v err=%v", points, err)
+	}
 }

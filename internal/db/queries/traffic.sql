@@ -34,6 +34,12 @@ DELETE FROM traffic_stats WHERE collected_at < $1;
 SELECT user_uuid, last_seen_at AS last_seen
 FROM traffic_last_seen;
 
+-- name: GetTrafficCompactionAllowsDelete :one
+SELECT allow_delete FROM traffic_compaction_state WHERE singleton;
+
+-- name: SkipLegacyTrafficUUIDMirror :exec
+SELECT set_config('ultra.skip_legacy_traffic_uuid_mirror','on',true);
+
 -- name: TrafficTimeline5m :many
 SELECT (date_trunc('hour', bucket_start) + ((extract(minute from bucket_start)::int / 5) * interval '5 minutes'))::timestamptz AS bucket_start,COALESCE(SUM(uplink_bytes),0)::bigint AS uplink_bytes,COALESCE(SUM(downlink_bytes),0)::bigint AS downlink_bytes
 FROM traffic_hourly WHERE user_uuid=$1 AND bucket_start>=NOW()-$2::interval GROUP BY 1 ORDER BY 1;
