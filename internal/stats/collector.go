@@ -96,12 +96,10 @@ func (c *Collector) loop() {
 	}
 	t := time.NewTicker(c.interval)
 	defer t.Stop()
-	prune := time.NewTicker(24 * time.Hour)
+	prune := time.NewTicker(time.Minute)
 	defer prune.Stop()
 	// Prune once on startup so stale rows are removed immediately after a long downtime.
-	if c.state == nil {
-		c.prune()
-	}
+	c.prune()
 	for {
 		select {
 		case <-c.stop:
@@ -123,9 +121,7 @@ func (c *Collector) loop() {
 				c.collect(now)
 			}
 		case <-prune.C:
-			if c.state == nil {
-				c.prune()
-			}
+			c.prune()
 		}
 	}
 }

@@ -17,7 +17,11 @@ func TestMiniAppMutationReportsCorrelationWithoutPrivateInputs(t *testing.T) {
 	})
 	handler := observeMiniAppActions(slog.New(slog.NewJSONHandler(&logs, nil)), mux)
 	id := "60ee404a-26cb-480d-ad3a-e4c5f024c4df"
-	req := httptest.NewRequest(http.MethodPost, "/api/members/private-identity/action?token=private-token", strings.NewReader("private-body"))
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"/api/members/private-identity/action?token=private-token",
+		strings.NewReader("private-body"),
+	)
 	req.Header.Set(miniAppActionIDHeader, id)
 	resp := httptest.NewRecorder()
 	handler.ServeHTTP(resp, req)

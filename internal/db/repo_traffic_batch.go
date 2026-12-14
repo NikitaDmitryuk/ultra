@@ -97,7 +97,10 @@ func (r *TrafficRepo) RecordBatch(ctx context.Context, b runtimestate.TrafficBat
 		if err := q.UpsertBatchAccountUsage(ctx, sqlc.UpsertBatchAccountUsageParams(arg)); err != nil {
 			return err
 		}
-		if err := q.InsertBatchRawTraffic(ctx, sqlc.InsertBatchRawTrafficParams(arg)); err != nil {
+		if err := q.InsertBatchHourlyTraffic(ctx, sqlc.InsertBatchHourlyTrafficParams(arg)); err != nil {
+			return err
+		}
+		if err := q.UpsertBatchLastSeen(ctx, sqlc.UpsertBatchLastSeenParams{Samples: arg.Samples, CollectedAt: arg.CollectedAt}); err != nil {
 			return err
 		}
 		if err := q.UpsertBatchDailyTraffic(ctx, sqlc.UpsertBatchDailyTrafficParams(arg)); err != nil {

@@ -12,10 +12,8 @@ import (
 )
 
 const getLastSeenAll = `-- name: GetLastSeenAll :many
-SELECT user_uuid, MAX(collected_at)::timestamptz AS last_seen
-FROM traffic_stats
-WHERE uplink_bytes + downlink_bytes > 0
-GROUP BY user_uuid
+SELECT user_uuid, last_seen_at AS last_seen
+FROM traffic_last_seen
 `
 
 type GetLastSeenAllRow struct {
@@ -198,13 +196,8 @@ func (q *Queries) PruneOldTrafficSamples(ctx context.Context, collectedAt pgtype
 }
 
 const trafficTimeline1d = `-- name: TrafficTimeline1d :many
-SELECT date_trunc('day', collected_at)::timestamptz AS bucket_start,
-  COALESCE(SUM(uplink_bytes), 0)::bigint AS uplink_bytes,
-  COALESCE(SUM(downlink_bytes), 0)::bigint AS downlink_bytes
-FROM traffic_stats
-WHERE user_uuid=$1 AND collected_at >= NOW() - $2::interval
-GROUP BY bucket_start
-ORDER BY bucket_start
+SELECT (date_trunc('day', bucket_start AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS bucket_start,COALESCE(SUM(uplink_bytes),0)::bigint AS uplink_bytes,COALESCE(SUM(downlink_bytes),0)::bigint AS downlink_bytes
+FROM traffic_hourly WHERE user_uuid=$1 AND bucket_start>=NOW()-$2::interval GROUP BY 1 ORDER BY 1
 `
 
 type TrafficTimeline1dParams struct {
@@ -213,9 +206,9 @@ type TrafficTimeline1dParams struct {
 }
 
 type TrafficTimeline1dRow struct {
-	BucketStart   pgtype.Timestamptz `json:"bucket_start"`
-	UplinkBytes   int64              `json:"uplink_bytes"`
-	DownlinkBytes int64              `json:"downlink_bytes"`
+	BucketStart   interface{} `json:"bucket_start"`
+	UplinkBytes   int64       `json:"uplink_bytes"`
+	DownlinkBytes int64       `json:"downlink_bytes"`
 }
 
 func (q *Queries) TrafficTimeline1d(ctx context.Context, arg TrafficTimeline1dParams) ([]TrafficTimeline1dRow, error) {
@@ -239,13 +232,8 @@ func (q *Queries) TrafficTimeline1d(ctx context.Context, arg TrafficTimeline1dPa
 }
 
 const trafficTimeline1h = `-- name: TrafficTimeline1h :many
-SELECT date_trunc('hour', collected_at)::timestamptz AS bucket_start,
-  COALESCE(SUM(uplink_bytes), 0)::bigint AS uplink_bytes,
-  COALESCE(SUM(downlink_bytes), 0)::bigint AS downlink_bytes
-FROM traffic_stats
-WHERE user_uuid=$1 AND collected_at >= NOW() - $2::interval
-GROUP BY bucket_start
-ORDER BY bucket_start
+SELECT date_trunc('hour', bucket_start)::timestamptz AS bucket_start,COALESCE(SUM(uplink_bytes),0)::bigint AS uplink_bytes,COALESCE(SUM(downlink_bytes),0)::bigint AS downlink_bytes
+FROM traffic_hourly WHERE user_uuid=$1 AND bucket_start>=NOW()-$2::interval GROUP BY 1 ORDER BY 1
 `
 
 type TrafficTimeline1hParams struct {
@@ -280,13 +268,8 @@ func (q *Queries) TrafficTimeline1h(ctx context.Context, arg TrafficTimeline1hPa
 }
 
 const trafficTimeline5m = `-- name: TrafficTimeline5m :many
-SELECT (date_trunc('hour', collected_at) + ((extract(minute from collected_at)::int / 5) * interval '5 minutes'))::timestamptz AS bucket_start,
-  COALESCE(SUM(uplink_bytes), 0)::bigint AS uplink_bytes,
-  COALESCE(SUM(downlink_bytes), 0)::bigint AS downlink_bytes
-FROM traffic_stats
-WHERE user_uuid=$1 AND collected_at >= NOW() - $2::interval
-GROUP BY bucket_start
-ORDER BY bucket_start
+SELECT (date_trunc('hour', bucket_start) + ((extract(minute from bucket_start)::int / 5) * interval '5 minutes'))::timestamptz AS bucket_start,COALESCE(SUM(uplink_bytes),0)::bigint AS uplink_bytes,COALESCE(SUM(downlink_bytes),0)::bigint AS downlink_bytes
+FROM traffic_hourly WHERE user_uuid=$1 AND bucket_start>=NOW()-$2::interval GROUP BY 1 ORDER BY 1
 `
 
 type TrafficTimeline5mParams struct {
@@ -321,13 +304,8 @@ func (q *Queries) TrafficTimeline5m(ctx context.Context, arg TrafficTimeline5mPa
 }
 
 const trafficTimeline6h = `-- name: TrafficTimeline6h :many
-SELECT (date_trunc('day', collected_at) + ((extract(hour from collected_at)::int / 6) * interval '6 hours'))::timestamptz AS bucket_start,
-  COALESCE(SUM(uplink_bytes), 0)::bigint AS uplink_bytes,
-  COALESCE(SUM(downlink_bytes), 0)::bigint AS downlink_bytes
-FROM traffic_stats
-WHERE user_uuid=$1 AND collected_at >= NOW() - $2::interval
-GROUP BY bucket_start
-ORDER BY bucket_start
+SELECT ((date_trunc('day', bucket_start AT TIME ZONE 'UTC') + ((extract(hour from bucket_start AT TIME ZONE 'UTC')::int / 6) * interval '6 hours')) AT TIME ZONE 'UTC') AS bucket_start,COALESCE(SUM(uplink_bytes),0)::bigint AS uplink_bytes,COALESCE(SUM(downlink_bytes),0)::bigint AS downlink_bytes
+FROM traffic_hourly WHERE user_uuid=$1 AND bucket_start>=NOW()-$2::interval GROUP BY 1 ORDER BY 1
 `
 
 type TrafficTimeline6hParams struct {
@@ -336,9 +314,9 @@ type TrafficTimeline6hParams struct {
 }
 
 type TrafficTimeline6hRow struct {
-	BucketStart   pgtype.Timestamptz `json:"bucket_start"`
-	UplinkBytes   int64              `json:"uplink_bytes"`
-	DownlinkBytes int64              `json:"downlink_bytes"`
+	BucketStart   interface{} `json:"bucket_start"`
+	UplinkBytes   int64       `json:"uplink_bytes"`
+	DownlinkBytes int64       `json:"downlink_bytes"`
 }
 
 func (q *Queries) TrafficTimeline6h(ctx context.Context, arg TrafficTimeline6hParams) ([]TrafficTimeline6hRow, error) {

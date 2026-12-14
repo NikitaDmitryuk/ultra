@@ -78,30 +78,71 @@ func runManualUpdateSequence(ctx context.Context, targets []manualUpdateTarget, 
 		activateErr := ops.Activate(ctx, target)
 		state, stateErr := ops.ReadState(ctx, target)
 		if stateErr != nil {
-			return &manualUpdateUncertainError{err: fmt.Errorf("resolve activation outcome for %s %s (activation error: %v): read state: %w", target.Role, target.ID, activateErr, stateErr)}
+			return &manualUpdateUncertainError{
+				err: fmt.Errorf(
+					"resolve activation outcome for %s %s (activation error: %v): read state: %w",
+					target.Role,
+					target.ID,
+					activateErr,
+					stateErr,
+				),
+			}
 		}
 		if state == manualUpdateStateRolledBack {
 			if ops.VerifyRecovery != nil {
 				if err := ops.VerifyRecovery(ctx, target); err != nil {
-					return &manualUpdateUncertainError{err: fmt.Errorf("verify automatically restored %s %s: %w", target.Role, target.ID, err)}
+					return &manualUpdateUncertainError{
+						err: fmt.Errorf("verify automatically restored %s %s: %w", target.Role, target.ID, err),
+					}
 				}
 			}
-			return fmt.Errorf("activate %s %s: node restored its previous binaries (activation error: %v)", target.Role, target.ID, activateErr)
+			return fmt.Errorf(
+				"activate %s %s: node restored its previous binaries (activation error: %v)",
+				target.Role,
+				target.ID,
+				activateErr,
+			)
 		}
 		if state != manualUpdateStateActivated {
 			if state != manualUpdateStatePrepared {
-				return &manualUpdateUncertainError{err: fmt.Errorf("resolve activation outcome for %s %s: durable state is %q (activation error: %v)", target.Role, target.ID, state, activateErr)}
+				return &manualUpdateUncertainError{
+					err: fmt.Errorf(
+						"resolve activation outcome for %s %s: durable state is %q (activation error: %v)",
+						target.Role,
+						target.ID,
+						state,
+						activateErr,
+					),
+				}
 			}
 			if activateErr != nil {
-				return &manualUpdateUncertainError{err: fmt.Errorf("activate %s %s: %w (durable state remains %q; submitted job may still be queued or running)", target.Role, target.ID, activateErr, state)}
+				return &manualUpdateUncertainError{
+					err: fmt.Errorf(
+						"activate %s %s: %w (durable state remains %q; submitted job may still be queued or running)",
+						target.Role,
+						target.ID,
+						activateErr,
+						state,
+					),
+				}
 			}
-			return &manualUpdateUncertainError{err: fmt.Errorf("activate %s %s returned success but durable state is %q", target.Role, target.ID, state)}
+			return &manualUpdateUncertainError{
+				err: fmt.Errorf("activate %s %s returned success but durable state is %q", target.Role, target.ID, state),
+			}
 		}
 
 		if err := ops.VerifyTraffic(ctx, target); err != nil {
 			rollbackErr := ops.Rollback(ctx, target)
 			if rollbackErr != nil {
-				return &manualUpdateUncertainError{err: fmt.Errorf("verify traffic for activated %s %s: %v; rollback failed: %w", target.Role, target.ID, err, rollbackErr)}
+				return &manualUpdateUncertainError{
+					err: fmt.Errorf(
+						"verify traffic for activated %s %s: %v; rollback failed: %w",
+						target.Role,
+						target.ID,
+						err,
+						rollbackErr,
+					),
+				}
 			}
 			return fmt.Errorf("verify traffic for activated %s %s: %w (node rolled back)", target.Role, target.ID, err)
 		}
@@ -113,7 +154,8 @@ func validateManualUpdateSequence(targets []manualUpdateTarget, ops manualUpdate
 	if len(targets) < 2 {
 		return errors.New("manual update requires at least one exit and exactly one bridge")
 	}
-	if ops.Prepare == nil || ops.AcquireVerifiedFence == nil || ops.Activate == nil || ops.ReadState == nil || ops.VerifyTraffic == nil || ops.Rollback == nil {
+	if ops.Prepare == nil || ops.AcquireVerifiedFence == nil || ops.Activate == nil || ops.ReadState == nil || ops.VerifyTraffic == nil ||
+		ops.Rollback == nil {
 		return errors.New("manual update sequence callbacks must all be configured")
 	}
 	seen := make(map[string]bool, len(targets))

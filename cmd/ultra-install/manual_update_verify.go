@@ -46,7 +46,12 @@ func manualUpdateBaselineVerifier(
 	}
 }
 
-func manualUpdateBaselineVerifierWithCall(ctx context.Context, routes []replacementPingRoute, stagedInstaller string, call func([]string) ([]byte, error)) error {
+func manualUpdateBaselineVerifierWithCall(
+	ctx context.Context,
+	routes []replacementPingRoute,
+	stagedInstaller string,
+	call func([]string) ([]byte, error),
+) error {
 	if !validManualUpdateStagedInstaller(stagedInstaller) {
 		return errors.New("manual update staged verifier unavailable")
 	}
@@ -131,7 +136,7 @@ func manualUpdateTrafficVerifierWithCall(
 				probeArgs = append(probeArgs, "--allow-unpublished")
 			}
 			if _, err = call(ctx, probeArgs, payload); err != nil {
-				return fmt.Errorf("Happ exit ping probe failed for %s: %w", route.ID, err)
+				return fmt.Errorf("happ exit ping probe failed for %s: %w", route.ID, err)
 			}
 		}
 		return nil
@@ -157,31 +162,48 @@ func runManualUpdateHappProbe(args []string) error {
 	return runManualUpdateHappProbeForSpecWithMode(os.Stdin, os.Stdout, config.LoadSpec, allowUnpublished)
 }
 
-// The spec loader is injectable so policy validation can be tested without
-// touching a host configuration or network.
-func runManualUpdateHappProbeForSpec(input io.Reader, output io.Writer, loadSpec func(string) (*config.Spec, error)) error {
-	return runManualUpdateHappProbeForSpecWithMode(input, output, loadSpec, false)
-}
-
-func runManualUpdateHappProbeForSpecWithMode(input io.Reader, output io.Writer, loadSpec func(string) (*config.Spec, error), allowUnpublished bool) error {
+func runManualUpdateHappProbeForSpecWithMode(
+	input io.Reader,
+	output io.Writer,
+	loadSpec func(string) (*config.Spec, error),
+	allowUnpublished bool,
+) error {
 	return runManualUpdateHappProbeForSpecWithModeAndProbe(input, output, loadSpec, allowUnpublished, probeReplacementPing)
 }
 
-func runManualUpdateHappProbeForSpecWithModeAndProbe(input io.Reader, output io.Writer, loadSpec func(string) (*config.Spec, error), allowUnpublished bool, probe func(context.Context, *config.Spec, replacementPingRoute) error) error {
-	return runManualUpdateHappProbeWith(input, output, loadSpec, func(ctx context.Context, spec *config.Spec, route replacementPingRoute) error {
-		if allowUnpublished {
-			// This only affects the isolated candidate config. It does not write
-			// the live spec or publish Happ metadata before bridge cutover.
-			candidate := *spec
-			candidate.ExitPing = true
-			candidate.HappExitPing = true
-			spec = &candidate
-		}
-		return probe(ctx, spec, route)
-	}, allowUnpublished)
+func runManualUpdateHappProbeForSpecWithModeAndProbe(
+	input io.Reader,
+	output io.Writer,
+	loadSpec func(string) (*config.Spec, error),
+	allowUnpublished bool,
+	probe func(context.Context, *config.Spec, replacementPingRoute) error,
+) error {
+	return runManualUpdateHappProbeWith(
+		input,
+		output,
+		loadSpec,
+		func(ctx context.Context, spec *config.Spec, route replacementPingRoute) error {
+			if allowUnpublished {
+				// This only affects the isolated candidate config. It does not write
+				// the live spec or publish Happ metadata before bridge cutover.
+				candidate := *spec
+				candidate.ExitPing = true
+				candidate.HappExitPing = true
+				spec = &candidate
+			}
+			return probe(ctx, spec, route)
+		},
+		allowUnpublished,
+	)
 }
 
-func runManualUpdateHappProbeWith(input io.Reader, output io.Writer, loadSpec func(string) (*config.Spec, error), probe func(context.Context, *config.Spec, replacementPingRoute) error, allowUnpublished bool) error {
+func runManualUpdateHappProbeWith(
+	input io.Reader,
+	output io.Writer,
+	loadSpec func(string) (*config.Spec, error),
+	probe func(context.Context, *config.Spec, replacementPingRoute) error,
+	allowUnpublished bool,
+) error {
 	if input == nil || output == nil {
 		return errors.New("manual_update_happ_probe_invalid")
 	}

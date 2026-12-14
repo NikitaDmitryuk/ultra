@@ -74,7 +74,8 @@ func TestManualReissueLogsBlockedTrafficStatsAndRollsBack(t *testing.T) {
 		t.Fatalf("failed reissue did not preserve the old subscription: id=%q err=%v", id, err)
 	}
 	var statsOwner string
-	if err := d.Pool.QueryRow(ctx, `SELECT user_uuid::text FROM traffic_stats WHERE id=$1`, rowID).Scan(&statsOwner); err != nil || statsOwner != user.UUID {
+	if err := d.Pool.QueryRow(ctx, `SELECT user_uuid::text FROM traffic_stats WHERE id=$1`, rowID).Scan(&statsOwner); err != nil ||
+		statsOwner != user.UUID {
 		t.Fatalf("failed reissue changed traffic history: owner=%q err=%v", statsOwner, err)
 	}
 }

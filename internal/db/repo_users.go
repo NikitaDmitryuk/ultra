@@ -270,6 +270,18 @@ func (r *UserRepo) rotateUUIDTx(ctx context.Context, tx pgx.Tx, id, newUUID stri
 	}); err != nil {
 		return "", err
 	}
+	if _, err := tx.Exec(ctx, `INSERT INTO traffic_hourly(user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes) SELECT $2,bucket_start,exit_tag,uplink_bytes,downlink_bytes FROM traffic_hourly WHERE user_uuid=$1 ON CONFLICT(user_uuid,bucket_start,exit_tag) DO UPDATE SET uplink_bytes=traffic_hourly.uplink_bytes+EXCLUDED.uplink_bytes,downlink_bytes=traffic_hourly.downlink_bytes+EXCLUDED.downlink_bytes`, oldPGUUID, newPGUUID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM traffic_hourly WHERE user_uuid=$1`, oldPGUUID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO traffic_last_seen(user_uuid,last_seen_at) SELECT $2,last_seen_at FROM traffic_last_seen WHERE user_uuid=$1 ON CONFLICT(user_uuid) DO UPDATE SET last_seen_at=GREATEST(traffic_last_seen.last_seen_at,EXCLUDED.last_seen_at)`, oldPGUUID, newPGUUID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM traffic_last_seen WHERE user_uuid=$1`, oldPGUUID); err != nil {
+		return "", err
+	}
 	if err := observeUUIDRotationStep("traffic_stats", func() error {
 		return qtx.MoveTrafficStatsUserUUID(ctx, sqlc.MoveTrafficStatsUserUUIDParams{UserUuid: oldPGUUID, UserUuid_2: newPGUUID})
 	}); err != nil {
@@ -344,7 +356,15 @@ func observeUUIDRotationStep(stage string, run func() error) error {
 	err := run()
 	elapsed := time.Since(started)
 	if err != nil {
-		slog.Warn("UUID rotation step failed", "stage", stage, "duration_ms", elapsed.Milliseconds(), "failure_class", uuidRotationFailureClass(err))
+		slog.Warn(
+			"UUID rotation step failed",
+			"stage",
+			stage,
+			"duration_ms",
+			elapsed.Milliseconds(),
+			"failure_class",
+			uuidRotationFailureClass(err),
+		)
 		return err
 	}
 	if elapsed >= 250*time.Millisecond {

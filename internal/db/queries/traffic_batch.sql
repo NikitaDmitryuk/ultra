@@ -25,7 +25,7 @@ INSERT INTO account_exit_usage(account_id,exit_id,period,uplink_bytes,downlink_b
  downlink_bytes=account_exit_usage.downlink_bytes+EXCLUDED.downlink_bytes,
  charged_bytes=GREATEST(account_exit_usage.charged_bytes,EXCLUDED.charged_bytes);
 
--- name: InsertBatchRawTraffic :exec
+-- name: InsertBatchHourlyTraffic :exec
 WITH input AS (
  SELECT (value->>'account_id')::uuid AS account_id,value->>'exit_id' AS exit_id,
  value->>'exit_tag' AS exit_tag,value->>'period' AS period,
@@ -33,10 +33,24 @@ WITH input AS (
  (value->>'charge_total_bytes')::bigint AS charge_total_bytes
  FROM jsonb_array_elements(sqlc.arg(samples)::jsonb)
 ), collected AS (SELECT sqlc.arg(collected_at)::timestamptz AS at)
-INSERT INTO traffic_stats(user_uuid,exit_tag,collected_at,uplink_bytes,downlink_bytes)
- SELECT u.uuid,s.exit_tag,c.at,SUM(s.uplink_bytes)::bigint,SUM(s.downlink_bytes)::bigint
+INSERT INTO traffic_hourly(user_uuid,exit_tag,bucket_start,uplink_bytes,downlink_bytes)
+ SELECT u.uuid,s.exit_tag,date_trunc('hour',c.at),SUM(s.uplink_bytes)::bigint,SUM(s.downlink_bytes)::bigint
  FROM input s JOIN users u USING(account_id) CROSS JOIN collected c
- WHERE s.uplink_bytes>0 OR s.downlink_bytes>0 GROUP BY u.uuid,s.exit_tag,c.at;
+ WHERE s.uplink_bytes>0 OR s.downlink_bytes>0 GROUP BY u.uuid,s.exit_tag,date_trunc('hour',c.at)
+ ON CONFLICT(user_uuid,bucket_start,exit_tag) DO UPDATE SET
+ uplink_bytes=traffic_hourly.uplink_bytes+EXCLUDED.uplink_bytes,
+ downlink_bytes=traffic_hourly.downlink_bytes+EXCLUDED.downlink_bytes;
+
+-- name: UpsertBatchLastSeen :exec
+WITH input AS (
+ SELECT (value->>'account_id')::uuid AS account_id,
+ (value->>'uplink_bytes')::bigint AS uplink_bytes,(value->>'downlink_bytes')::bigint AS downlink_bytes
+ FROM jsonb_array_elements(sqlc.arg(samples)::jsonb)
+)
+INSERT INTO traffic_last_seen(user_uuid,last_seen_at)
+ SELECT u.uuid,sqlc.arg(collected_at)::timestamptz FROM input s JOIN users u USING(account_id)
+ WHERE s.uplink_bytes>0 OR s.downlink_bytes>0 GROUP BY u.uuid
+ ON CONFLICT(user_uuid) DO UPDATE SET last_seen_at=GREATEST(traffic_last_seen.last_seen_at,EXCLUDED.last_seen_at);
 
 -- name: UpsertBatchDailyTraffic :exec
 WITH input AS (

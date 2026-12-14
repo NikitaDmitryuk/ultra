@@ -10,6 +10,7 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/db/sqlc"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // TrafficSample is a single per-user traffic delta collected from Xray.
@@ -70,7 +71,7 @@ func (r *TelegramRepo) TrafficTimelineByBuckets(
 	window time.Duration,
 	bucket string,
 ) ([]TrafficTimelinePoint, error) {
-	return trafficTimelineByBuckets(ctx, r.db.Queries, userUUID, window, bucket)
+	return trafficTimelineByBuckets(ctx, r.db.Pool, userUUID, window, bucket)
 }
 
 func trafficBucketExpr(bucket string) (string, error) {
@@ -113,13 +114,11 @@ func (r *TrafficRepo) RecordSamples(ctx context.Context, samples []TrafficSample
 		if err != nil {
 			return err
 		}
-		if err := q.InsertTrafficSample(ctx, sqlc.InsertTrafficSampleParams{
-			UserUuid:      userUUID,
-			ExitTag:       s.ExitTag,
-			CollectedAt:   toPGTime(s.CollectedAt),
-			UplinkBytes:   s.UplinkBytes,
-			DownlinkBytes: s.DownlinkBytes,
-		}); err != nil {
+		bucket := s.CollectedAt.UTC().Truncate(time.Hour)
+		if _, err := tx.Exec(ctx, `INSERT INTO traffic_hourly(user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes) VALUES($1,$2,$3,$4,$5) ON CONFLICT(user_uuid,bucket_start,exit_tag) DO UPDATE SET uplink_bytes=traffic_hourly.uplink_bytes+EXCLUDED.uplink_bytes,downlink_bytes=traffic_hourly.downlink_bytes+EXCLUDED.downlink_bytes`, userUUID, toPGTime(bucket), s.ExitTag, s.UplinkBytes, s.DownlinkBytes); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO traffic_last_seen(user_uuid,last_seen_at) VALUES($1,$2) ON CONFLICT(user_uuid) DO UPDATE SET last_seen_at=GREATEST(traffic_last_seen.last_seen_at,EXCLUDED.last_seen_at)`, userUUID, toPGTime(s.CollectedAt)); err != nil {
 			return err
 		}
 		if s.ExitTag != "" {
@@ -215,35 +214,128 @@ func (r *TrafficRepo) TrafficTimelineByBuckets(
 	window time.Duration,
 	bucket string,
 ) ([]TrafficTimelinePoint, error) {
-	return trafficTimelineByBuckets(ctx, r.db.Queries, userUUID, window, bucket)
+	return trafficTimelineByBuckets(ctx, r.db.Pool, userUUID, window, bucket)
 }
 
 // PruneOldSamples deletes raw traffic samples older than the given retention period.
 // Monthly aggregates in monthly_traffic are not affected — they are permanent.
 // Returns the number of rows deleted.
 func (r *TrafficRepo) PruneOldSamples(ctx context.Context, retention time.Duration) (int64, error) {
+	if err := r.CompactTrafficBatch(ctx, 10_000); err != nil {
+		return 0, err
+	}
 	cutoff := time.Now().Add(-retention)
-	result := r.db.orm.WithContext(ctx).Table("traffic_stats").Where("collected_at < ?", cutoff).Delete(&struct{}{})
-	return result.RowsAffected, result.Error
+	if _, err := r.db.Pool.Exec(ctx, `DELETE FROM traffic_hourly WHERE bucket_start < $1`, cutoff); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
+// CompactTrafficBatch folds a bounded, checkpointed range of legacy samples into
+// hourly buckets. Each batch and its cursor advance commit together, so restart is safe.
+func (r *TrafficRepo) CompactTrafficBatch(ctx context.Context, limit int) error {
+	if limit < 1 {
+		return nil
+	}
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(817365007)`); err != nil {
+		return err
+	}
+	var phase string
+	var high, cursor, deleteCursor int64
+	if err = tx.QueryRow(ctx, `SELECT phase,high_id,cursor_id,delete_cursor FROM traffic_compaction_state WHERE singleton FOR UPDATE`).Scan(&phase, &high, &cursor, &deleteCursor); err != nil {
+		return err
+	}
+	switch phase {
+	case "done":
+		return tx.Commit(ctx)
+	case "backfill":
+		var next int64
+		if err = tx.QueryRow(ctx, `SELECT COALESCE(MAX(id),$1) FROM (SELECT id FROM traffic_stats WHERE id>$1 AND id<=$2 ORDER BY id LIMIT $3) s`, cursor, high, limit).Scan(&next); err != nil {
+			return err
+		}
+		if next > cursor {
+			_, err = tx.Exec(ctx, `INSERT INTO traffic_hourly(user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes)
+SELECT user_uuid,date_trunc('hour',collected_at),exit_tag,SUM(uplink_bytes),SUM(downlink_bytes) FROM traffic_stats WHERE id>$1 AND id<=$2 GROUP BY user_uuid,date_trunc('hour',collected_at),exit_tag
+ON CONFLICT(user_uuid,bucket_start,exit_tag) DO UPDATE SET uplink_bytes=traffic_hourly.uplink_bytes+EXCLUDED.uplink_bytes,downlink_bytes=traffic_hourly.downlink_bytes+EXCLUDED.downlink_bytes`, cursor, next)
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(
+				ctx,
+				`INSERT INTO traffic_last_seen(user_uuid,last_seen_at) SELECT user_uuid,MAX(collected_at) FROM traffic_stats WHERE id>$1 AND id<=$2 AND uplink_bytes+downlink_bytes>0 GROUP BY user_uuid ON CONFLICT(user_uuid) DO UPDATE SET last_seen_at=GREATEST(traffic_last_seen.last_seen_at,EXCLUDED.last_seen_at)`,
+				cursor,
+				next,
+			)
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET cursor_id=$1 WHERE singleton`, next)
+			if err != nil {
+				return err
+			}
+		} else {
+			_, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET phase='delete' WHERE singleton`)
+			if err != nil {
+				return err
+			}
+		}
+	case "delete":
+		var next int64
+		if err = tx.QueryRow(ctx, `SELECT COALESCE(MAX(id),$1) FROM (SELECT id FROM traffic_stats WHERE id>$1 AND id<=$2 ORDER BY id LIMIT $3) s`, deleteCursor, high, limit).Scan(&next); err != nil {
+			return err
+		}
+		if next > deleteCursor {
+			if _, err = tx.Exec(ctx, `DELETE FROM traffic_stats WHERE id>$1 AND id<=$2`, deleteCursor, next); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET delete_cursor=$1 WHERE singleton`, next); err != nil {
+				return err
+			}
+		} else {
+			if _, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET phase='done' WHERE singleton`); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // GetLastSeenAll returns the most recent activity timestamp for each user that has ever
 // transferred traffic. Users with no traffic samples are omitted.
 func (r *TrafficRepo) GetLastSeenAll(ctx context.Context) ([]UserLastSeen, error) {
-	rows, err := r.db.Queries.GetLastSeenAll(ctx)
+	rows, err := r.db.Pool.Query(ctx, `WITH compaction AS (
+		SELECT phase,cursor_id,high_id FROM traffic_compaction_state WHERE singleton
+	), history AS (
+		SELECT user_uuid,last_seen_at FROM traffic_last_seen
+		UNION ALL
+		SELECT t.user_uuid,t.collected_at FROM traffic_stats t CROSS JOIN compaction c
+		WHERE c.phase='backfill' AND t.id>c.cursor_id AND t.id<=c.high_id AND t.uplink_bytes+t.downlink_bytes>0
+	)
+	SELECT user_uuid,MAX(last_seen_at)::timestamptz AS last_seen FROM history GROUP BY user_uuid`)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]UserLastSeen, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, UserLastSeen{UserUUID: fromPGUUID(row.UserUuid), LastSeen: timeFromPG(row.LastSeen)})
+	defer rows.Close()
+	out := make([]UserLastSeen, 0)
+	for rows.Next() {
+		var userUUID pgtype.UUID
+		var lastSeen pgtype.Timestamptz
+		if err := rows.Scan(&userUUID, &lastSeen); err != nil {
+			return nil, err
+		}
+		out = append(out, UserLastSeen{UserUUID: fromPGUUID(userUUID), LastSeen: timeFromPG(lastSeen)})
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func trafficTimelineByBuckets(
 	ctx context.Context,
-	q *sqlc.Queries,
+	pool *pgxpool.Pool,
 	userUUID string,
 	window time.Duration,
 	bucket string,
@@ -252,69 +344,35 @@ func trafficTimelineByBuckets(
 	if err != nil {
 		return nil, err
 	}
-	interval := toPGInterval(window)
-	var queryErr error
-	var out []TrafficTimelinePoint
-	switch bucket {
-	case "5m":
-		var rows []sqlc.TrafficTimeline5mRow
-		rows, queryErr = q.TrafficTimeline5m(ctx, sqlc.TrafficTimeline5mParams{UserUuid: pgUUID, Column2: interval})
-		out = trafficTimelineFrom5m(rows)
-	case "1h":
-		var rows []sqlc.TrafficTimeline1hRow
-		rows, queryErr = q.TrafficTimeline1h(ctx, sqlc.TrafficTimeline1hParams{UserUuid: pgUUID, Column2: interval})
-		out = trafficTimelineFrom1h(rows)
-	case "6h":
-		var rows []sqlc.TrafficTimeline6hRow
-		rows, queryErr = q.TrafficTimeline6h(ctx, sqlc.TrafficTimeline6hParams{UserUuid: pgUUID, Column2: interval})
-		out = trafficTimelineFrom6h(rows)
-	case "1d":
-		var rows []sqlc.TrafficTimeline1dRow
-		rows, queryErr = q.TrafficTimeline1d(ctx, sqlc.TrafficTimeline1dParams{UserUuid: pgUUID, Column2: interval})
-		out = trafficTimelineFrom1d(rows)
-	default:
+	group := map[string]string{
+		"5m": "(date_trunc('hour', bucket_start) + ((extract(minute from bucket_start)::int / 5) * interval '5 minutes'))",
+		"1h": "date_trunc('hour', bucket_start)",
+		"6h": "((date_trunc('day', bucket_start AT TIME ZONE 'UTC') + ((extract(hour from bucket_start AT TIME ZONE 'UTC')::int / 6) * interval '6 hours')) AT TIME ZONE 'UTC')",
+		"1d": "(date_trunc('day', bucket_start AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')",
+	}[bucket]
+	if group == "" {
 		return nil, fmt.Errorf("unsupported bucket: %s", bucket)
 	}
-	if queryErr != nil {
-		return nil, queryErr
+	query := `WITH compaction AS (SELECT phase,cursor_id,high_id FROM traffic_compaction_state WHERE singleton), history AS (
+ SELECT user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes FROM traffic_hourly
+ UNION ALL
+ SELECT t.user_uuid,date_trunc('hour',t.collected_at),t.exit_tag,t.uplink_bytes,t.downlink_bytes FROM traffic_stats t CROSS JOIN compaction c
+ WHERE c.phase='backfill' AND t.id>c.cursor_id AND t.id<=c.high_id
+) SELECT ` + group + ` AS bucket_start,SUM(h.uplink_bytes)::bigint,SUM(h.downlink_bytes)::bigint FROM history h
+WHERE h.user_uuid=$1 AND h.bucket_start>=NOW()-$2::interval GROUP BY 1 ORDER BY 1`
+	rows, err := pool.Query(ctx, query, pgUUID, toPGInterval(window))
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
-}
-
-func trafficTimelinePoint(bucketStart pgtype.Timestamptz, uplink, downlink int64) TrafficTimelinePoint {
-	p := TrafficTimelinePoint{BucketStart: timeFromPG(bucketStart), UplinkBytes: uplink, DownlinkBytes: downlink}
-	p.TotalBytes = p.UplinkBytes + p.DownlinkBytes
-	return p
-}
-
-func trafficTimelineFrom5m(rows []sqlc.TrafficTimeline5mRow) []TrafficTimelinePoint {
-	out := make([]TrafficTimelinePoint, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, trafficTimelinePoint(row.BucketStart, row.UplinkBytes, row.DownlinkBytes))
+	defer rows.Close()
+	out := []TrafficTimelinePoint{}
+	for rows.Next() {
+		var p TrafficTimelinePoint
+		if err := rows.Scan(&p.BucketStart, &p.UplinkBytes, &p.DownlinkBytes); err != nil {
+			return nil, err
+		}
+		p.TotalBytes = p.UplinkBytes + p.DownlinkBytes
+		out = append(out, p)
 	}
-	return out
-}
-
-func trafficTimelineFrom1h(rows []sqlc.TrafficTimeline1hRow) []TrafficTimelinePoint {
-	out := make([]TrafficTimelinePoint, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, trafficTimelinePoint(row.BucketStart, row.UplinkBytes, row.DownlinkBytes))
-	}
-	return out
-}
-
-func trafficTimelineFrom6h(rows []sqlc.TrafficTimeline6hRow) []TrafficTimelinePoint {
-	out := make([]TrafficTimelinePoint, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, trafficTimelinePoint(row.BucketStart, row.UplinkBytes, row.DownlinkBytes))
-	}
-	return out
-}
-
-func trafficTimelineFrom1d(rows []sqlc.TrafficTimeline1dRow) []TrafficTimelinePoint {
-	out := make([]TrafficTimelinePoint, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, trafficTimelinePoint(row.BucketStart, row.UplinkBytes, row.DownlinkBytes))
-	}
-	return out
+	return out, rows.Err()
 }
