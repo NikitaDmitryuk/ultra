@@ -159,6 +159,17 @@ func (q *Queries) GetMonthlyUser(ctx context.Context, arg GetMonthlyUserParams) 
 	return i, err
 }
 
+const getTrafficCompactionAllowsDelete = `-- name: GetTrafficCompactionAllowsDelete :one
+SELECT allow_delete FROM traffic_compaction_state WHERE singleton
+`
+
+func (q *Queries) GetTrafficCompactionAllowsDelete(ctx context.Context) (bool, error) {
+	row := q.db.QueryRow(ctx, getTrafficCompactionAllowsDelete)
+	var allow_delete bool
+	err := row.Scan(&allow_delete)
+	return allow_delete, err
+}
+
 const insertTrafficSample = `-- name: InsertTrafficSample :exec
 INSERT INTO traffic_stats(user_uuid, collected_at, uplink_bytes, downlink_bytes,exit_tag)
 VALUES($1, $2, $3, $4,$5)
@@ -193,6 +204,15 @@ func (q *Queries) PruneOldTrafficSamples(ctx context.Context, collectedAt pgtype
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const skipLegacyTrafficUUIDMirror = `-- name: SkipLegacyTrafficUUIDMirror :exec
+SELECT set_config('ultra.skip_legacy_traffic_uuid_mirror','on',true)
+`
+
+func (q *Queries) SkipLegacyTrafficUUIDMirror(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, skipLegacyTrafficUUIDMirror)
+	return err
 }
 
 const trafficTimeline1d = `-- name: TrafficTimeline1d :many

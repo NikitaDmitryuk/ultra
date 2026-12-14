@@ -251,6 +251,7 @@ type TrafficCompactionState struct {
 	CursorID     int64  `json:"cursor_id"`
 	DeleteCursor int64  `json:"delete_cursor"`
 	Phase        string `json:"phase"`
+	AllowDelete  bool   `json:"allow_delete"`
 }
 
 type TrafficHourly struct {
@@ -273,6 +274,7 @@ type TrafficStat struct {
 	UplinkBytes   int64              `json:"uplink_bytes"`
 	DownlinkBytes int64              `json:"downlink_bytes"`
 	ExitTag       string             `json:"exit_tag"`
+	Compacted     bool               `json:"compacted"`
 }
 
 type User struct {

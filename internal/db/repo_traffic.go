@@ -92,6 +92,10 @@ func (r *TrafficRepo) RecordSamples(ctx context.Context, samples []TrafficSample
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 	q := r.db.Queries.WithTx(tx)
+	var allowDelete bool
+	if err := tx.QueryRow(ctx, `SELECT allow_delete FROM traffic_compaction_state WHERE singleton`).Scan(&allowDelete); err != nil {
+		return err
+	}
 	for _, s := range samples {
 		if s.UplinkBytes == 0 && s.DownlinkBytes == 0 {
 			continue
@@ -114,11 +118,21 @@ func (r *TrafficRepo) RecordSamples(ctx context.Context, samples []TrafficSample
 		if err != nil {
 			return err
 		}
-		bucket := s.CollectedAt.UTC().Truncate(time.Hour)
-		if _, err := tx.Exec(ctx, `INSERT INTO traffic_hourly(user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes) VALUES($1,$2,$3,$4,$5) ON CONFLICT(user_uuid,bucket_start,exit_tag) DO UPDATE SET uplink_bytes=traffic_hourly.uplink_bytes+EXCLUDED.uplink_bytes,downlink_bytes=traffic_hourly.downlink_bytes+EXCLUDED.downlink_bytes`, userUUID, toPGTime(bucket), s.ExitTag, s.UplinkBytes, s.DownlinkBytes); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO traffic_last_seen(user_uuid,last_seen_at) VALUES($1,$2) ON CONFLICT(user_uuid) DO UPDATE SET last_seen_at=GREATEST(traffic_last_seen.last_seen_at,EXCLUDED.last_seen_at)`, userUUID, toPGTime(s.CollectedAt)); err != nil {
+		if allowDelete {
+			bucket := s.CollectedAt.UTC().Truncate(time.Hour)
+			if _, err := tx.Exec(ctx, `INSERT INTO traffic_hourly(user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes) VALUES($1,$2,$3,$4,$5) ON CONFLICT(user_uuid,bucket_start,exit_tag) DO UPDATE SET uplink_bytes=traffic_hourly.uplink_bytes+EXCLUDED.uplink_bytes,downlink_bytes=traffic_hourly.downlink_bytes+EXCLUDED.downlink_bytes`, userUUID, toPGTime(bucket), s.ExitTag, s.UplinkBytes, s.DownlinkBytes); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO traffic_last_seen(user_uuid,last_seen_at) VALUES($1,$2) ON CONFLICT(user_uuid) DO UPDATE SET last_seen_at=GREATEST(traffic_last_seen.last_seen_at,EXCLUDED.last_seen_at)`, userUUID, toPGTime(s.CollectedAt)); err != nil {
+				return err
+			}
+		} else if err := q.InsertTrafficSample(ctx, sqlc.InsertTrafficSampleParams{
+			UserUuid:      userUUID,
+			ExitTag:       s.ExitTag,
+			CollectedAt:   toPGTime(s.CollectedAt),
+			UplinkBytes:   s.UplinkBytes,
+			DownlinkBytes: s.DownlinkBytes,
+		}); err != nil {
 			return err
 		}
 		if s.ExitTag != "" {
@@ -247,61 +261,75 @@ func (r *TrafficRepo) CompactTrafficBatch(ctx context.Context, limit int) error 
 	}
 	var phase string
 	var high, cursor, deleteCursor int64
-	if err = tx.QueryRow(ctx, `SELECT phase,high_id,cursor_id,delete_cursor FROM traffic_compaction_state WHERE singleton FOR UPDATE`).Scan(&phase, &high, &cursor, &deleteCursor); err != nil {
+	var allowDelete bool
+	if err = tx.QueryRow(ctx, `SELECT phase,high_id,cursor_id,delete_cursor,allow_delete FROM traffic_compaction_state WHERE singleton FOR UPDATE`).Scan(&phase, &high, &cursor, &deleteCursor, &allowDelete); err != nil {
 		return err
 	}
+	if phase == "done" {
+		if !allowDelete {
+			return tx.Commit(ctx)
+		}
+		phase = "delete"
+		if _, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET phase='delete' WHERE singleton`); err != nil {
+			return err
+		}
+	}
 	switch phase {
-	case "done":
-		return tx.Commit(ctx)
 	case "backfill":
 		var next int64
-		if err = tx.QueryRow(ctx, `SELECT COALESCE(MAX(id),$1) FROM (SELECT id FROM traffic_stats WHERE id>$1 AND id<=$2 ORDER BY id LIMIT $3) s`, cursor, high, limit).Scan(&next); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT COALESCE(MAX(id),$1) FROM (SELECT id FROM traffic_stats WHERE id>$1 ORDER BY id LIMIT $2) s`, cursor, limit).Scan(&next); err != nil {
 			return err
 		}
 		if next > cursor {
 			_, err = tx.Exec(ctx, `INSERT INTO traffic_hourly(user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes)
-SELECT user_uuid,date_trunc('hour',collected_at),exit_tag,SUM(uplink_bytes),SUM(downlink_bytes) FROM traffic_stats WHERE id>$1 AND id<=$2 GROUP BY user_uuid,date_trunc('hour',collected_at),exit_tag
+SELECT user_uuid,date_trunc('hour',collected_at),exit_tag,SUM(uplink_bytes),SUM(downlink_bytes) FROM traffic_stats WHERE id>$1 AND id<=$2 AND NOT compacted GROUP BY user_uuid,date_trunc('hour',collected_at),exit_tag
 ON CONFLICT(user_uuid,bucket_start,exit_tag) DO UPDATE SET uplink_bytes=traffic_hourly.uplink_bytes+EXCLUDED.uplink_bytes,downlink_bytes=traffic_hourly.downlink_bytes+EXCLUDED.downlink_bytes`, cursor, next)
 			if err != nil {
 				return err
 			}
 			_, err = tx.Exec(
 				ctx,
-				`INSERT INTO traffic_last_seen(user_uuid,last_seen_at) SELECT user_uuid,MAX(collected_at) FROM traffic_stats WHERE id>$1 AND id<=$2 AND uplink_bytes+downlink_bytes>0 GROUP BY user_uuid ON CONFLICT(user_uuid) DO UPDATE SET last_seen_at=GREATEST(traffic_last_seen.last_seen_at,EXCLUDED.last_seen_at)`,
+				`INSERT INTO traffic_last_seen(user_uuid,last_seen_at) SELECT user_uuid,MAX(collected_at) FROM traffic_stats WHERE id>$1 AND id<=$2 AND NOT compacted AND uplink_bytes+downlink_bytes>0 GROUP BY user_uuid ON CONFLICT(user_uuid) DO UPDATE SET last_seen_at=GREATEST(traffic_last_seen.last_seen_at,EXCLUDED.last_seen_at)`,
 				cursor,
 				next,
 			)
 			if err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET cursor_id=$1 WHERE singleton`, next)
-			if err != nil {
+			if _, err = tx.Exec(ctx, `UPDATE traffic_stats SET compacted=true WHERE id>$1 AND id<=$2 AND NOT compacted`, cursor, next); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET cursor_id=$1,high_id=GREATEST(high_id,$1) WHERE singleton`, next); err != nil {
+				return err
+			}
+		} else if allowDelete {
+			if _, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET phase='delete',high_id=GREATEST(high_id,COALESCE((SELECT MAX(id) FROM traffic_stats),0)) WHERE singleton`); err != nil {
 				return err
 			}
 		} else {
-			_, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET phase='delete' WHERE singleton`)
-			if err != nil {
+			if _, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET phase='done',high_id=GREATEST(high_id,COALESCE((SELECT MAX(id) FROM traffic_stats),0)) WHERE singleton`); err != nil {
 				return err
 			}
 		}
 	case "delete":
 		var next int64
-		if err = tx.QueryRow(ctx, `SELECT COALESCE(MAX(id),$1) FROM (SELECT id FROM traffic_stats WHERE id>$1 AND id<=$2 ORDER BY id LIMIT $3) s`, deleteCursor, high, limit).Scan(&next); err != nil {
+		if err = tx.QueryRow(ctx, `SELECT COALESCE(MAX(id),$1) FROM (SELECT id FROM traffic_stats WHERE id>$1 ORDER BY id LIMIT $2) s`, deleteCursor, limit).Scan(&next); err != nil {
 			return err
 		}
 		if next > deleteCursor {
 			if _, err = tx.Exec(ctx, `DELETE FROM traffic_stats WHERE id>$1 AND id<=$2`, deleteCursor, next); err != nil {
 				return err
 			}
-			if _, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET delete_cursor=$1 WHERE singleton`, next); err != nil {
+			if _, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET delete_cursor=$1,high_id=GREATEST(high_id,$1) WHERE singleton`, next); err != nil {
 				return err
 			}
-		} else {
-			if _, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET phase='done' WHERE singleton`); err != nil {
-				return err
-			}
+		} else if _, err = tx.Exec(ctx, `UPDATE traffic_compaction_state SET phase='done' WHERE singleton`); err != nil {
+			return err
 		}
+	default:
+		return fmt.Errorf("unknown traffic compaction phase %q", phase)
 	}
+
 	return tx.Commit(ctx)
 }
 
@@ -314,7 +342,7 @@ func (r *TrafficRepo) GetLastSeenAll(ctx context.Context) ([]UserLastSeen, error
 		SELECT user_uuid,last_seen_at FROM traffic_last_seen
 		UNION ALL
 		SELECT t.user_uuid,t.collected_at FROM traffic_stats t CROSS JOIN compaction c
-		WHERE c.phase='backfill' AND t.id>c.cursor_id AND t.id<=c.high_id AND t.uplink_bytes+t.downlink_bytes>0
+		WHERE c.phase='backfill' AND t.id>c.cursor_id AND NOT t.compacted AND t.uplink_bytes+t.downlink_bytes>0
 	)
 	SELECT user_uuid,MAX(last_seen_at)::timestamptz AS last_seen FROM history GROUP BY user_uuid`)
 	if err != nil {
@@ -357,9 +385,9 @@ func trafficTimelineByBuckets(
  SELECT user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes FROM traffic_hourly
  UNION ALL
  SELECT t.user_uuid,date_trunc('hour',t.collected_at),t.exit_tag,t.uplink_bytes,t.downlink_bytes FROM traffic_stats t CROSS JOIN compaction c
- WHERE c.phase='backfill' AND t.id>c.cursor_id AND t.id<=c.high_id
+ WHERE c.phase='backfill' AND t.id>c.cursor_id AND NOT t.compacted
 ) SELECT ` + group + ` AS bucket_start,SUM(h.uplink_bytes)::bigint,SUM(h.downlink_bytes)::bigint FROM history h
-WHERE h.user_uuid=$1 AND h.bucket_start>=NOW()-$2::interval GROUP BY 1 ORDER BY 1`
+WHERE h.user_uuid=$1 AND h.bucket_start+INTERVAL '1 hour'>NOW()-$2::interval GROUP BY 1 ORDER BY 1`
 	rows, err := pool.Query(ctx, query, pgUUID, toPGInterval(window))
 	if err != nil {
 		return nil, err

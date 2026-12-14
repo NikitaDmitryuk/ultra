@@ -41,6 +41,18 @@ INSERT INTO traffic_hourly(user_uuid,exit_tag,bucket_start,uplink_bytes,downlink
  uplink_bytes=traffic_hourly.uplink_bytes+EXCLUDED.uplink_bytes,
  downlink_bytes=traffic_hourly.downlink_bytes+EXCLUDED.downlink_bytes;
 
+-- name: InsertBatchRawTraffic :exec
+WITH input AS (
+ SELECT (value->>'account_id')::uuid AS account_id,value->>'exit_tag' AS exit_tag,
+ (value->>'uplink_bytes')::bigint AS uplink_bytes,(value->>'downlink_bytes')::bigint AS downlink_bytes
+ FROM jsonb_array_elements(sqlc.arg(samples)::jsonb)
+), collected AS (SELECT sqlc.arg(collected_at)::timestamptz AS at)
+INSERT INTO traffic_stats(user_uuid,exit_tag,collected_at,uplink_bytes,downlink_bytes)
+ SELECT u.uuid,s.exit_tag,c.at,SUM(s.uplink_bytes)::bigint,SUM(s.downlink_bytes)::bigint
+ FROM input s JOIN users u USING(account_id) CROSS JOIN collected c
+ WHERE s.uplink_bytes>0 OR s.downlink_bytes>0
+ GROUP BY u.uuid,s.exit_tag,c.at;
+
 -- name: UpsertBatchLastSeen :exec
 WITH input AS (
  SELECT (value->>'account_id')::uuid AS account_id,
