@@ -200,11 +200,16 @@ function selectTab(name) {
   });
 }
 function status(m) {
-  return m.pending
-    ? `<span class="badge wait">${m.active ? "Разрешаем доступ" : "Отзываем доступ"} · применяется</span>`
-    : m.active
-      ? '<span class="badge good">Доступ разрешён</span>'
-      : '<span class="badge bad">Доступ отозван</span>';
+  if (m.pending)
+    return `<span class="badge wait">${m.active ? "Разрешаем доступ" : "Отзываем доступ"} · применяется</span>`;
+  if (!m.active) return '<span class="badge bad">Доступ отозван</span>';
+  if (m.subscription_reissue?.status === "pending")
+    return '<span class="badge wait">Перевыпуск выполняется</span>';
+  if (m.subscription_reissue?.status === "failed")
+    return '<span class="badge bad">Перевыпуск не выполнен</span>';
+  if (m.subscription_reissue?.status === "succeeded")
+    return '<span class="badge good">Подписка перевыпущена</span>';
+  return '<span class="badge good">Доступ разрешён</span>';
 }
 function usage(m, now = Date.now()) {
   if (!m.last_traffic_at) return "Трафик ещё не зафиксирован";
@@ -480,7 +485,8 @@ function person(m) {
   window.scrollTo?.(0, 0);
   currentPerson = m.telegram_id;
   clearTimeout(refreshTimer);
-  app.innerHTML = `<button class="back-link" id="back-people">← Люди</button><div class="person-heading"><h1>${esc(m.name)}</h1><small>ID ${m.telegram_id} · ${esc(groupLabel(m).split(" · проверка")[0])}</small></div><div class="row wrap person-status">${status(m)}<small>${esc(usage(m))}</small></div><section id="person-traffic" aria-live="polite">Загружаем статистику…</section><div class="card person-controls"><h2>Управление доступом</h2><button class="btn ${m.active ? "danger" : ""}" id="toggle-access" ${m.pending ? "disabled" : ""}>${m.active ? "Отключить" : "Включить"} доступ</button><button class="btn secondary" id="reset-access" ${m.pending || !m.active ? "disabled" : ""}>Аварийно перевыпустить подписку</button></div>`;
+  const reissuePending = m.subscription_reissue?.status === "pending";
+  app.innerHTML = `<button class="back-link" id="back-people">← Люди</button><div class="person-heading"><h1>${esc(m.name)}</h1><small>ID ${m.telegram_id} · ${esc(groupLabel(m).split(" · проверка")[0])}</small></div><div class="row wrap person-status">${status(m)}<small>${esc(usage(m))}</small></div>${reissuePending ? '<p class="muted" role="status" aria-live="polite">Запрос принят. Подписка перевыпускается. Не запускайте операцию повторно.</p>' : m.subscription_reissue?.status === "failed" ? '<p class="bad" role="status">Перевыпуск не завершился. Проверьте состояние подписки перед повтором.</p>' : m.subscription_reissue?.status === "succeeded" ? '<p class="muted" role="status">Перевыпуск завершён. Пользователю доступна новая подписка.</p>' : ""}<section id="person-traffic" aria-live="polite">Загружаем статистику…</section><div class="card person-controls"><h2>Управление доступом</h2><button class="btn ${m.active ? "danger" : ""}" id="toggle-access" ${m.pending || reissuePending ? "disabled" : ""}>${m.active ? "Отключить" : "Включить"} доступ</button><button class="btn secondary" id="reset-access" ${m.pending || reissuePending || !m.active ? "disabled" : ""}>${reissuePending ? "Перевыпуск выполняется…" : "Аварийно перевыпустить подписку"}</button></div>`;
   loadPersonTraffic(m.telegram_id);
   button("back-people", people);
   async function act(action) {
@@ -490,7 +496,21 @@ function person(m) {
       expected_uuid: m.uuid,
     });
     subscription = null;
-    if (version === viewVersion) person(updated);
+    if (version === viewVersion) {
+      if (action === "reset" && ["pending", "succeeded", "failed"].includes(updated.status)) {
+        if (updated.status === "pending")
+          notice("Запрос принят. Подписка перевыпускается.");
+        try {
+          const current = await api(`/api/members/${m.telegram_id}`);
+          if (version === viewVersion) person(current);
+        } catch {
+          if (version === viewVersion)
+            person({ ...m, subscription_reissue: updated });
+        }
+      } else {
+        person(updated);
+      }
+    }
   }
   button("toggle-access", () =>
     confirm(
@@ -510,17 +530,19 @@ function person(m) {
       () => act("reset"),
     ),
   );
-  if (m.pending) {
+  if (m.pending || reissuePending) {
     const version = viewVersion;
     const poll = async () => {
       if (version !== viewVersion || currentPerson !== m.telegram_id) return;
       try {
         const updated = await api(`/api/members/${m.telegram_id}`);
         if (version !== viewVersion || currentPerson !== m.telegram_id) return;
-        if (!updated.pending) {
+        if (updated.pending || updated.subscription_reissue?.status === "pending") {
           person(updated);
           return;
         }
+        person(updated);
+        return;
       } catch {}
       if (version === viewVersion && currentPerson === m.telegram_id)
         refreshTimer = setTimeout(poll, 5000);

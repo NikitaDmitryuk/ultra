@@ -77,6 +77,9 @@ func (r *SubscriptionRepo) GetOrReissue(ctx context.Context, id string) (string,
 		return "", false, err
 	}
 	rotated = err != nil
+	if err := guardPendingMemberReissue(ctx, tx, id); err != nil {
+		return "", false, err
+	}
 	token, err := NewOpaqueToken()
 	if err != nil {
 		return "", false, err
@@ -135,6 +138,9 @@ func (r *SubscriptionRepo) issue(ctx context.Context, id string, rotate bool) (s
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return "", err
 		}
+	}
+	if err := guardPendingMemberReissue(ctx, tx, id); err != nil {
+		return "", err
 	}
 	token, err := NewOpaqueToken()
 	if err != nil {
@@ -238,6 +244,7 @@ func (r *SubscriptionRepo) ListActiveTokens(ctx context.Context) ([]string, erro
 	e := r.activeTokens(ctx).
 		Select("u.uuid, t.encrypted_token, t.key_version").
 		Where("t.encrypted_token IS NOT NULL AND t.key_version IS NOT NULL").
+		Where("NOT EXISTS (SELECT 1 FROM member_subscription_reissues j WHERE j.expected_uuid=u.uuid AND j.status='pending')").
 		Order("u.uuid").
 		Find(&rows).
 		Error
@@ -351,4 +358,17 @@ func subscriptionDigestTx(ctx context.Context, tx pgx.Tx, id string) (string, er
 		err = nil
 	}
 	return digest, err
+}
+
+// Called under the users row lock shared with EnqueueReissue. Keep the token
+// digest immutable between durable enqueue and the cache invalidation barrier.
+func guardPendingMemberReissue(ctx context.Context, tx pgx.Tx, id string) error {
+	var pending bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM member_subscription_reissues WHERE expected_uuid=$1 AND status='pending')`, id).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return ErrSubscriptionReissuePending
+	}
+	return nil
 }

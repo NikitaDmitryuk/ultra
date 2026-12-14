@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const insertBatchRawTraffic = `-- name: InsertBatchRawTraffic :exec
+const insertBatchHourlyTraffic = `-- name: InsertBatchHourlyTraffic :exec
 WITH input AS (
  SELECT (value->>'account_id')::uuid AS account_id,value->>'exit_id' AS exit_id,
  value->>'exit_tag' AS exit_tag,value->>'period' AS period,
@@ -19,19 +19,22 @@ WITH input AS (
  (value->>'charge_total_bytes')::bigint AS charge_total_bytes
  FROM jsonb_array_elements($1::jsonb)
 ), collected AS (SELECT $2::timestamptz AS at)
-INSERT INTO traffic_stats(user_uuid,exit_tag,collected_at,uplink_bytes,downlink_bytes)
- SELECT u.uuid,s.exit_tag,c.at,SUM(s.uplink_bytes)::bigint,SUM(s.downlink_bytes)::bigint
+INSERT INTO traffic_hourly(user_uuid,exit_tag,bucket_start,uplink_bytes,downlink_bytes)
+ SELECT u.uuid,s.exit_tag,date_trunc('hour',c.at),SUM(s.uplink_bytes)::bigint,SUM(s.downlink_bytes)::bigint
  FROM input s JOIN users u USING(account_id) CROSS JOIN collected c
- WHERE s.uplink_bytes>0 OR s.downlink_bytes>0 GROUP BY u.uuid,s.exit_tag,c.at
+ WHERE s.uplink_bytes>0 OR s.downlink_bytes>0 GROUP BY u.uuid,s.exit_tag,date_trunc('hour',c.at)
+ ON CONFLICT(user_uuid,bucket_start,exit_tag) DO UPDATE SET
+ uplink_bytes=traffic_hourly.uplink_bytes+EXCLUDED.uplink_bytes,
+ downlink_bytes=traffic_hourly.downlink_bytes+EXCLUDED.downlink_bytes
 `
 
-type InsertBatchRawTrafficParams struct {
+type InsertBatchHourlyTrafficParams struct {
 	Samples     []byte             `json:"samples"`
 	CollectedAt pgtype.Timestamptz `json:"collected_at"`
 }
 
-func (q *Queries) InsertBatchRawTraffic(ctx context.Context, arg InsertBatchRawTrafficParams) error {
-	_, err := q.db.Exec(ctx, insertBatchRawTraffic, arg.Samples, arg.CollectedAt)
+func (q *Queries) InsertBatchHourlyTraffic(ctx context.Context, arg InsertBatchHourlyTrafficParams) error {
+	_, err := q.db.Exec(ctx, insertBatchHourlyTraffic, arg.Samples, arg.CollectedAt)
 	return err
 }
 
@@ -152,6 +155,28 @@ type UpsertBatchDailyTrafficParams struct {
 
 func (q *Queries) UpsertBatchDailyTraffic(ctx context.Context, arg UpsertBatchDailyTrafficParams) error {
 	_, err := q.db.Exec(ctx, upsertBatchDailyTraffic, arg.Samples, arg.CollectedAt)
+	return err
+}
+
+const upsertBatchLastSeen = `-- name: UpsertBatchLastSeen :exec
+WITH input AS (
+ SELECT (value->>'account_id')::uuid AS account_id,
+ (value->>'uplink_bytes')::bigint AS uplink_bytes,(value->>'downlink_bytes')::bigint AS downlink_bytes
+ FROM jsonb_array_elements($2::jsonb)
+)
+INSERT INTO traffic_last_seen(user_uuid,last_seen_at)
+ SELECT u.uuid,$1::timestamptz FROM input s JOIN users u USING(account_id)
+ WHERE s.uplink_bytes>0 OR s.downlink_bytes>0 GROUP BY u.uuid
+ ON CONFLICT(user_uuid) DO UPDATE SET last_seen_at=GREATEST(traffic_last_seen.last_seen_at,EXCLUDED.last_seen_at)
+`
+
+type UpsertBatchLastSeenParams struct {
+	CollectedAt pgtype.Timestamptz `json:"collected_at"`
+	Samples     []byte             `json:"samples"`
+}
+
+func (q *Queries) UpsertBatchLastSeen(ctx context.Context, arg UpsertBatchLastSeenParams) error {
+	_, err := q.db.Exec(ctx, upsertBatchLastSeen, arg.CollectedAt, arg.Samples)
 	return err
 }
 

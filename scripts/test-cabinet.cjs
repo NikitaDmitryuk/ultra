@@ -395,6 +395,67 @@ test("member access control opens confirmation on the first click", async () => 
     expected_uuid: "member-key",
   });
 });
+test("accepted subscription reissue displays progress and blocks duplicate requests", async () => {
+  const p = page(false, {
+    "/api/me": { is_admin: true },
+    "/api/members/42/traffic": { months: [] },
+    "/api/members/42/action": {
+      operation_id: "operation-1",
+      status: "pending",
+    },
+    "/api/members/42": {
+      telegram_id: 42,
+      uuid: "member-key",
+      active: true,
+      pending: true,
+      subscription_reissue: { operation_id: "operation-1", status: "pending" },
+      name: "Member",
+    },
+  });
+  await flush();
+  p.context.member = {
+    telegram_id: 42,
+    uuid: "member-key",
+    active: true,
+    name: "Member",
+  };
+  vm.runInContext("person(member)", p.context);
+  await p.el("#reset-access").click();
+  await p.el("#confirm-action").click();
+  await flush();
+  assert.match(p.el("#app").innerHTML, /Запрос принят\. Подписка перевыпускается/);
+  assert.match(p.el("#app").innerHTML, /id="reset-access"[^>]*disabled/);
+  assert.equal(
+    p.calls.filter((call) => call.path === "/api/members/42/action").length,
+    1,
+  );
+});
+test("reopened member polls a reissue even when access is not pending", async () => {
+  const p = page(false, {
+    "/api/me": { is_admin: true },
+    "/api/members/42/traffic": { months: [] },
+    "/api/members/42": {
+      telegram_id: 42,
+      uuid: "member-key",
+      active: true,
+      pending: false,
+      subscription_reissue: { operation_id: "operation-1", status: "pending" },
+      name: "Member",
+    },
+  });
+  await flush();
+  p.context.member = {
+    telegram_id: 42,
+    uuid: "member-key",
+    active: true,
+    pending: false,
+    subscription_reissue: { operation_id: "operation-1", status: "pending" },
+    name: "Member",
+  };
+  vm.runInContext("person(member)", p.context);
+  assert.ok(p.timers.length > 0);
+  assert.match(p.el("#app").innerHTML, /Перевыпуск выполняется/);
+});
 test("Vultr displays server DTO price and replica state", async () => {
   const p = page(false, {
     "/api/me": { is_admin: true },

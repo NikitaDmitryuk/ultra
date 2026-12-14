@@ -899,6 +899,11 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 			},
 		}
 		srv.Members.Repo.Subscriptions = subscriptions
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			srv.Members.Repo.RunReissueWorker(ctx, srv.Members.Wake, r.log)
+		}()
 		handler.install(srv.Handler())
 	}
 	if r.spec.SplitRoutingEnabled() {

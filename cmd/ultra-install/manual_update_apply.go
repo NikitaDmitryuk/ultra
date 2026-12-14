@@ -36,7 +36,9 @@ func applyManualUpdate(
 	verify := manualUpdateTrafficVerifier(plan, bridge, routes, probePath)
 	baseline := manualUpdateBaselineVerifier(plan, bridge, routes, probePath)
 	reservation := uuid.NewString()
-	fmt.Fprintf(out, "manual-update revision=%s reservation=%s\n", release.Commit, reservation)
+	if _, err := fmt.Fprintf(out, "manual-update revision=%s reservation=%s\n", release.Commit, reservation); err != nil {
+		return fmt.Errorf("write manual update status: %w", err)
+	}
 	worker := func(ctx context.Context, target manualUpdateTarget, action string) ([]byte, error) {
 		path := "/var/lib/ultra-update/" + release.Commit
 		return hosts[indices[target.ID]].call(ctx, plan,
@@ -130,7 +132,11 @@ func applyManualUpdate(
 	return runManualUpdateSequence(ctx, fleet, ops)
 }
 
-func waitManualUpdateNode(ctx context.Context, target manualUpdateTarget, read func(context.Context, manualUpdateTarget) (manualUpdateNodeState, error)) (manualUpdateNodeState, error) {
+func waitManualUpdateNode(
+	ctx context.Context,
+	target manualUpdateTarget,
+	read func(context.Context, manualUpdateTarget) (manualUpdateNodeState, error),
+) (manualUpdateNodeState, error) {
 	wait, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	for wait.Err() == nil {

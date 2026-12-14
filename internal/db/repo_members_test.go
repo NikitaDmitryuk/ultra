@@ -271,7 +271,7 @@ func TestMemberTrafficRoutesAndLegacyTotals(t *testing.T) {
 	if e != nil || result.Downlink != 25 || len(result.Routes) != 3 {
 		t.Fatal("reset lost route history", e)
 	}
-	if _, e = d.Pool.Exec(ctx, `DELETE FROM traffic_stats WHERE user_uuid=(SELECT uuid FROM users WHERE telegram_id=456)`); e != nil {
+	if _, e = d.Pool.Exec(ctx, `DELETE FROM traffic_hourly WHERE user_uuid=(SELECT uuid FROM users WHERE telegram_id=456)`); e != nil {
 		t.Fatal(e)
 	}
 	result, e = r.Traffic(ctx, 456, now)

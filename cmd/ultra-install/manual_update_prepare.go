@@ -141,7 +141,9 @@ func runManualUpdate(args []string, out io.Writer, apply bool) error {
 			prepared.Manifest.ID != release.Commit || prepared.Manifest.Role != role {
 			return fmt.Errorf("%s %d prepare not confirmed", host.role, i+1)
 		}
-		fmt.Fprintf(out, "%s %d %s (%s)\n", host.role, i+1, prepared.Phase, architectures[i])
+		if _, err := fmt.Fprintf(out, "%s %d %s (%s)\n", host.role, i+1, prepared.Phase, architectures[i]); err != nil {
+			return fmt.Errorf("write prepare status: %w", err)
+		}
 		return nil
 	}
 	if apply {

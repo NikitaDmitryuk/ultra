@@ -33,7 +33,19 @@ func TestManualUpdateSequencePreparesThenActivatesExitsAndBridge(t *testing.T) {
 	if err := runManualUpdateSequence(context.Background(), targets, ops); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"prepare:vultr", "prepare:static", "prepare:bridge", "fence", "activate:vultr", "verify:vultr", "activate:static", "verify:static", "activate:bridge", "verify:bridge", "release"}
+	want := []string{
+		"prepare:vultr",
+		"prepare:static",
+		"prepare:bridge",
+		"fence",
+		"activate:vultr",
+		"verify:vultr",
+		"activate:static",
+		"verify:static",
+		"activate:bridge",
+		"verify:bridge",
+		"release",
+	}
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("calls = %v, want %v", calls, want)
 	}
