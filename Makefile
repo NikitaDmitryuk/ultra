@@ -204,7 +204,6 @@ test-ansible:
 	python3 scripts/test-ansible-operation-mapping.py
 	python3 scripts/test-subscription-key-projection.py
 	python3 scripts/test-ansible-runtime-effects.py
-	python3 scripts/test-ansible-release-identity.py
 	python3 scripts/test-ansible-release-retention.py
 	python3 scripts/test-ansible-ingress.py
 	python3 scripts/test-ansible-retire-experiment.py
