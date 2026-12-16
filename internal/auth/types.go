@@ -30,6 +30,7 @@ type User struct {
 	Name                 string            `json:"name"`
 	Kind                 string            `json:"kind"`
 	IsActive             bool              `json:"is_active"`
+	Enrolled             bool              `json:"enrolled,omitempty"`
 	DisabledAt           *time.Time        `json:"disabled_at,omitempty"`
 	// PreferredExitID retains the legacy account preference; only fixed credentials use it.
 	PreferredExitID *string `json:"preferred_exit_id,omitempty"`

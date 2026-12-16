@@ -239,7 +239,7 @@ func observeReplacementPrimary(ctx context.Context, p *installplan.InstallPlan) 
 	return observed, nil
 }
 
-func validateReplacementTopology(p *installplan.InstallPlan, observed replacementPrimary, schemaMax int) error {
+func validateUnchangedDatabaseSchema(observed replacementPrimary, schemaMax int) error {
 	if schemaMax < 1 || schemaMax > 10000 {
 		return errors.New("replacement_schema_contract_invalid")
 	}
@@ -249,6 +249,13 @@ func validateReplacementTopology(p *installplan.InstallPlan, observed replacemen
 	}
 	if observed.Migrations != strings.Join(want, ",") {
 		return errors.New("replacement_candidate_would_change_schema")
+	}
+	return nil
+}
+
+func validateReplacementTopology(p *installplan.InstallPlan, observed replacementPrimary, schemaMax int) error {
+	if err := validateUnchangedDatabaseSchema(observed, schemaMax); err != nil {
+		return err
 	}
 	managedRoutes, err := managedPreservedPrimaryRoutes(p, observed.Routes)
 	if err != nil {

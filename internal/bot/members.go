@@ -53,7 +53,7 @@ func (b *Bot) relayJSON(ctx context.Context, method, path string, input, output 
 		}
 		return response.StatusCode, errors.New("relay operation unavailable")
 	}
-	if output != nil {
+	if output != nil && response.StatusCode != http.StatusNoContent {
 		if e = json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(output); e != nil {
 			return 502, errors.New("invalid relay response")
 		}
@@ -215,8 +215,10 @@ func (b *Bot) memberRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/enrollment/invites/{id}/cancel", b.adminMemberInvites)
 	mux.HandleFunc("GET /api/members", b.adminMembers)
 	mux.HandleFunc("GET /api/members/traffic", b.adminMemberTraffic)
+	mux.HandleFunc("GET /api/members/{id}", b.adminMembers)
 	mux.HandleFunc("GET /api/members/{id}/traffic", b.adminMemberTraffic)
 	mux.HandleFunc("POST /api/members/{id}/action", b.adminMembers)
+	mux.HandleFunc("GET /api/members/{id}/reissue", b.adminMemberReissueStatus)
 }
 func memberHTTPError(w http.ResponseWriter, status int) {
 	if status < 400 || status > 599 {
@@ -318,13 +320,17 @@ func (b *Bot) adminMembers(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	path := "/v1/members"
-	var input any
-	if r.Method == "POST" {
-		id, e := strconv.ParseInt(r.PathValue("id"), 10, 64)
-		if e != nil || id <= 0 {
+	id := r.PathValue("id")
+	if id != "" {
+		value, err := strconv.ParseInt(id, 10, 64)
+		if err != nil || value <= 0 {
 			memberHTTPError(w, 400)
 			return
 		}
+		path = fmt.Sprintf("/v1/members/%d", value)
+	}
+	var input any
+	if r.Method == "POST" {
 		var body struct {
 			Action       string `json:"action"`
 			ExpectedUUID string `json:"expected_uuid"`
@@ -337,7 +343,7 @@ func (b *Bot) adminMembers(w http.ResponseWriter, r *http.Request) {
 		}
 		body.Actor = actor.user.ID
 		input = body
-		path = fmt.Sprintf("/v1/members/%d/action", id)
+		path += "/action"
 	}
 	var result json.RawMessage
 	status, e := b.relayJSON(r.Context(), r.Method, path, input, &result)
@@ -345,7 +351,13 @@ func (b *Bot) adminMembers(w http.ResponseWriter, r *http.Request) {
 		memberHTTPError(w, status)
 		return
 	}
-	if r.Method == "GET" {
+	if status == http.StatusAccepted {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(result)
+		return
+	}
+	if id == "" {
 		var members []db.Member
 		if json.Unmarshal(result, &members) != nil {
 			memberHTTPError(w, 502)
@@ -357,12 +369,16 @@ func (b *Bot) adminMembers(w http.ResponseWriter, r *http.Request) {
 		}
 		jsonOK(w, out)
 	} else {
-		var m db.Member
-		if json.Unmarshal(result, &m) != nil {
+		var reply struct {
+			db.Member
+			RevokedDigest string `json:"revoked_digest"`
+		}
+		if json.Unmarshal(result, &reply) != nil {
 			memberHTTPError(w, 502)
 			return
 		}
-		jsonOK(w, b.memberView(m))
+		b.invalidateRevokedSubscription(reply.RevokedDigest)
+		jsonOK(w, b.memberView(reply.Member))
 	}
 }
 func (b *Bot) adminMemberInvites(w http.ResponseWriter, r *http.Request) {
@@ -574,4 +590,27 @@ func publicMemberTraffic(raw json.RawMessage) (map[string]any, error) {
 		}
 	}
 	return result, nil
+}
+
+func (b *Bot) adminMemberReissueStatus(w http.ResponseWriter, r *http.Request) {
+	if _, ok := b.mustAdmin(w, r); !ok {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		memberHTTPError(w, 400)
+		return
+	}
+	var result db.MemberReissue
+	status, err := b.relayJSON(r.Context(), http.MethodGet, fmt.Sprintf("/v1/members/%d/reissue", id), nil, &result)
+	if status == http.StatusNoContent {
+		w.WriteHeader(status)
+		return
+	}
+	if err != nil {
+		memberHTTPError(w, status)
+		return
+	}
+	jsonOK(w, result)
 }

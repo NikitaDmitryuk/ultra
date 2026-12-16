@@ -254,7 +254,10 @@ func Execute(ctx context.Context, directory, python, executable string) (Result,
 		executable,
 	)
 	isolateCommand(command)
-	command.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+	command.Env = []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"PYTHONDONTWRITEBYTECODE=1",
+	}
 	if fence != nil {
 		command.Env = append(command.Env, "ULTRA_EXECUTION_GENERATION="+fence.Generation)
 	}

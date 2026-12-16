@@ -116,7 +116,7 @@ func (r *MemberRepo) Traffic(ctx context.Context, id int64, now time.Time) (Memb
 	}
 	rows, e = r.db.Pool.Query(
 		ctx,
-		`SELECT (t.collected_at AT TIME ZONE 'UTC')::date::text,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM traffic_stats t JOIN users u ON u.uuid=t.user_uuid WHERE `+filter+` AND t.collected_at>=$2 AND t.collected_at<$3 GROUP BY 1 ORDER BY 1`,
+		`WITH compaction AS (SELECT phase,cursor_id,high_id FROM traffic_compaction_state WHERE singleton), history AS (SELECT user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes FROM traffic_hourly UNION ALL SELECT t.user_uuid,date_trunc('hour',t.collected_at),t.exit_tag,t.uplink_bytes,t.downlink_bytes FROM traffic_stats t CROSS JOIN compaction c WHERE c.phase='backfill' AND t.id>c.cursor_id AND NOT t.compacted) SELECT (t.bucket_start AT TIME ZONE 'UTC')::date::text,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM history t JOIN users u ON u.uuid=t.user_uuid WHERE `+filter+` AND t.bucket_start+INTERVAL '1 hour'>$2 AND t.bucket_start<$3 GROUP BY 1 ORDER BY 1`,
 		id,
 		start,
 		end,
@@ -248,10 +248,10 @@ func (r *MemberRepo) Budgets(ctx context.Context) ([]ExitBudget, error) {
 
 func (r *MemberRepo) routePoints(ctx context.Context, id int64, start, end time.Time, hourly bool) ([]RoutePoint, error) {
 	table, stamp, bucket := "daily_route_traffic", "t.day", "t.day::text"
-	if hourly {
-		table, stamp, bucket = "traffic_stats", "t.collected_at", "to_char(t.collected_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:00')"
-	}
 	query := `SELECT ` + bucket + `,t.exit_tag,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM ` + table + ` t JOIN users u ON u.uuid=t.user_uuid WHERE u.enrollment_source IS NOT NULL AND ($1::bigint=0 OR u.telegram_id=$1) AND ` + stamp + ` >=$2 AND ` + stamp + ` <$3 AND t.exit_tag<>'' GROUP BY 1,2 ORDER BY 1,2`
+	if hourly {
+		query = `WITH compaction AS (SELECT phase,cursor_id,high_id FROM traffic_compaction_state WHERE singleton), history AS (SELECT user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes FROM traffic_hourly UNION ALL SELECT t.user_uuid,date_trunc('hour',t.collected_at),t.exit_tag,t.uplink_bytes,t.downlink_bytes FROM traffic_stats t CROSS JOIN compaction c WHERE c.phase='backfill' AND t.id>c.cursor_id AND NOT t.compacted) SELECT to_char(t.bucket_start AT TIME ZONE 'UTC','YYYY-MM-DD HH24:00'),t.exit_tag,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM history t JOIN users u ON u.uuid=t.user_uuid WHERE u.enrollment_source IS NOT NULL AND ($1::bigint=0 OR u.telegram_id=$1) AND t.bucket_start+INTERVAL '1 hour'>$2 AND t.bucket_start <$3 AND t.exit_tag<>'' GROUP BY 1,2 ORDER BY 1,2`
+	}
 	rows, e := r.db.Pool.Query(ctx, query, id, start, end)
 	if e != nil {
 		return nil, e

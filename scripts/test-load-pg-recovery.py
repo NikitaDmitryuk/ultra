@@ -51,6 +51,10 @@ def main():
                     time.sleep(0.1)
                 if schema is None:
                     raise ValueError('five active accounting clients not observed')
+                migration_query = f'SELECT string_agg(version::text,\',\' ORDER BY version) FROM "{schema}".schema_migrations'
+                source_migrations = sql(database, migration_query)
+                if not source_migrations:
+                    raise ValueError('source migration ledger empty')
                 with (Path(directory) / 'dump').open('wb') as dump:
                     subprocess.run(base + ['pg_dump', '-U', user, '-d', database, '-n', schema, '-Fc', '--no-owner', '--no-acl'], stdout=dump, stderr=subprocess.DEVNULL, check=True, timeout=20)
                 if process.poll() is not None:
@@ -62,11 +66,11 @@ def main():
                 counts = sql(restored, f'SELECT count(DISTINCT account_id),sum(uplink_bytes+downlink_bytes),max(charged_bytes) FROM "{schema}".account_exit_usage').split('|')
                 if counts[0] != '5' or int(counts[1]) <= 0 or int(counts[2]) <= 0:
                     raise ValueError('restored accounting incomplete')
-                if sql(restored, f'SELECT max(version) FROM "{schema}".schema_migrations') != '26':
-                    raise ValueError('restored schema version invalid')
+                if sql(restored, migration_query) != source_migrations:
+                    raise ValueError('restored migration ledger differs from source')
                 if process.wait(timeout=90) != 0:
                     raise ValueError('VPN load/failover failed')
-                print('PASS: pg_dump during five TCP/UDP clients; isolated restore schema26, five owners and confirmed traffic; failover and final accounting passed')
+                print('PASS: pg_dump during five TCP/UDP clients; isolated restore with matching migration ledger, five owners and confirmed traffic; failover and final accounting passed')
             finally:
                 if process.poll() is None:
                     process.terminate()

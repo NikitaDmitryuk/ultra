@@ -12,6 +12,8 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/subscriptionkey"
 	"github.com/google/uuid"
+
+	"github.com/NikitaDmitryuk/ultra/internal/auth"
 )
 
 func TestMemberEnrollmentAndReset(t *testing.T) {
@@ -21,6 +23,14 @@ func TestMemberEnrollmentAndReset(t *testing.T) {
 	group, e := r.PutGroup(ctx, VPNGroup{ChatID: -100123, Title: "test", Enabled: true}, 1)
 	if e != nil {
 		t.Fatal(e)
+	}
+	saved, e := r.PutGroup(ctx, VPNGroup{ChatID: group.ChatID, Title: "renamed", Enabled: false}, 1)
+	if e != nil || saved.Code != group.Code || saved.Enabled || saved.Title != "renamed" {
+		t.Fatalf("same chat should preserve its enrollment code: %v", e)
+	}
+	group, e = r.PutGroup(ctx, VPNGroup{ChatID: group.ChatID, Title: "test", Enabled: true}, 1)
+	if e != nil || group.Code != saved.Code {
+		t.Fatalf("enabling the same chat should preserve its enrollment code: %v", e)
 	}
 	token, e := r.Invite(ctx, 123, 1)
 	if e != nil {
@@ -65,7 +75,7 @@ func TestMemberEnrollmentAndReset(t *testing.T) {
 	if e = r.SetActive(ctx, 123, 1, false); e != nil {
 		t.Fatal(e)
 	}
-	if e = r.Acknowledge(ctx, snapshot); e != nil {
+	if e = r.Acknowledge(ctx, snapshot, []auth.User{{UUID: m.UUID, IsActive: m.Active}}); e != nil {
 		t.Fatal(e)
 	}
 	m, e = r.Get(ctx, 123)
@@ -261,7 +271,7 @@ func TestMemberTrafficRoutesAndLegacyTotals(t *testing.T) {
 	if e != nil || result.Downlink != 25 || len(result.Routes) != 3 {
 		t.Fatal("reset lost route history", e)
 	}
-	if _, e = d.Pool.Exec(ctx, `DELETE FROM traffic_stats WHERE user_uuid=(SELECT uuid FROM users WHERE telegram_id=456)`); e != nil {
+	if _, e = d.Pool.Exec(ctx, `DELETE FROM traffic_hourly WHERE user_uuid=(SELECT uuid FROM users WHERE telegram_id=456)`); e != nil {
 		t.Fatal(e)
 	}
 	result, e = r.Traffic(ctx, 456, now)

@@ -12,6 +12,46 @@ exit как новую установку; допускается полный �
 journal не блокирует новую замену. Неиспользуемые legacy runbooks и команды не
 являются путём развёртывания.
 
+## Независимый маршрут оператора
+
+До запуска проверьте маршрут с машины оператора до bridge, primary и каждого
+exit из текущей и предыдущих конфигураций:
+
+```sh
+ip -4 route get "$BRIDGE_IP"
+ip -4 route get "$MAIN_EXIT_IP"
+ip -4 route get "$DATABASE_IP"
+```
+
+Если команды показывают `dev happ-xray` и Happ подключён через обновляемый Ultra,
+SSH управления зависит от сервиса, который replacement отключает. Симптомы
+включают установленный TCP без SSH-баннера и внезапные таймауты primary через
+bridge. Сохранение primary проверяется через bridge, а Ansible во время bootstrap
+подключается к primary напрямую. Поэтому проверьте оба пути.
+
+На Linux с NetworkManager можно добавить временные маршруты только для
+адресов управляемых узлов. Возьмите физический интерфейс и его IPv4-шлюз из
+`ip -4 route show default table main`. После добавления повторите `ip route get`
+и убедитесь, что все адреса идут через выбранный интерфейс. Сохраняйте маршруты
+до завершения replacement, включая проверку состояния приложений.
+
+```sh
+ROUTES="$BRIDGE_IP/32 $OPERATOR_GATEWAY, $MAIN_EXIT_IP/32 $OPERATOR_GATEWAY, $DATABASE_IP/32 $OPERATOR_GATEWAY"
+nmcli device modify "$OPERATOR_UPLINK" +ipv4.routes "$ROUTES"
+```
+
+Добавьте в `ROUTES` остальные exit из инвентаря, если они есть. Сохраняйте
+точный список добавленных маршрутов и избегайте дублей с уже настроенными
+исключениями. После завершения удалите добавленные записи, оставив остальной
+трафик Happ в прежней конфигурации.
+
+```sh
+nmcli device modify "$OPERATOR_UPLINK" -ipv4.routes "$ROUTES"
+```
+
+Проверенные SSH host keys по-прежнему обязательны.
+[Руководство NetworkManager](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/nmcli.html).
+
 ## Граница базы данных
 
 PostgreSQL primary, прикладные таблицы, данные и версия миграций сохраняются.
@@ -61,6 +101,11 @@ execution namespace. Повреждённый fence, running или отсутс
 может быть автоматически оставлена как evidence: её неизменяемый request должен
 описывать только текущие и явно сохранённые предыдущие цели с pinned root transport,
 а `primary-before.json` именно её workspace — ту же identity primary.
+При закрытии подтверждённой failed generation сгенерированный Python-кэш рядом
+с исходниками может остаться в архиве. Пропускаются только обычные файлы
+`__pycache__/*.cpython-*.pyc` с соответствующим исходником и безопасными правами.
+Хеш исходного комплекта и все остальные проверки retirement обязательны.
+Проверка допуска к исполнению по-прежнему учитывает весь комплект.
 
 Перед остановкой приложений replacement проверяет SSH primary и всего non-DB парка:
 глобальный pre-authentication deadline `LoginGraceTime 30` и root SSH liveness: `ClientAliveInterval 10`, `ClientAliveCountMax 2`.
@@ -78,6 +123,9 @@ pidfd, независимо от ExecReload unit. Активация обяза�
 Primary получает ту же SSH policy отдельно и никогда не включается в destructive inventory.
 LoginGraceTime ограничивает время аутентификации всех пользователей; это не idle timeout
 для уже аутентифицированных клиентов. Receipt version 2 связывает policy с ролью хоста.
+
+Все операции с SSH-службой primary и проверки базы идут через bridge с
+проверкой ключей обоих хостов.
 
 До первого app fencing выполняется SSH-only census всего non-DB парка и primary;
 эта ранняя проверка допускает работающие app workers и транзакции VPN.
@@ -167,9 +215,10 @@ identity останавливает замену до отключения пр�
 Системный путь `/usr/local/bin/ultra-install` не является контрактом bootstrap.
 До fencing отдельно проверяется размещение уже работающего контроллера. Если предыдущая
 попытка уже замаскировала controller, повтор с публикацией `true` остановится на
-этой проверке. Для восстановления VPN канонический конфиг должен явно задать
-`HAPP_EXIT_PING_ENABLE=false` и `EXIT_PING_ENABLE=false`, затем выполняется новый
-`make deploy` с обычными reservation, primary и quiescence gates. Это отключение
+этой проверке. `make deploy RECOVER_VPN_WITHOUT_HAPP_PING=1` сохраняет копию
+канонического конфига с правами `0600` в `dist/manual/` и явно задаёт
+`HAPP_EXIT_PING_ENABLE=false` и `EXIT_PING_ENABLE=false` перед штатной заменой.
+Проверки reservation, primary и quiescence выполняются в обычном порядке. Это отключение
 публикации не снимает masks и не возобновляет старый workspace; units восстанавливает
 полная штатная замена. После проверки здоровья можно отдельно включить публикацию.
 Для этого сценария bridge должен работать на Linux amd64; неподдерживаемая

@@ -25,6 +25,18 @@ func handlePlanSubcommand(args []string) bool {
 	switch args[0] {
 	case "replace-production":
 		exitOnErr("production replacement", runProductionReplacement(args[1:], os.Stdout))
+	case "manual-update-inventory":
+		exitOnErr("manual update inventory", runManualUpdateInventory(args[1:], os.Stdout))
+	case "manual-update-prepare":
+		exitOnErr("manual update preparation", runManualUpdatePrepare(args[1:], os.Stdout))
+	case "manual-update-migrate":
+		exitOnErr("manual update schema migration", runManualUpdateMigrate(args[1:], os.Stdout))
+	case "manual-update-close-rollback":
+		exitOnErr("manual update rollback closure", runManualUpdateCloseRollback(args[1:], os.Stdout))
+	case "manual-update-apply":
+		exitOnErr("manual update", runManualUpdate(args[1:], os.Stdout, true))
+	case "manual-update-happ-probe":
+		exitOnErr("manual update Happ ping probe", runManualUpdateHappProbe(args[1:]))
 	case "replacement-exit-ping-probe":
 		exitOnErr("isolated exit ping", runReplacementPingProbeCommand(args[1:]))
 	case "replacement-exit-ping-lease":

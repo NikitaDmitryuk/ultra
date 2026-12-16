@@ -372,15 +372,21 @@ func (r *bridgeRuntime) refresh(ctx context.Context, database *db.DB, users *aut
 	if err != nil {
 		return err
 	}
+	members := db.NewRuntimeMemberRepo(database, r.state)
+	stage = "access_snapshot"
+	memberSnapshot, err := members.Snapshot(c)
+	if err != nil {
+		return err
+	}
 	stage = "users_refresh"
-	if err := users.Refresh(c); err != nil {
+	all, err := users.RefreshSnapshot(c)
+	if err != nil {
 		return err
 	}
 	stage = "nodes_refresh"
 	if err := nodes.Refresh(c); err != nil {
 		return err
 	}
-	all := users.ListAll()
 	live := make([]auth.User, 0, len(all))
 	for _, u := range all {
 		if u.IsActive && (u.Kind == "" || u.Kind == "vless") {
@@ -436,6 +442,10 @@ func (r *bridgeRuntime) refresh(ctx context.Context, database *db.DB, users *aut
 	}
 	ackContext, ackCancel := context.WithTimeout(ctx, timeout)
 	defer ackCancel()
+	stage = "access_acknowledge"
+	if err = members.Acknowledge(ackContext, memberSnapshot, all); err != nil {
+		return err
+	}
 	stage = "personal_access_acknowledge"
 	if err = personal.ConfirmAccess(ackContext, accessSnapshot, all); err != nil {
 		return err
@@ -861,6 +871,7 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 			r.log.Warn("exit application pending", "code", "route_apply_failed")
 		}
 	})
+	wake := make(chan struct{}, 1)
 	traffic := db.NewTrafficRepo(database)
 	r.collector.SetTrafficDB(traffic)
 	if token != "" {
@@ -880,11 +891,19 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 		srv.Members = &adminapi.MemberService{
 			Repo:          db.NewRuntimeMemberRepo(database, r.state),
 			Subscriptions: subscriptions,
-			Apply:         refresh,
+			Wake: func() {
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+			},
 		}
 		srv.Members.Repo.Subscriptions = subscriptions
 		wg.Add(1)
-		go func() { defer wg.Done(); srv.Members.Run(ctx) }()
+		go func() {
+			defer wg.Done()
+			srv.Members.Repo.RunReissueWorker(ctx, srv.Members.Wake, r.log)
+		}()
 		handler.install(srv.Handler())
 	}
 	if r.spec.SplitRoutingEnabled() {
@@ -899,6 +918,7 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 		select {
 		case <-ctx.Done():
 			return
+		case <-wake:
 		case <-ticker.C:
 		}
 	}

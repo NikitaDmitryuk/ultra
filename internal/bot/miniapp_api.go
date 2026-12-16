@@ -40,6 +40,8 @@ func (b *Bot) registerMiniAppRoutes(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("GET /sub/{token}", b.handlePublicSubscription)
+	mux.HandleFunc("POST /api/users/{uuid}/subscription/reissue", b.handleManualSubscriptionReissue)
+	mux.HandleFunc("GET /api/users/{uuid}/subscription/reissue", b.handleManualSubscriptionReissue)
 	mux.HandleFunc("POST /api/users/{uuid}/subscription", b.handleRotateSubscription)
 	mux.HandleFunc("DELETE /api/users/{uuid}/subscription", b.handleRevokeSubscription)
 	// Public mobile-client API. Auth is the VLESS UUID bearer token.

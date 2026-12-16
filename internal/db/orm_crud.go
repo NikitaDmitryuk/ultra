@@ -33,6 +33,7 @@ func (u userRow) user() auth.User {
 		Name:                 u.Name,
 		Kind:                 u.Kind,
 		IsActive:             u.IsActive,
+		Enrolled:             u.EnrollmentSource != nil,
 		DisabledAt:           u.DisabledAt,
 		SocksPort:            u.SocksPort,
 		LeakPolicy:           u.LeakPolicy,

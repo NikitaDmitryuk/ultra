@@ -184,6 +184,45 @@ func (b *Bot) handleRotateSubscription(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	jsonOK(w, map[string]string{"url": base.String(), "happ_url": "happ://add/" + base.String()})
 }
+func (b *Bot) handleManualSubscriptionReissue(w http.ResponseWriter, r *http.Request) {
+	if _, ok := b.mustAdmin(w, r); !ok {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	base, err := url.Parse(b.miniAppURL)
+	if err != nil || base.Scheme != "https" || base.Host == "" {
+		http.Error(w, "HTTPS Mini App URL required", http.StatusServiceUnavailable)
+		return
+	}
+	path := "/v1/users/" + url.PathEscape(r.PathValue("uuid")) + "/subscription/reissue"
+	if r.Method == http.MethodGet && r.URL.Query().Get("link") == "1" {
+		path += "?link=1"
+	}
+	var reply struct {
+		UUID          string `json:"uuid,omitempty"`
+		Pending       bool   `json:"pending"`
+		Token         string `json:"token,omitempty"`
+		RevokedDigest string `json:"revoked_digest"`
+	}
+	status, err := b.relayJSON(r.Context(), r.Method, path, nil, &reply)
+	if err != nil {
+		memberHTTPError(w, status)
+		return
+	}
+	b.invalidateRevokedSubscription(reply.RevokedDigest)
+	var link string
+	if reply.Token != "" {
+		base.Path = "/sub/" + reply.Token
+		base.RawPath, base.RawQuery, base.Fragment = "", "", ""
+		link = base.String()
+	}
+	jsonOK(w, struct {
+		UUID    string `json:"uuid,omitempty"`
+		Pending bool   `json:"pending"`
+		URL     string `json:"url,omitempty"`
+	}{reply.UUID, reply.Pending, link})
+}
+
 func (b *Bot) handleRevokeSubscription(w http.ResponseWriter, r *http.Request) {
 	if _, ok := b.mustAdmin(w, r); !ok {
 		return

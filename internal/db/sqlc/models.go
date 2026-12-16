@@ -121,6 +121,19 @@ type ExitTrafficBudget struct {
 	ProviderObservedLocalBytes int64              `json:"provider_observed_local_bytes"`
 }
 
+type MemberSubscriptionReissue struct {
+	ID               pgtype.UUID        `json:"id"`
+	MemberID         int64              `json:"member_id"`
+	Actor            int64              `json:"actor"`
+	ExpectedUuid     pgtype.UUID        `json:"expected_uuid"`
+	RevokedDigest    string             `json:"revoked_digest"`
+	CacheInvalidated bool               `json:"cache_invalidated"`
+	Status           string             `json:"status"`
+	ErrorCode        string             `json:"error_code"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
+}
+
 type MonthlyTraffic struct {
 	UserUuid      pgtype.UUID        `json:"user_uuid"`
 	Year          int32              `json:"year"`
@@ -232,6 +245,28 @@ type TrafficBatch struct {
 	CommittedAt pgtype.Timestamptz `json:"committed_at"`
 }
 
+type TrafficCompactionState struct {
+	Singleton    bool   `json:"singleton"`
+	HighID       int64  `json:"high_id"`
+	CursorID     int64  `json:"cursor_id"`
+	DeleteCursor int64  `json:"delete_cursor"`
+	Phase        string `json:"phase"`
+	AllowDelete  bool   `json:"allow_delete"`
+}
+
+type TrafficHourly struct {
+	UserUuid      pgtype.UUID        `json:"user_uuid"`
+	BucketStart   pgtype.Timestamptz `json:"bucket_start"`
+	ExitTag       string             `json:"exit_tag"`
+	UplinkBytes   int64              `json:"uplink_bytes"`
+	DownlinkBytes int64              `json:"downlink_bytes"`
+}
+
+type TrafficLastSeen struct {
+	UserUuid   pgtype.UUID        `json:"user_uuid"`
+	LastSeenAt pgtype.Timestamptz `json:"last_seen_at"`
+}
+
 type TrafficStat struct {
 	ID            int64              `json:"id"`
 	UserUuid      pgtype.UUID        `json:"user_uuid"`
@@ -239,6 +274,7 @@ type TrafficStat struct {
 	UplinkBytes   int64              `json:"uplink_bytes"`
 	DownlinkBytes int64              `json:"downlink_bytes"`
 	ExitTag       string             `json:"exit_tag"`
+	Compacted     bool               `json:"compacted"`
 }
 
 type User struct {

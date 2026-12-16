@@ -152,6 +152,8 @@ func (s *Server) routes() error {
 		http.Redirect(w, r, "/admin/", http.StatusFound)
 	})
 	s.mux.HandleFunc("POST /v1/users/{uuid}/subscription", s.handleRotateSubscription)
+	s.mux.HandleFunc("POST /v1/users/{uuid}/subscription/reissue", s.handleManualSubscriptionReissue)
+	s.mux.HandleFunc("GET /v1/users/{uuid}/subscription/reissue", s.handleManualSubscriptionReissue)
 	s.mux.HandleFunc("DELETE /v1/users/{uuid}/subscription", s.handleRevokeSubscription)
 	s.mux.HandleFunc("GET /v1/subscriptions/{token}", s.handleSubscription)
 	s.mux.HandleFunc("GET /v1/subscriptions/cache", s.handleSubscriptionCache)

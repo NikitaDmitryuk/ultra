@@ -17,7 +17,8 @@ func TestReplacementPingPublicationRealRefreshSchedule(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := strings.Index(string(bot), "func (b *Bot) StartSubscriptionCacheWorker")
-	if start < 0 || !strings.Contains(string(bot[start:]), "time.NewTicker(30 * time.Second)") ||
+	if start < 0 || !strings.Contains(string(bot[start:]), "time.NewTicker(time.Second)") ||
+		!strings.Contains(string(bot[start:]), "time.Now().Add(30 * time.Second)") ||
 		!strings.Contains(string(bot[start:]), "context.WithTimeout(ctx, 15*time.Second)") {
 		t.Fatal("refresh schedule changed; revalidate publication budget")
 	}
