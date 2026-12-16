@@ -10,13 +10,8 @@ import (
 
 func prepareReplacementSSH(ctx context.Context, plan *installplan.InstallPlan, target replacementTarget) ([]byte, error) {
 	raw, err := retainedMutation(
-		ctx,
-		plan,
-		target.Address,
-		target.Identity,
-		false,
-		replacementSSHLivenessProgram,
-		[]string{target.Role, plan.Database.PrimaryHost},
+		ctx, plan, target.Address, target.Identity, target.Role == "primary",
+		replacementSSHLivenessProgram, []string{target.Role, plan.Database.PrimaryHost},
 	)
 	if err != nil {
 		return nil, err

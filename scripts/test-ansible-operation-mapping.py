@@ -21,7 +21,8 @@ class OperationMappingTests(unittest.TestCase):
         retired = {
             'commit-release.yml', 'publish-release.yml', 'verify-release.yml',
         }
-        current = {path.name for path in (SOURCE / 'playbooks').glob('*.yml')} - retired
+        current = {path.name for path in (SOURCE / 'playbooks').glob('*.yml')}
+        self.assertFalse(retired & current, 'retired runtime playbooks must not be shipped')
         self.assertEqual(selected, current)
         for operation in ('upgrade', 'rollback', 'commit-release',
                           'publish-release', 'verify-release', 'rebuild-retained-primary',

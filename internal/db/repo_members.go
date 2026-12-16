@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	"github.com/jackc/pgx/v5"
 	"github.com/xtls/xray-core/common/uuid"
@@ -18,15 +19,16 @@ import (
 var ErrEnrollmentDenied = errors.New("enrollment unavailable")
 
 type Member struct {
-	LastTrafficAt   *time.Time `json:"last_traffic_at"`
-	UUID            string     `json:"uuid"`
-	TelegramID      int64      `json:"telegram_id"`
-	Name            string     `json:"name"`
-	Active          bool       `json:"active"`
-	Source          string     `json:"source"`
-	EnrolledAt      time.Time  `json:"enrolled_at"`
-	Pending         bool       `json:"pending"`
-	PreferredExitID *string    `json:"preferred_exit_id"`
+	SubscriptionReissue *MemberReissue `json:"subscription_reissue,omitempty" gorm:"serializer:json"`
+	LastTrafficAt       *time.Time     `json:"last_traffic_at"`
+	UUID                string         `json:"uuid"`
+	TelegramID          int64          `json:"telegram_id"`
+	Name                string         `json:"name"`
+	Active              bool           `json:"active"`
+	Source              string         `json:"source"`
+	EnrolledAt          time.Time      `json:"enrolled_at"`
+	Pending             bool           `json:"pending"`
+	PreferredExitID     *string        `json:"preferred_exit_id"`
 }
 type VPNGroup struct {
 	ChatID  int64  `json:"chat_id"`
@@ -64,7 +66,7 @@ func NewOpaqueToken() (string, error) {
 func (r *MemberRepo) memberQuery(ctx context.Context) *gorm.DB {
 	return r.db.orm.WithContext(ctx).
 		Table("users").
-		Select("uuid, telegram_id, name, is_active AS active, enrollment_source AS source, enrolled_at, member_pending AS pending, preferred_exit_id, (?) AS last_traffic_at", r.db.orm.Table("monthly_traffic AS t").Select("MAX(t.updated_at)").Where("t.user_uuid = users.uuid AND t.uplink_bytes + t.downlink_bytes > 0")).
+		Select("uuid, telegram_id, name, is_active AS active, enrollment_source AS source, enrolled_at, member_pending AS pending, preferred_exit_id, "+memberReissueProjection+" AS subscription_reissue, (?) AS last_traffic_at", r.db.orm.Table("monthly_traffic AS t").Select("MAX(t.updated_at)").Where("t.user_uuid = users.uuid AND t.uplink_bytes + t.downlink_bytes > 0")).
 		Where("enrollment_source IS NOT NULL")
 }
 func (r *MemberRepo) Get(ctx context.Context, id int64) (Member, error) {
@@ -101,15 +103,21 @@ func (r *MemberRepo) PutGroup(ctx context.Context, g VPNGroup, actor int64) (VPN
 		return g, e
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	_, e = tx.Exec(
+	e = tx.QueryRow(
 		ctx,
-		`INSERT INTO vpn_group(singleton,chat_id,title,code,enabled,updated_by) VALUES(true,$1,$2,$3,$4,$5) ON CONFLICT(singleton) DO UPDATE SET chat_id=$1,title=$2,code=$3,enabled=$4,updated_by=$5`,
+		`INSERT INTO vpn_group(singleton,chat_id,title,code,enabled,updated_by)
+		 VALUES(true,$1,$2,$3,$4,$5)
+		 ON CONFLICT(singleton) DO UPDATE SET
+		   chat_id=EXCLUDED.chat_id, title=EXCLUDED.title, enabled=EXCLUDED.enabled,
+		   updated_by=EXCLUDED.updated_by,
+		   code=CASE WHEN vpn_group.chat_id=EXCLUDED.chat_id THEN vpn_group.code ELSE EXCLUDED.code END
+		 RETURNING code`,
 		g.ChatID,
 		g.Title,
 		g.Code,
 		g.Enabled,
 		actor,
-	)
+	).Scan(&g.Code)
 	if e != nil {
 		return g, e
 	}
@@ -279,10 +287,21 @@ func (r *MemberRepo) Snapshot(ctx context.Context) (map[string]int64, error) {
 	}
 	return out, nil
 }
-func (r *MemberRepo) Acknowledge(ctx context.Context, snapshot map[string]int64) error {
-	for id, revision := range snapshot {
-		if e := r.db.orm.WithContext(ctx).Table("users").Where("uuid = ? AND member_revision = ?", id, revision).Update("member_pending", false).Error; e != nil {
-			return e
+
+// Acknowledge clears only revisions present in the committed runtime input.
+func (r *MemberRepo) Acknowledge(ctx context.Context, snapshot map[string]int64, applied []auth.User) error {
+	if len(snapshot) == 0 {
+		return nil
+	}
+	for _, user := range applied {
+		revision, pending := snapshot[user.UUID]
+		if !pending {
+			continue
+		}
+		if err := r.db.orm.WithContext(ctx).Table("users").
+			Where("uuid = ? AND member_revision = ? AND is_active = ?", user.UUID, revision, user.IsActive).
+			Update("member_pending", false).Error; err != nil {
+			return err
 		}
 	}
 	return nil
@@ -318,28 +337,60 @@ func (r *MemberRepo) SetActive(ctx context.Context, id, actor int64, active bool
 
 // ExpectedUUID makes an uncertain reset retry safe: an already replaced UUID is not rotated again.
 func (r *MemberRepo) Reset(ctx context.Context, id, actor int64, expected string) error {
+	_, err := r.ResetSubscription(ctx, id, actor, expected)
+	return err
+}
+
+func (r *MemberRepo) ResetSubscription(ctx context.Context, id, actor int64, expected string) (string, error) {
 	if expected == "" {
-		return ErrEnrollmentDenied
+		return "", ErrEnrollmentDenied
 	}
 	tx, e := r.db.Pool.Begin(ctx)
 	if e != nil {
-		return e
+		return "", e
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	if _, e = tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, id); e != nil {
-		return e
+	digest, e := r.resetSubscriptionTx(ctx, tx, id, actor, expected)
+	if e != nil {
+		return "", e
 	}
-	if _, e = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(817365007)`); e != nil {
-		return e
+	e = observeUUIDRotationStep("commit", func() error { return tx.Commit(ctx) })
+	return digest, e
+}
+
+func (r *MemberRepo) resetSubscriptionTx(ctx context.Context, tx pgx.Tx, id, actor int64, expected string) (string, error) {
+	var e error
+	if e = observeUUIDRotationStep("lock_member", func() error {
+		_, lockErr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, id)
+		return lockErr
+	}); e != nil {
+		return "", e
+	}
+	if e = observeUUIDRotationStep("lock_uuid_rotation", func() error {
+		_, lockErr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(817365007)`)
+		return lockErr
+	}); e != nil {
+		return "", e
 	}
 	var current string
-	e = tx.QueryRow(ctx, `SELECT uuid::text FROM users WHERE telegram_id=$1 AND enrollment_source IS NOT NULL FOR UPDATE`, id).
-		Scan(&current)
+	e = observeUUIDRotationStep("load_member", func() error {
+		return tx.QueryRow(ctx, `SELECT uuid::text FROM users WHERE telegram_id=$1 AND enrollment_source IS NOT NULL FOR UPDATE`, id).
+			Scan(&current)
+	})
 	if e != nil {
-		return e
+		return "", e
 	}
 	if current != expected {
-		return tx.Commit(ctx)
+		return "", nil
+	}
+	var digest string
+	e = observeUUIDRotationStep("read_old_subscription", func() error {
+		var digestErr error
+		digest, digestErr = subscriptionDigestTx(ctx, tx, current)
+		return digestErr
+	})
+	if e != nil {
+		return "", e
 	}
 	nextID := uuid.New()
 	next := nextID.String()
@@ -348,12 +399,19 @@ func (r *MemberRepo) Reset(ctx context.Context, id, actor int64, expected string
 			return WithPersonalNotificationSuppressed(ctx)
 		}
 		return ctx
-	}(), tx, current, next); e != nil {
-		return e
+	}(), tx, current, next, false); e != nil {
+		return "", e
 	}
-	_, e = tx.Exec(ctx, `INSERT INTO vpn_member_audit(actor,member_id,action) VALUES($1,$2,'reset')`, actor, id)
+	e = observeUUIDRotationStep("write_member_audit", func() error {
+		_, auditErr := tx.Exec(ctx, `INSERT INTO vpn_member_audit(actor,member_id,action) VALUES($1,$2,'reset')`, actor, id)
+		return auditErr
+	})
 	if e != nil {
-		return e
+		return "", e
 	}
-	return tx.Commit(ctx)
+	return digest, nil
+}
+
+func (r *MemberRepo) ReissueManualSubscription(ctx context.Context, id string) (string, string, error) {
+	return NewUserRepo(r.db, r.Subscriptions).ReissueManualSubscription(ctx, id)
 }

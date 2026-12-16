@@ -90,8 +90,8 @@ func TestBatchSetWritesPreserveDestinationsAndBoundStatements(t *testing.T) {
 	if err := repo.RecordBatch(ctx, batch); err != nil {
 		t.Fatal(err)
 	}
-	if got := counter.count.Load(); got != 10 {
-		t.Fatalf("31 samples used %d statements; want 10", got)
+	if got := counter.count.Load(); got != 11 {
+		t.Fatalf("31 samples used %d statements; want 11", got)
 	}
 	var up, down, charge int64
 	if err := d.Pool.QueryRow(ctx, `SELECT uplink_bytes,downlink_bytes,charged_bytes FROM account_exit_usage WHERE account_id=$1 AND exit_id='exit' AND period='2026-01'`, u.AccountID).Scan(&up, &down, &charge); err != nil ||
@@ -102,11 +102,11 @@ func TestBatchSetWritesPreserveDestinationsAndBoundStatements(t *testing.T) {
 	}
 	var rawRows int
 	var last time.Time
-	if err := d.Pool.QueryRow(ctx, `SELECT COUNT(*),SUM(uplink_bytes)::bigint,SUM(downlink_bytes)::bigint,MAX(collected_at) FROM traffic_stats WHERE user_uuid=$1`, user).Scan(&rawRows, &up, &down, &last); err != nil ||
+	if err := d.Pool.QueryRow(ctx, `SELECT COUNT(*),SUM(uplink_bytes)::bigint,SUM(downlink_bytes)::bigint,MAX(bucket_start) FROM traffic_hourly WHERE user_uuid=$1`, user).Scan(&rawRows, &up, &down, &last); err != nil ||
 		rawRows != 2 ||
 		up != 37 ||
 		down != 60 ||
-		!last.Equal(at) {
+		!last.Equal(at.UTC().Truncate(time.Hour)) {
 		t.Fatalf("raw rows=%d bytes=%d/%d last=%v: %v", rawRows, up, down, last, err)
 	}
 	if err := d.Pool.QueryRow(ctx, `SELECT uplink_bytes,downlink_bytes FROM monthly_traffic WHERE user_uuid=$1 AND year=2026 AND month=1`, user).Scan(&up, &down); err != nil ||
@@ -122,7 +122,7 @@ func TestBatchSetWritesPreserveDestinationsAndBoundStatements(t *testing.T) {
 	if err := repo.RecordBatch(ctx, batch); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Pool.QueryRow(ctx, `SELECT SUM(uplink_bytes)::bigint FROM traffic_stats WHERE user_uuid=$1`, user).Scan(&up); err != nil ||
+	if err := d.Pool.QueryRow(ctx, `SELECT SUM(uplink_bytes)::bigint FROM traffic_hourly WHERE user_uuid=$1`, user).Scan(&up); err != nil ||
 		up != 37 {
 		t.Fatalf("replay %d: %v", up, err)
 	}

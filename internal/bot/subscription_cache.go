@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/config"
+	"github.com/NikitaDmitryuk/ultra/internal/db"
 	"github.com/NikitaDmitryuk/ultra/internal/subscriptionmeta"
 )
 
@@ -193,6 +194,12 @@ func (c *subscriptionCache) setBotUsername(username string) error {
 	}
 	return nil
 }
+func (b *Bot) invalidateRevokedSubscription(digest string) {
+	if b.subscriptionCache != nil && len(digest) == sha256.Size*2 {
+		b.subscriptionCache.invalidate(digest)
+	}
+}
+
 func (c *subscriptionCache) invalidate(digest string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -354,18 +361,23 @@ func subscriptionCacheFailureReason(err error) string {
 }
 
 func (b *Bot) StartSubscriptionCacheWorker(ctx context.Context) {
-	if b.subscriptionCache == nil {
-		return
-	}
 	go func() {
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
+		var refreshAt, logAt time.Time
 		for {
 			c, cancel := context.WithTimeout(ctx, 15*time.Second)
-			err := b.refreshSubscriptionCache(c)
+			err := b.syncReissueCache(c)
+			if err == nil && !time.Now().Before(refreshAt) {
+				err = b.refreshSubscriptionCache(c)
+				refreshAt = time.Now().Add(30 * time.Second)
+			}
 			cancel()
-			if err != nil && ctx.Err() == nil {
-				b.log.Warn("subscription cache refresh unavailable", "reason", subscriptionCacheFailureReason(err))
+			if err != nil && ctx.Err() == nil && !time.Now().Before(logAt) {
+				if b.log != nil {
+					b.log.Warn("subscription cache refresh unavailable", "reason", subscriptionCacheFailureReason(err))
+				}
+				logAt = time.Now().Add(30 * time.Second)
 			}
 			select {
 			case <-ctx.Done():
@@ -430,4 +442,36 @@ func (b *Bot) serveSubscriptionFallback(w http.ResponseWriter, _ string, token s
 	subscriptionmeta.MarkStale(w.Header(), v.ConfirmedAt)
 	_, _ = w.Write(v.Body)
 	return true
+}
+
+// A reissue may commit only after the bot durably removed its old offline
+// fallback. Pending jobs are excluded from cache exports, so refresh cannot
+// resurrect that token while the long history migration is running.
+func (b *Bot) syncReissueCache(ctx context.Context) error {
+	var pending []db.ReissueRevocation
+	if _, err := b.relayJSON(ctx, http.MethodGet, "/v1/member-reissues/cache-revocations", nil, &pending); err != nil {
+		return err
+	}
+	for _, job := range pending {
+		if b.subscriptionCache != nil {
+			c := b.subscriptionCache
+			c.mu.Lock()
+			entries := make(map[string]cachedSubscription, len(c.entries))
+			for key, entry := range c.entries {
+				if !strings.HasPrefix(key, job.Digest+"?") {
+					entries[key] = entry
+				}
+			}
+			c.generation++
+			err := c.replaceLocked(entries)
+			c.mu.Unlock()
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := b.relayJSON(ctx, http.MethodPost, "/v1/member-reissues/"+job.OperationID+"/cache-invalidated", nil, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }

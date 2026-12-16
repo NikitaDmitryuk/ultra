@@ -124,7 +124,7 @@ func (b *Bot) Handler() http.Handler {
 	mux := http.NewServeMux()
 	b.registerMiniAppRoutes(mux)
 	b.registerHealthRoutes(mux)
-	return withTimeout(30*time.Second, mux)
+	return withTimeout(30*time.Second, observeMiniAppActions(b.log, mux))
 }
 
 func withTimeout(d time.Duration, next http.Handler) http.Handler {

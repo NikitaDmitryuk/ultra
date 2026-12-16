@@ -5,10 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 
+	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/subscriptionkey"
+	"github.com/jackc/pgx/v5"
 )
 
 func TestSubscriptionLifecycle(t *testing.T) {
@@ -197,5 +200,81 @@ func TestIngressNoticeDeduplicates(t *testing.T) {
 	n, err = repo.EnqueueIngressNotice(ctx, "test-release", "Update your existing subscription")
 	if err != nil || n != 0 {
 		t.Fatal("duplicate notice", n, err)
+	}
+}
+
+func TestManualSubscriptionReissueRevokesOldCredentialsAndWaitsForRuntime(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	keys := &subscriptionkey.Ring{
+		Active: "v1",
+		Keys:   map[string]string{"v1": base64.StdEncoding.EncodeToString(make([]byte, 32))},
+	}
+	subscriptions := NewSubscriptionRepo(d, keys)
+	users := NewUserRepo(d, subscriptions)
+	members := NewMemberRepo(d)
+	old, err := users.Add(ctx, "vless", "manual reissue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, found, err := users.Lookup(ctx, old.UUID)
+	if err != nil || !found || old.AccountID == "" {
+		t.Fatalf("manual access has no accounting owner: found=%v err=%v", found, err)
+	}
+	oldToken, err := subscriptions.Rotate(ctx, old.UUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = NewUserRepo(d).ReissueManualSubscription(ctx, old.UUID); !errors.Is(err, subscriptionkey.ErrUnavailable) {
+		t.Fatalf("reissue without keys: %v", err)
+	}
+	if _, err = subscriptions.Resolve(ctx, oldToken); err != nil {
+		t.Fatalf("failed reissue revoked old subscription: %v", err)
+	}
+
+	next, digest, err := users.ReissueManualSubscription(ctx, old.UUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if digest != fmt.Sprintf("%x", sha256.Sum256([]byte(oldToken))) {
+		t.Fatal("cache invalidation digest does not match the revoked token")
+	}
+	if _, found, err := users.Lookup(ctx, old.UUID); err != nil || found {
+		t.Fatalf("old VPN credential still present: found=%v err=%v", found, err)
+	}
+	if _, err := subscriptions.Resolve(ctx, oldToken); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("old subscription still resolvable: %v", err)
+	}
+	if current, found, err := users.Lookup(ctx, next); err != nil || !found || current.AccountID != old.AccountID {
+		t.Fatalf("rotation lost the accounting owner: found=%v err=%v", found, err)
+	}
+	if pending, token, err := subscriptions.ManualReissueStatus(ctx, next, true); err != nil || !pending || token != "" {
+		t.Fatalf("before runtime acknowledgement: pending=%v token_present=%v err=%v", pending, token != "", err)
+	}
+	if _, _, err = users.ReissueManualSubscription(ctx, next); !errors.Is(err, ErrSubscriptionReissuePending) {
+		t.Fatalf("concurrent reissue while runtime still pending: %v", err)
+	}
+	snapshot, err := members.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found := snapshot[next]; !found {
+		t.Fatal("new credential missing from pending runtime changes")
+	}
+	if err = members.Acknowledge(ctx, snapshot, []auth.User{{UUID: next, IsActive: false}}); err != nil {
+		t.Fatal(err)
+	}
+	if pending, token, err := subscriptions.ManualReissueStatus(ctx, next, true); err != nil || !pending || token != "" {
+		t.Fatalf("mismatched runtime state cleared pending: pending=%v token_present=%v err=%v", pending, token != "", err)
+	}
+	if err = members.Acknowledge(ctx, snapshot, []auth.User{{UUID: next, IsActive: true}}); err != nil {
+		t.Fatal(err)
+	}
+	pending, token, err := subscriptions.ManualReissueStatus(ctx, next, true)
+	if err != nil || pending || token == "" || token == oldToken {
+		t.Fatalf("after runtime acknowledgement: pending=%v token_present=%v err=%v", pending, token != "", err)
+	}
+	if id, err := subscriptions.Resolve(ctx, token); err != nil || id != next {
+		t.Fatalf("new subscription does not resolve to the new credential: %v", err)
 	}
 }

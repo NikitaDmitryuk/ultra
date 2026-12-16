@@ -36,14 +36,37 @@ const esc = (v) =>
       ],
   );
 async function api(path, method = "GET", body) {
+  const changesState = method !== "GET";
+  const actionId = changesState
+    ? globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+    : null;
+  const headers = {
+    "X-Telegram-Init-Data": tg?.initData || "",
+    "Content-Type": "application/json",
+  };
+  if (actionId) headers["X-Ultra-Action-ID"] = actionId;
   const r = await fetch(path, {
     method,
-    headers: {
-      "X-Telegram-Init-Data": tg?.initData || "",
-      "Content-Type": "application/json",
-    },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: "no-store",
+    signal: globalThis.AbortSignal?.timeout?.(25000),
+  }).catch((error) => {
+    if (error.name === "TimeoutError") {
+      const timeout = new Error(changesState
+        ? "Ответ не получен вовремя. Результат действия неизвестен."
+        : "Сервер долго отвечает. Повторите загрузку.");
+      timeout.resultUnknown = changesState;
+      timeout.actionId = actionId;
+      throw timeout;
+    }
+    if (changesState) {
+      const unknown = new Error("Связь прервалась до подтверждения. Результат действия неизвестен.");
+      unknown.resultUnknown = true;
+      unknown.actionId = actionId;
+      throw unknown;
+    }
+    throw error;
   });
   if (!r.ok) {
     const e = new Error(
@@ -56,6 +79,11 @@ async function api(path, method = "GET", body) {
             : "Операция временно недоступна. Попробуйте ещё раз.",
     );
     e.status = r.status;
+    e.actionId = actionId;
+    if (changesState && (r.status === 408 || r.status >= 500)) {
+      e.resultUnknown = true;
+      e.message = "Сервер не подтвердил результат. Возможно, действие уже выполнено.";
+    }
     if (path.startsWith("/api/cloud/")) {
       try {
         const detail = await r.json();
@@ -74,21 +102,52 @@ function notice(t) {
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => (n.hidden = true), 5000);
 }
+function showActionError(error, dialogError) {
+  const message = error.resultUnknown
+    ? `${error.message} Не повторяйте действие, пока не проверите состояние.${error.actionId ? ` Код обращения: ${error.actionId}.` : ""}`
+    : error.message;
+  const target = dialogError || document.querySelector("#notice");
+  if (error.resultUnknown) {
+    target.innerHTML = `${esc(message)} <button class="notice-refresh" type="button">Обновить состояние</button>`;
+    target.hidden = false;
+    target.querySelector("button").onclick = () => location.reload();
+    if (!dialogError) {
+      clearTimeout(noticeTimer);
+      noticeTimer = setTimeout(() => (target.hidden = true), 15000);
+    }
+    return;
+  }
+  if (dialogError) {
+    dialogError.textContent = message;
+    dialogError.hidden = false;
+  } else notice(message);
+}
 function button(id, fn) {
   const el = document.getElementById(id);
   if (el)
     el.onclick = async () => {
+      if (el.disabled) return;
+      const label = typeof el.textContent === "string" ? el.textContent : "";
+      let outcomeUnknown = false;
       el.disabled = true;
+      el.setAttribute("aria-busy", "true");
+      if (label.trim()) el.textContent = "Выполняется…";
       try {
         await fn();
       } catch (e) {
+        outcomeUnknown = e.resultUnknown === true;
         if (dialog.open) {
           const error = document.getElementById("dialog-error");
-          error.textContent = e.message;
-          error.hidden = false;
-        } else notice(e.message);
+          showActionError(e, error);
+        } else showActionError(e);
       } finally {
-        el.disabled = false;
+        el.removeAttribute?.("aria-busy");
+        if (el.isConnected !== false && !outcomeUnknown) {
+          el.textContent = label;
+          el.disabled = false;
+        } else if (el.isConnected !== false && outcomeUnknown) {
+          el.textContent = "Проверьте результат";
+        }
       }
     };
 }
@@ -105,8 +164,16 @@ function confirm(title, text, label, action) {
     `<h2>${esc(title)}</h2><p>${esc(text)}</p><button id="confirm-action" class="btn danger">${esc(label)}</button>`,
   );
   button("confirm-action", async () => {
-    dialog.close();
-    await action();
+    const control = document.getElementById("confirm-action");
+    control.textContent = "Отправляем…";
+    document.getElementById("dialog-error").hidden = true;
+    try {
+      await action();
+      if (dialog.open && document.getElementById("confirm-action") === control)
+        dialog.close();
+    } finally {
+      control.textContent = label;
+    }
   });
 }
 async function copy(text) {
@@ -133,11 +200,16 @@ function selectTab(name) {
   });
 }
 function status(m) {
-  return m.pending
-    ? `<span class="badge wait">${m.active ? "Разрешаем доступ" : "Отзываем доступ"} · применяется</span>`
-    : m.active
-      ? '<span class="badge good">Доступ разрешён</span>'
-      : '<span class="badge bad">Доступ отозван</span>';
+  if (m.pending)
+    return `<span class="badge wait">${m.active ? "Разрешаем доступ" : "Отзываем доступ"} · применяется</span>`;
+  if (!m.active) return '<span class="badge bad">Доступ отозван</span>';
+  if (m.subscription_reissue?.status === "pending")
+    return '<span class="badge wait">Перевыпуск выполняется</span>';
+  if (m.subscription_reissue?.status === "failed")
+    return '<span class="badge bad">Перевыпуск не выполнен</span>';
+  if (m.subscription_reissue?.status === "succeeded")
+    return '<span class="badge good">Подписка перевыпущена</span>';
+  return '<span class="badge good">Доступ разрешён</span>';
 }
 function usage(m, now = Date.now()) {
   if (!m.last_traffic_at) return "Трафик ещё не зафиксирован";
@@ -295,9 +367,11 @@ async function loadNotifications(version) {
   save.onclick = async () => {
     if (!notificationLoaded || notificationBusy || version !== viewVersion) return;
     notificationBusy = true;
+    let outcomeUnknown = false;
     const selected = Object.fromEntries(notificationKeys.map((key) => [key, document.querySelector(`#notify-${key}`).checked === true]));
     save.disabled = true;
     save.textContent = "Сохраняем…";
+    save.setAttribute("aria-busy", "true");
     error.hidden = true;
     for (const key of notificationKeys) document.querySelector(`#notify-${key}`).disabled = true;
     try {
@@ -307,15 +381,19 @@ async function loadNotifications(version) {
       status.textContent = "Настройки сохранены.";
     } catch (e) {
       if (version !== viewVersion || document.querySelector("#notifications-card") !== card) return;
-      error.textContent = e.message;
-      error.hidden = false;
-      status.textContent = "Не удалось сохранить настройки. Ваш выбор остался на экране.";
+      outcomeUnknown = e.resultUnknown === true;
+      showActionError(e, error);
+      status.textContent = e.resultUnknown
+        ? "Результат сохранения неизвестен. Обновите экран и проверьте настройки перед повтором."
+        : "Не удалось сохранить настройки. Ваш выбор остался на экране.";
     } finally {
       notificationBusy = false;
       if (version === viewVersion && document.querySelector("#notifications-card") === card) {
-        save.disabled = false;
-        save.textContent = "Сохранить настройки";
-        for (const key of notificationKeys) document.querySelector(`#notify-${key}`).disabled = false;
+        save.removeAttribute?.("aria-busy");
+        save.textContent = outcomeUnknown ? "Проверьте результат" : "Сохранить настройки";
+        save.disabled = outcomeUnknown;
+        if (!outcomeUnknown)
+          for (const key of notificationKeys) document.querySelector(`#notify-${key}`).disabled = false;
       }
     }
   };
@@ -407,16 +485,32 @@ function person(m) {
   window.scrollTo?.(0, 0);
   currentPerson = m.telegram_id;
   clearTimeout(refreshTimer);
-  app.innerHTML = `<button class="back-link" id="back-people">← Люди</button><div class="person-heading"><h1>${esc(m.name)}</h1><small>ID ${m.telegram_id} · ${esc(groupLabel(m).split(" · проверка")[0])}</small></div><div class="row wrap person-status">${status(m)}<small>${esc(usage(m))}</small></div><section id="person-traffic" aria-live="polite">Загружаем статистику…</section><div class="card person-controls"><h2>Управление доступом</h2><button class="btn ${m.active ? "danger" : ""}" id="toggle-access">${m.active ? "Отключить" : "Включить"} доступ</button><button class="btn secondary" id="reset-access">Сбросить на всех устройствах</button></div>`;
+  const reissuePending = m.subscription_reissue?.status === "pending";
+  app.innerHTML = `<button class="back-link" id="back-people">← Люди</button><div class="person-heading"><h1>${esc(m.name)}</h1><small>ID ${m.telegram_id} · ${esc(groupLabel(m).split(" · проверка")[0])}</small></div><div class="row wrap person-status">${status(m)}<small>${esc(usage(m))}</small></div>${reissuePending ? '<p class="muted" role="status" aria-live="polite">Запрос принят. Подписка перевыпускается. Не запускайте операцию повторно.</p>' : m.subscription_reissue?.status === "failed" ? '<p class="bad" role="status">Перевыпуск не завершился. Проверьте состояние подписки перед повтором.</p>' : m.subscription_reissue?.status === "succeeded" ? '<p class="muted" role="status">Перевыпуск завершён. Пользователю доступна новая подписка.</p>' : ""}<section id="person-traffic" aria-live="polite">Загружаем статистику…</section><div class="card person-controls"><h2>Управление доступом</h2><button class="btn ${m.active ? "danger" : ""}" id="toggle-access" ${m.pending || reissuePending ? "disabled" : ""}>${m.active ? "Отключить" : "Включить"} доступ</button><button class="btn secondary" id="reset-access" ${m.pending || reissuePending || !m.active ? "disabled" : ""}>${reissuePending ? "Перевыпуск выполняется…" : "Аварийно перевыпустить подписку"}</button></div>`;
   loadPersonTraffic(m.telegram_id);
   button("back-people", people);
   async function act(action) {
+    const version = viewVersion;
     const updated = await api(`/api/members/${m.telegram_id}/action`, "POST", {
       action,
       expected_uuid: m.uuid,
     });
     subscription = null;
-    person(updated);
+    if (version === viewVersion) {
+      if (action === "reset" && ["pending", "succeeded", "failed"].includes(updated.status)) {
+        if (updated.status === "pending")
+          notice("Запрос принят. Подписка перевыпускается.");
+        try {
+          const current = await api(`/api/members/${m.telegram_id}`);
+          if (version === viewVersion) person(current);
+        } catch {
+          if (version === viewVersion)
+            person({ ...m, subscription_reissue: updated });
+        }
+      } else {
+        person(updated);
+      }
+    }
   }
   button("toggle-access", () =>
     confirm(
@@ -430,24 +524,25 @@ function person(m) {
   );
   button("reset-access", () =>
     confirm(
-      "Сбросить доступ на всех устройствах?",
-      "Старые конфиги и подписка перестанут работать. Пользователю потребуется заново импортировать подписку.",
-      "Сбросить доступ",
+      "Аварийно перевыпустить подписку?",
+      "Старая ссылка будет отозвана. Xray отключит доступ по скачанным профилям после применения. Новая ссылка появится в «Мой VPN» пользователя.",
+      "Перевыпустить и отозвать доступ",
       () => act("reset"),
     ),
   );
-  if (m.pending) {
+  if (m.pending || reissuePending) {
     const version = viewVersion;
     const poll = async () => {
       if (version !== viewVersion || currentPerson !== m.telegram_id) return;
       try {
-        const members = await api("/api/members");
+        const updated = await api(`/api/members/${m.telegram_id}`);
         if (version !== viewVersion || currentPerson !== m.telegram_id) return;
-        const updated = members.find((member) => member.telegram_id === m.telegram_id);
-        if (updated) {
+        if (updated.pending || updated.subscription_reissue?.status === "pending") {
           person(updated);
           return;
         }
+        person(updated);
+        return;
       } catch {}
       if (version === viewVersion && currentPerson === m.telegram_id)
         refreshTimer = setTimeout(poll, 5000);

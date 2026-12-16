@@ -77,6 +77,9 @@ func (r *SubscriptionRepo) GetOrReissue(ctx context.Context, id string) (string,
 		return "", false, err
 	}
 	rotated = err != nil
+	if err := guardPendingMemberReissue(ctx, tx, id); err != nil {
+		return "", false, err
+	}
 	token, err := NewOpaqueToken()
 	if err != nil {
 		return "", false, err
@@ -135,6 +138,9 @@ func (r *SubscriptionRepo) issue(ctx context.Context, id string, rotate bool) (s
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return "", err
 		}
+	}
+	if err := guardPendingMemberReissue(ctx, tx, id); err != nil {
+		return "", err
 	}
 	token, err := NewOpaqueToken()
 	if err != nil {
@@ -238,6 +244,7 @@ func (r *SubscriptionRepo) ListActiveTokens(ctx context.Context) ([]string, erro
 	e := r.activeTokens(ctx).
 		Select("u.uuid, t.encrypted_token, t.key_version").
 		Where("t.encrypted_token IS NOT NULL AND t.key_version IS NOT NULL").
+		Where("NOT EXISTS (SELECT 1 FROM member_subscription_reissues j WHERE j.expected_uuid=u.uuid AND j.status='pending')").
 		Order("u.uuid").
 		Find(&rows).
 		Error
@@ -300,11 +307,15 @@ func (r *UserRepo) prepareRotatedSubscription(ctx context.Context, tx pgx.Tx, id
 		return nil
 	}
 
+	return r.subscriptions.insertFresh(ctx, tx, id)
+}
+
+func (r *SubscriptionRepo) insertFresh(ctx context.Context, tx pgx.Tx, id string) error {
 	token, e := NewOpaqueToken()
 	if e != nil {
 		return e
 	}
-	encrypted, version, e := r.subscriptions.keys.Seal(id, token)
+	encrypted, version, e := r.keys.Seal(id, token)
 	if e != nil {
 		return e
 	}
@@ -318,4 +329,46 @@ func (r *UserRepo) prepareRotatedSubscription(ctx context.Context, tx pgx.Tx, id
 		version,
 	)
 	return e
+}
+
+// ManualReissueStatus reads the current link only after runtime application.
+func (r *SubscriptionRepo) ManualReissueStatus(ctx context.Context, id string, includeLink bool) (bool, string, error) {
+	var pending bool
+	var encrypted []byte
+	var version *string
+	err := r.db.Pool.QueryRow(ctx, `SELECT u.member_pending, t.encrypted_token, t.key_version
+		FROM users u LEFT JOIN subscription_tokens t ON t.user_uuid=u.uuid
+		WHERE u.uuid=$1 AND u.is_active AND u.kind='vless' AND u.enrollment_source IS NULL
+		AND NOT EXISTS(SELECT 1 FROM service_access s WHERE s.account_id=u.account_id)`, id).Scan(&pending, &encrypted, &version)
+	if err != nil || pending || !includeLink || version == nil || len(encrypted) == 0 {
+		return pending, "", err
+	}
+	token, err := r.keys.Open(id, encrypted, *version)
+	if errors.Is(err, subscriptionkey.ErrUnavailable) {
+		return false, "", nil
+	}
+	return false, token, err
+}
+
+// Read under the owner row lock so issuance cannot replace the revoked token.
+func subscriptionDigestTx(ctx context.Context, tx pgx.Tx, id string) (string, error) {
+	var digest string
+	err := tx.QueryRow(ctx, `SELECT encode(token_hash, 'hex') FROM subscription_tokens WHERE user_uuid=$1`, id).Scan(&digest)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = nil
+	}
+	return digest, err
+}
+
+// Called under the users row lock shared with EnqueueReissue. Keep the token
+// digest immutable between durable enqueue and the cache invalidation barrier.
+func guardPendingMemberReissue(ctx context.Context, tx pgx.Tx, id string) error {
+	var pending bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM member_subscription_reissues WHERE expected_uuid=$1 AND status='pending')`, id).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return ErrSubscriptionReissuePending
+	}
+	return nil
 }

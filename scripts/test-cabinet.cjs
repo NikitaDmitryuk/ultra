@@ -188,6 +188,29 @@ test("subscription recovery tells the user the previous URL was invalidated", as
   assert.deepEqual(p.copied, ["https://vpn.example/sub/new"]);
   assert.match(p.el("#notice").textContent, /Старая ссылка подписки отозвана/);
 });
+
+test("uncertain mutation shows a support ID and offers a read-only refresh instead of retry", async () => {
+  const p = page(false, { "/api/me": { is_admin: true } });
+  await flush();
+  p.el("#test-action").textContent = "Сохранить";
+  vm.runInContext(
+    'button("test-action", () => api("/api/test-mutation", "POST", {}))',
+    p.context,
+  );
+  await p.el("#test-action").click();
+  const mutation = p.calls.find((call) => call.path === "/api/test-mutation");
+  assert.ok(mutation.options.headers["X-Ultra-Action-ID"]);
+  assert.equal(p.calls.filter((call) => call.path === "/api/test-mutation").length, 1);
+  assert.match(p.el("#notice").innerHTML, /Результат действия неизвестен/);
+  assert.match(p.el("#notice").innerHTML, /Код обращения:/);
+  assert.match(p.el("#notice").innerHTML, /Обновить состояние/);
+  assert.equal(p.el("#test-action").disabled, true);
+  assert.equal(p.el("#test-action").textContent, "Проверьте результат");
+  await p.el("#test-action").click();
+  await p.el("button").click();
+  assert.equal(p.calls.filter((call) => call.path === "/api/test-mutation").length, 1);
+});
+
 test("disabled access cannot issue a subscription", async () => {
   const p = page(true, {
     "/api/self": {
@@ -371,6 +394,67 @@ test("member access control opens confirmation on the first click", async () => 
     action: "disable",
     expected_uuid: "member-key",
   });
+});
+test("accepted subscription reissue displays progress and blocks duplicate requests", async () => {
+  const p = page(false, {
+    "/api/me": { is_admin: true },
+    "/api/members/42/traffic": { months: [] },
+    "/api/members/42/action": {
+      operation_id: "operation-1",
+      status: "pending",
+    },
+    "/api/members/42": {
+      telegram_id: 42,
+      uuid: "member-key",
+      active: true,
+      pending: true,
+      subscription_reissue: { operation_id: "operation-1", status: "pending" },
+      name: "Member",
+    },
+  });
+  await flush();
+  p.context.member = {
+    telegram_id: 42,
+    uuid: "member-key",
+    active: true,
+    name: "Member",
+  };
+  vm.runInContext("person(member)", p.context);
+  await p.el("#reset-access").click();
+  await p.el("#confirm-action").click();
+  await flush();
+  assert.match(p.el("#app").innerHTML, /Запрос принят\. Подписка перевыпускается/);
+  assert.match(p.el("#app").innerHTML, /id="reset-access"[^>]*disabled/);
+  assert.equal(
+    p.calls.filter((call) => call.path === "/api/members/42/action").length,
+    1,
+  );
+});
+test("reopened member polls a reissue even when access is not pending", async () => {
+  const p = page(false, {
+    "/api/me": { is_admin: true },
+    "/api/members/42/traffic": { months: [] },
+    "/api/members/42": {
+      telegram_id: 42,
+      uuid: "member-key",
+      active: true,
+      pending: false,
+      subscription_reissue: { operation_id: "operation-1", status: "pending" },
+      name: "Member",
+    },
+  });
+  await flush();
+  p.context.member = {
+    telegram_id: 42,
+    uuid: "member-key",
+    active: true,
+    pending: false,
+    subscription_reissue: { operation_id: "operation-1", status: "pending" },
+    name: "Member",
+  };
+  vm.runInContext("person(member)", p.context);
+  assert.ok(p.timers.length > 0);
+  assert.match(p.el("#app").innerHTML, /Перевыпуск выполняется/);
 });
 test("Vultr displays server DTO price and replica state", async () => {
   const p = page(false, {
@@ -1493,7 +1577,7 @@ test("pending person polls completion and ignores responses after navigation", a
   await flush();
   p.context.member = member;
   vm.runInContext("person(member)", p.context);
-  p.responses["/api/members"] = [{ ...member, uuid: "new", pending: false }];
+  p.responses["/api/members/42"] = { ...member, uuid: "new", pending: false };
   const timer = p.timers.at(-1);
   await timer.callback();
   assert.doesNotMatch(p.el("#app").innerHTML, /Подтверждаем|Применяется/);
@@ -1511,4 +1595,50 @@ test("pending person polls completion and ignores responses after navigation", a
   const calls = p.calls.length;
   await staleTimer.callback();
   assert.equal(p.calls.length, calls);
+});
+
+test("emergency reissue waits for runtime acknowledgement before showing the new link", async () => {
+  const user = { uuid: "old", name: "Manual", is_active: true, kind: "vless" };
+  const path = "/api/users/new/subscription/reissue?link=1";
+  const link = "https://example.invalid/sub/" + "A".repeat(43);
+  const p = page(false, {
+    "/api/me": { is_admin: true },
+    "/api/users/old/subscription/reissue": { uuid: "new" },
+    [path]: { pending: true },
+  });
+  await flush();
+  p.context.user = user;
+  await vm.runInContext("configDetail(user)", p.context);
+  await p.el("#reissue-config-sub").click();
+  await p.el("#confirm-action").click();
+  await flush();
+  assert.equal(p.el("#dialog").open, false);
+  assert.match(p.el("#config-reissue-status").textContent, /Ждём подтверждения/);
+  assert.equal(p.el("#reissue-config-sub").disabled, true);
+  assert.equal(p.calls.filter((c) => c.options.method === "POST").length, 1);
+  p.responses[path] = { pending: false, url: link };
+  await p.timers.at(-1).callback();
+  assert.equal(p.el("#dialog").open, true);
+  await p.el("#copy-config-sub").click();
+  assert.deepEqual(p.copied, [link]);
+});
+
+test("reopening a manual config disables credential controls until Xray status is known", async () => {
+  const path = "/api/users/manual/subscription/reissue";
+  const p = page(false, {
+    "/api/me": { is_admin: true },
+    [path]: new Error("temporary failure"),
+  });
+  await flush();
+  p.context.user = { uuid: "manual", name: "Manual", is_active: true, kind: "vless" };
+  await vm.runInContext("configDetail(user)", p.context);
+  assert.equal(p.el("#reissue-config-sub").disabled, true);
+  assert.match(p.el("#config-access-status").textContent, /недоступен/);
+  p.responses[path] = { pending: true };
+  await p.timers.at(-1).callback();
+  assert.equal(p.el("#reissue-config-sub").disabled, true);
+  assert.match(p.el("#config-access-status").textContent, /Ожидаем Xray/);
+  p.responses[path] = { pending: false };
+  await p.timers.at(-1).callback();
+  assert.equal(p.el("#reissue-config-sub").disabled, false);
 });
