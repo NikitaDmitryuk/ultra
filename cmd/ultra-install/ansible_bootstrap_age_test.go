@@ -79,7 +79,7 @@ func TestInitialBootstrapComponentsExportManifestVerifiedAge(t *testing.T) {
 	}
 	inventory := map[string]any{"all": map[string]any{"children": map[string]any{"exits": map[string]any{"hosts": map[string]any{"exit_0": map[string]any{}}}}}}
 	stub := filepath.Join(root, "ansible-playbook")
-	source := "#!" + python + ` 
+	source := "#!" + python + `
 import json,pathlib,sys
 job=pathlib.Path(sys.argv[-1][1:]).parent
 meta=json.loads((job/'job.json').read_text())
@@ -182,7 +182,7 @@ func TestReservedBootstrapResumesOriginalAnchorVariables(t *testing.T) {
 				}
 				anchor := filepath.Join(directory, stage)
 				stub := filepath.Join(root, "ansible-playbook")
-				source := "#!" + python + ` 
+				source := "#!" + python + `
 import json,pathlib,sys
 job=pathlib.Path(sys.argv[-1][1:]).parent
 op=json.loads((job/'job.json').read_text())['operation']
