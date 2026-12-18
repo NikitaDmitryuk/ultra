@@ -18,9 +18,10 @@ import (
 var manualUpdateCommit = regexp.MustCompile(`^(?:[a-f0-9]{40}|[a-f0-9]{64})$`)
 
 type manualUpdateRelease struct {
-	Commit     string `json:"commit"`
-	SchemaMax  int    `json:"database_schema_max"`
-	SourceKind string `json:"source_kind"`
+	Commit                string `json:"commit"`
+	SchemaMax             int    `json:"database_schema_max"`
+	SourceKind            string `json:"source_kind"`
+	SSHDirectHelperSHA256 string `json:"ssh_direct_helper_sha256,omitempty"`
 }
 
 type manualUpdateManifest struct {
@@ -48,7 +49,8 @@ func readManualUpdateRelease(bundle string) (manualUpdateRelease, error) {
 	}
 	if json.Unmarshal(raw, &release) != nil || !manualUpdateCommit.MatchString(release.Commit) ||
 		release.SchemaMax < 1 || release.SchemaMax > 10000 ||
-		(release.SourceKind != "" && release.SourceKind != "worktree") {
+		(release.SourceKind != "" && release.SourceKind != "worktree") ||
+		(release.SSHDirectHelperSHA256 != "" && !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(release.SSHDirectHelperSHA256)) {
 		return release, errors.New("invalid manual-update release metadata")
 	}
 	return release, nil

@@ -368,15 +368,17 @@ class Fence:
                     raise ValueError('tunnel_preservation_global_config_unverified')
         spec = json.loads(base64.b64decode(self.image('/etc/ultra-relay/spec.json', relay=True)['data']))
         tls = spec.get('splithttp_tls', {})
+        anti_censor = spec.get('anti_censor') or {}
         if (spec.get('role') != 'exit' or spec.get('tunnel_tls_provision') != 'acme_letsencrypt'
-                or spec.get('mimic_preset') != 'standard' or spec.get('tunnel_transport') != 'splithttp'
-                or spec.get('splithttp_host') != domain or tls.get('server_name') != domain or tls.get('omit_sni', False)
-                or tls.get('sni_mode', '') not in ('', 'auto', 'send')
+                or any(key in spec for key in ('tunnel_transport', 'xray_wire', 'tunnel_xmux'))
+                or any(key in tls for key in ('alpn', 'fingerprint', 'sni_mode', 'omit_sni'))
+                or any(key in anti_censor for key in ('profile', 'fragment', 'splithttp_padding', 'splithttp_max_chunk_kb'))
+                or spec.get('splithttp_host') != domain or tls.get('server_name') != domain
                 or spec.get('exit', {}).get('pinned_peer_cert_sha256')
                 or spec.get('exit_cert') != {'cert_file': pair[0], 'key_file': pair[1]}
                 or type(spec.get('vless_port')) is not int or not 1 <= spec['vless_port'] <= 65535 or spec['vless_port'] == 80):
             raise ValueError('tunnel_preservation_spec_identity_unverified')
-        identity = {key: spec.get(key) for key in ('role', 'tunnel_tls_provision', 'mimic_preset', 'tunnel_transport',
+        identity = {key: spec.get(key) for key in ('role', 'tunnel_tls_provision',
                                                   'splithttp_host', 'splithttp_path', 'splithttp_tls', 'exit_cert', 'vless_port', 'exit')}
         renewal_name = '/etc/letsencrypt/renewal/' + domain + '.conf'
         images[renewal_name] = self.image(renewal_name)

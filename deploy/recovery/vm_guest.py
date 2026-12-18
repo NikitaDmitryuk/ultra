@@ -162,10 +162,9 @@ def restore(stage):
         sql("UPDATE exit_nodes SET address='127.0.0.1', port=" + str(item['port']) + ", pinned_peer_cert_sha256='" + pin + "' WHERE id='" + identifier + "';")
     spec['exit']['tunnel_uuid'] = node['tunnel_uuid']
     spec['exit']['pinned_peer_cert_sha256'] = pin
-    spec['splithttp_tls']['server_name'] = 'localhost'
-    spec['splithttp_tls']['omit_sni'] = False
+    spec['splithttp_tls'] = {'server_name': 'localhost'}
     spec['tunnel_tls_provision'] = 'self_signed'
-    exit_spec = {key: spec[key] for key in ['schema_version', 'mimic_preset', 'splithttp_tls', 'splithttp_host', 'splithttp_path', 'tunnel_transport'] if key in spec}
+    exit_spec = {key: spec[key] for key in ['schema_version', 'splithttp_tls', 'splithttp_host', 'splithttp_path'] if key in spec}
     exit_spec.update({'role': 'exit', 'listen_address': '127.0.0.1', 'anti_censor': {'disable_doh': True, 'exit_fallback_host': '8.8.8.8:19443'}})
     exit_spec['exit_cert'] = {'cert_file': str(fixture / 'cert.pem'), 'key_file': str(fixture / 'key.pem')}
     for item in nodes:

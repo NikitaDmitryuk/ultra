@@ -75,10 +75,13 @@ func TestCountryFlagUsesOnlyCountryRegionCodes(t *testing.T) {
 
 func TestSubscriptionUsesSingleConfiguredXHTTPTransport(t *testing.T) {
 	spec := &config.Spec{
+		Role:       config.RoleBridge,
 		PublicHost: "example.com",
 		VLESSPort:  443,
-		Reality:    config.RealitySpec{ServerNames: []string{"example.com"}, PublicKey: "test"},
-		AntiCensor: &config.AntiCensorSpec{PublicXHTTPPort: 8443},
+		PrimaryXHTTP: &config.PrimaryXHTTPIngress{
+			Host: "example.com", BackendPort: 18080, Published: config.BoolPtr(true),
+			PublicXHTTPTLSSpec: config.PublicXHTTPTLSSpec{Port: 443, ServerName: "example.com", Path: "/connect"},
+		},
 	}
 	exit := "nl"
 	user := auth.User{UUID: "owner", Routes: []auth.RouteCredential{{UUID: "alias", ExitID: &exit, Published: true}}}
@@ -98,32 +101,16 @@ func TestSubscriptionUsesSingleConfiguredXHTTPTransport(t *testing.T) {
 			t.Fatal(e)
 		}
 		q := u.Query()
-		if q.Get("type") != "xhttp" || q.Get("security") != "reality" || q.Get("flow") != "" || u.Port() != "8443" || q.Get("extra") == "" {
+		if q.Get("type") != "xhttp" || q.Get("security") != "tls" || q.Get("flow") != "" || u.Port() != "443" || q.Get("extra") == "" {
 			t.Fatal("wrong subscription transport")
 		}
-	}
-	legacy, e := config.BuildClientExport(spec, user)
-	if e != nil {
-		t.Fatal(e)
-	}
-	u, e := url.Parse(legacy.VLESSURI)
-	if e != nil || u.Query().Get("type") != "tcp" || u.Port() != "443" {
-		t.Fatal("legacy export changed")
-	}
-	spec.AntiCensor = nil
-	fallback, e := config.BuildSubscriptionExport(spec, user, "")
-	if e != nil {
-		t.Fatal(e)
-	}
-	if fallback.VLESSURI != legacy.VLESSURI {
-		t.Fatal("unconfigured listener published")
 	}
 }
 
 func TestHappProfilesPreserveRouteCredentials(t *testing.T) {
 	spec := &config.Spec{DevMode: true, PublicHost: "primary.example", VLESSPort: 443, SubscriptionBridges: []config.SubscriptionBridge{
-		{ID: "a", Host: "a.example", Port: 443, PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ServerName: "example.com"},
-		{ID: "b", Host: "b.example", Port: 443, PublicKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ServerName: "example.com"},
+		{ID: "a", Host: "a.example", Port: 443, ServerName: "a.example", Path: "/connect"},
+		{ID: "b", Host: "b.example", Port: 443, ServerName: "b.example", Path: "/connect"},
 	}}
 	exit := "nl"
 	user := auth.User{UUID: "owner", Routes: []auth.RouteCredential{{UUID: "country", ExitID: &exit, Published: true}}}
@@ -170,8 +157,7 @@ func TestHappProfilesPreserveRouteCredentials(t *testing.T) {
 
 func TestSubscriptionXHTTPTLSPreservesCredentials(t *testing.T) {
 	spec := &config.Spec{PublicHost: "bridge.example", VLESSPort: 443,
-		Reality:        config.RealitySpec{ServerNames: []string{"example.com"}, PublicKey: "test"},
-		PublicXHTTPTLS: &config.PublicXHTTPTLSSpec{Port: 5443, ServerName: "vpn.example", Path: "/connect", Mode: "stream-up"}}
+		PublicXHTTPTLS: &config.PublicXHTTPTLSSpec{Port: 5443, ServerName: "vpn.example", Path: "/connect"}}
 	exit := "nl"
 	user := auth.User{UUID: "owner", Routes: []auth.RouteCredential{{UUID: "country", ExitID: &exit, Published: true}}}
 	nodes := []exits.Node{{ID: exit, Enabled: true, CountryCode: "NL"}}

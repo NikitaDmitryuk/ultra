@@ -90,9 +90,9 @@ class Host:
         cert = leaf + chain
         write(self.root, '/etc/ultra-relay/fullchain.pem', cert)
         write(self.root, '/etc/ultra-relay/privkey.pem', key)
-        spec = {'role': 'exit', 'tunnel_tls_provision': 'acme_letsencrypt', 'mimic_preset': 'standard',
-                'tunnel_transport': 'splithttp', 'splithttp_host': domain, 'splithttp_path': '/ultra-xhttp',
-                'splithttp_tls': {'server_name': domain, 'sni_mode': 'send'},
+        spec = {'role': 'exit', 'tunnel_tls_provision': 'acme_letsencrypt',
+                'splithttp_host': domain, 'splithttp_path': '/ultra-xhttp',
+                'splithttp_tls': {'server_name': domain},
                 'exit': {'tunnel_uuid': 'private-tunnel-fixture', 'port': 9443, 'address': '192.0.2.2'},
                 'exit_cert': {'cert_file': '/etc/ultra-relay/fullchain.pem', 'key_file': '/etc/ultra-relay/privkey.pem'},
                 'vless_port': 9443}

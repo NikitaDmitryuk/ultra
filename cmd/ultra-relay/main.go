@@ -20,7 +20,6 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/exitping"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 	"github.com/NikitaDmitryuk/ultra/internal/loglevel"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 
 	_ "github.com/xtls/xray-core/main/distro/all"
@@ -147,12 +146,6 @@ func main() {
 		return
 	}
 
-	strat, err := mimic.New(spec.MimicPreset)
-	if err != nil {
-		log.Error("mimic preset", "err", err)
-		os.Exit(1)
-	}
-
 	if *checkOnly {
 		if spec.Role == config.RoleBridge && spec.SplitRoutingEnabled() {
 			if err := os.Setenv("XRAY_LOCATION_ASSET", spec.GeoAssetsDir); err != nil {
@@ -162,9 +155,9 @@ func main() {
 		}
 		var data []byte
 		if spec.Role == config.RoleBridge {
-			data, err = config.BuildBridgeXRayJSON(spec, nil, nil, "", strat, xrayLogLevel)
+			data, err = config.BuildBridgeXRayJSON(spec, nil, nil, "", xrayLogLevel)
 		} else {
-			data, err = config.BuildExitXRayJSON(spec, strat, xrayLogLevel)
+			data, err = config.BuildExitXRayJSON(spec, xrayLogLevel)
 		}
 		if err == nil {
 			_, err = core.LoadConfig("json", bytes.NewReader(data))
@@ -183,7 +176,7 @@ func main() {
 
 	switch spec.Role {
 	case config.RoleBridge:
-		if err := runBridge(ctx, spec, *specPath, *runtimeState, *adminToken, runner, strat, xrayLogLevel, log, bridgeOptions{CacheOnly: *cacheOnly}); err != nil {
+		if err := runBridge(ctx, spec, *specPath, *runtimeState, *adminToken, runner, xrayLogLevel, log, bridgeOptions{CacheOnly: *cacheOnly}); err != nil {
 			log.Error("bridge stopped", "err", err)
 			os.Exit(1)
 		}
@@ -199,7 +192,7 @@ func main() {
 				pingPort = responder.Port()
 			}
 		}
-		b, err := config.BuildExitXRayJSONWithPingPort(spec, strat, xrayLogLevel, pingPort)
+		b, err := config.BuildExitXRayJSONWithPingPort(spec, xrayLogLevel, pingPort)
 		if err != nil {
 			log.Error("build exit config", "err", err)
 			os.Exit(1)

@@ -263,7 +263,7 @@ def bootstrap_ca_name(inventory, alias):
     if (not isinstance(domain, str) or spec.get('role') != 'exit'
             or spec.get('tunnel_tls_provision') != 'acme_letsencrypt'
             or spec.get('splithttp_host') != domain or tls.get('server_name') != domain
-            or tls.get('omit_sni') or tls.get('sni_mode') == 'omit'):
+            or 'omit_sni' in tls or 'sni_mode' in tls):
         raise ValueError('invalid_bootstrap_ca_policy')
     return domain
 

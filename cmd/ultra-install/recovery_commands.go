@@ -88,6 +88,7 @@ func runPrepareRecoveryRuntime(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	var executable string
+	var bundleSource, bundleSHA string
 	var err error
 	if *releaseDir != "" {
 		if *archive != "" || *expected != "" || !filepath.IsAbs(*releaseDir) {
@@ -95,6 +96,17 @@ func runPrepareRecoveryRuntime(args []string) error {
 		}
 		p := &installplan.InstallPlan{Automation: &installplan.AutomationConfig{ReleaseDir: *releaseDir}}
 		executable, err = resolveAnsibleRuntime(ctx, p, *state, "")
+		if err == nil {
+			manifest, verifyErr := verifyAutomationRelease(*releaseDir, "")
+			if verifyErr != nil {
+				return verifyErr
+			}
+			bundle, assetErr := upgradeAsset(manifest, "ultra-ansible.tar.gz")
+			if assetErr != nil {
+				return assetErr
+			}
+			bundleSource, bundleSHA = filepath.Join(*releaseDir, bundle.Name), bundle.SHA
+		}
 	} else {
 		executable, err = preparePinnedAnsibleRuntime(ctx, *state, *archive, *expected)
 	}
@@ -106,5 +118,5 @@ func runPrepareRecoveryRuntime(args []string) error {
 		return err
 	}
 	defer runtimeRelease()
-	return json.NewEncoder(os.Stdout).Encode(map[string]string{"executable": executable})
+	return json.NewEncoder(os.Stdout).Encode(map[string]string{"executable": executable, "ansible_bundle_source": bundleSource, "ansible_bundle_sha256": bundleSHA})
 }

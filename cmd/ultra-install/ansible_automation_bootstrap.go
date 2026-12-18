@@ -132,7 +132,13 @@ func ansibleBootstrapAutomationGeneration(
 	if liveErr != nil {
 		return liveErr
 	}
+	bundle, err := upgradeAsset(manifest, "ultra-ansible.tar.gz")
+	if err != nil {
+		return err
+	}
 	variables := map[string]any{
+		"ultra_ansible_bundle_source":      filepath.Join(a.ReleaseDir, bundle.Name),
+		"ultra_ansible_bundle_sha256":      bundle.SHA,
 		"ultra_controller_directory":       controllerDirectory,
 		"ultra_controller_runtime_archive": filepath.Join(a.ReleaseDir, runtime.Name), "ultra_controller_runtime_sha256": runtime.SHA,
 		"ultra_install_source": filepath.Join(a.ReleaseDir, installer.Name), "ultra_install_sha256": installer.SHA,

@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 )
 
 // warpProxyPort returns the WARP SOCKS5 listen port (default 40000).
@@ -18,29 +16,27 @@ func warpProxyPort(spec *Spec) int {
 
 // BuildExitXRayJSON returns xray JSON for the exit node (splithttp inbound -> freedom / WARP).
 // xrayLogLevel is Xray log.loglevel; empty means warning.
-func BuildExitXRayJSON(spec *Spec, strat mimic.Strategy, xrayLogLevel string) ([]byte, error) {
-	return BuildExitXRayJSONWithPingPort(spec, strat, xrayLogLevel, 0)
+func BuildExitXRayJSON(spec *Spec, xrayLogLevel string) ([]byte, error) {
+	return BuildExitXRayJSONWithPingPort(spec, xrayLogLevel, 0)
 }
 
 // BuildExitXRayJSONWithPingPort binds the synthetic route to a runtime-only
 // loopback responder. Zero keeps the route blocked, including with WARP enabled.
-func BuildExitXRayJSONWithPingPort(spec *Spec, strat mimic.Strategy, xrayLogLevel string, pingPort int) ([]byte, error) {
+func BuildExitXRayJSONWithPingPort(spec *Spec, xrayLogLevel string, pingPort int) ([]byte, error) {
+	if spec == nil {
+		return nil, fmt.Errorf("config: retired public ingress configuration")
+	}
 	if pingPort < 0 || pingPort > 65535 {
 		return nil, fmt.Errorf("config: invalid exit ping responder port")
 	}
 	if spec.Role != RoleExit {
 		return nil, fmt.Errorf("config: expected exit role")
 	}
-	w := resolveXrayWire(spec)
+	w := fixedXrayProfile()
 	if xrayLogLevel == "" {
 		xrayLogLevel = "warning"
 	}
-	var inStream map[string]any
-	if spec.UsesGRPC() {
-		inStream = grpcInboundStream(spec, strat)
-	} else {
-		inStream = splithttpInboundStream(spec, strat, w)
-	}
+	inStream := splithttpInboundStream(spec, w)
 
 	warpEnabled := spec.AntiCensor != nil && spec.AntiCensor.WARPProxy
 

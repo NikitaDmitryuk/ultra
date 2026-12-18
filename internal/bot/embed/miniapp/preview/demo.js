@@ -139,6 +139,7 @@
     { id: "fra", display_name: "Германия · Франкфурт", reachable: true },
   ];
   const state = new URLSearchParams(location.search).get("state");
+  const activity = new URLSearchParams(location.search).get("activity");
   if (state === "disabled") people[0].active = false;
   if (state === "pending") people[0].pending = true;
   window.fetch = async (path, options = {}) => {
@@ -286,13 +287,17 @@
       value = { url: "https://example.invalid/sub/" + "A".repeat(43) };
     else if (path.startsWith("/api/users/") && path.includes("/traffic?month="))
       value = { UplinkBytes: 3000000000, DownlinkBytes: 53000000000 };
-    else if (path.startsWith("/api/users/") && path.endsWith("/leak"))
+    else if (path.startsWith("/api/users/") && path.endsWith("/leak")) {
+      if (activity === "unavailable") status = 503;
       value = {
-        concurrent_ips: 2,
-        unique_ips_24h: 4,
-        suspicious: false,
-        signals: [],
+        concurrent_ips: activity === "zero" ? 0 : 2,
+        concurrent_threshold: 5,
+        unique_ips_24h: activity === "zero" ? 0 : 4,
+        unique_ips_24h_threshold: 10,
+        suspicious: activity === "alert",
+        signals: activity === "alert" ? [{ kind: "concurrent_ips", score: 0.9, created_at: now }] : [],
       };
+    }
     else if (
       path.startsWith("/api/users/") &&
       (options.method === "DELETE" || path.endsWith("/enable"))

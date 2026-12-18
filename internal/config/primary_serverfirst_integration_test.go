@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	"github.com/google/uuid"
@@ -42,16 +41,15 @@ func primaryInteractiveFixture(t *testing.T, nginx bool) {
 	spec := bridgeSpecForAntiCensorTest()
 	spec.DevMode = false
 	spec.SplitRouting = BoolPtr(false)
-	spec.LegacyPublicEnabled = BoolPtr(false)
 	spec.GatewayVLESSPort = 0
 	spec.PrimaryXHTTP = &PrimaryXHTTPIngress{
 		Host:               "127.0.0.1",
 		BackendPort:        freePort(t),
-		PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: freePort(t), ServerName: "example.com", Path: "/interactive", Mode: "stream-up"},
+		PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: freePort(t), ServerName: "example.com", Path: "/interactive"},
 	}
 	user := auth.User{UUID: uuid.NewString(), AccountID: uuid.NewString(), Kind: "vless", IsActive: true}
-	strategy, _ := mimic.New("steamlike")
-	raw, err := BuildBridgeXRayJSON(spec, []auth.User{user}, nil, "", strategy, "error")
+
+	raw, err := BuildBridgeXRayJSON(spec, []auth.User{user}, nil, "", "error")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,6 +101,12 @@ func primaryInteractiveFixture(t *testing.T, nginx bool) {
 	cert, key := testCertificate(t)
 	if nginx {
 		spec.PrimaryXHTTP.Port = nginxInteractiveFrontend(t, spec.PrimaryXHTTP, cert, key)
+		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodGet, "/", "", http.StatusOK)
+		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodHead, "/", "", http.StatusOK)
+		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodHead, "/interactive/?x_padding="+strings.Repeat("x", 100), "", http.StatusOK)
+		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodGet, "/missing-page", "", http.StatusNotFound)
+		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodPut, "/interactive/?x_padding="+strings.Repeat("x", 100), "invalid probe", http.StatusOK)
+		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodOptions, "/interactive/", "", http.StatusOK)
 	} else {
 		backend, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", spec.PrimaryXHTTP.BackendPort))
 		reverse := httputil.NewSingleHostReverseProxy(backend)
@@ -218,6 +222,13 @@ func nginxInteractiveFrontend(t *testing.T, primary *PrimaryXHTTPIngress, cert, 
 		t.Fatal("official Nginx image required")
 	}
 	fixture := t.TempDir()
+	if e := os.Mkdir(filepath.Join(fixture, "site"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(fixture, "site", "index.html"),
+		[]byte("<!doctype html><meta charset=\"utf-8\"><title>Service</title><p>Service available.</p>\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
 	for _, file := range []struct{ source, target string }{{cert, "cert.pem"}, {key, "key.pem"}} {
 		data, e := os.ReadFile(file.source)
 		if e != nil {
@@ -232,7 +243,7 @@ func nginxInteractiveFrontend(t *testing.T, primary *PrimaryXHTTPIngress, cert, 
 		t.Fatal(e)
 	}
 	data = []byte(
-		strings.NewReplacer("{{ ultra_ingress.domain }}", "example.com", "{{ ultra_ingress.path }}", "/interactive", "{{ ultra_ingress.backend_port }}", fmt.Sprint(primary.BackendPort), "{{ ingress_public_port }}", fmt.Sprint(primary.Port)).
+		strings.NewReplacer("{{ ultra_ingress.domain }}", "example.com", "{{ ultra_ingress.path }}", "/interactive", "{{ ultra_ingress.backend_port }}", fmt.Sprint(primary.BackendPort), "{{ ingress_public_port }}", fmt.Sprint(primary.Port), "/var/www/ultra-site", "/fixtures/site").
 			Replace(string(data)),
 	)
 	conf := string(data)
@@ -275,4 +286,47 @@ func nginxInteractiveFrontend(t *testing.T, primary *PrimaryXHTTPIngress, cert, 
 		time.Sleep(20 * time.Millisecond)
 	}
 	return primary.Port
+}
+
+func assertNginxWebsiteResponse(t *testing.T, port int, method, path, body string, wantStatus int) {
+	t.Helper()
+	transport := &http.Transport{
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true}, // isolated test certificate
+		ForceAttemptHTTP2: true,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
+	request, err := http.NewRequest(method, fmt.Sprintf("https://127.0.0.1:%d%s", port, path), strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Host = "example.com"
+	if method == http.MethodOptions {
+		request.Header.Set("Origin", "https://probe.example")
+		request.Header.Set("Access-Control-Request-Method", http.MethodPost)
+		request.Header.Set("Access-Control-Request-Headers", "content-type,x-padding")
+	} else {
+		request.Header.Set("Content-Type", "application/grpc")
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("Nginx probe %s %s: %v", method, path, err)
+	}
+	defer func() {
+		if err := response.Body.Close(); err != nil {
+			t.Errorf("close Nginx response body: %v", err)
+		}
+	}()
+	responseBody, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != wantStatus || (method != http.MethodHead && !strings.Contains(string(responseBody), "Service available.")) ||
+		!strings.Contains(response.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("Nginx probe %s %s: status=%d headers=%v body=%q",
+			method, path, response.StatusCode, response.Header, responseBody)
+	}
+	if method == http.MethodOptions && (response.Header.Get("Access-Control-Allow-Origin") != "" || response.Header.Get("X-Padding") != "") {
+		t.Fatalf("Nginx OPTIONS fallback leaked XHTTP headers: %v", response.Header)
+	}
 }

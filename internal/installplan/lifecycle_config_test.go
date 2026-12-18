@@ -13,7 +13,7 @@ func lifecycleConfigFixture() map[string]string {
 	v["REUSE_BRIDGE_SPEC"] = "false"
 	v["BOT_ENABLE"] = "true"
 	v["DATABASE_IP"] = "192.0.2.30"
-	v["REALITY_DEST"] = "example.com:443"
+
 	return v
 }
 

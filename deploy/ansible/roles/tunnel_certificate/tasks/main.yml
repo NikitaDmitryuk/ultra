@@ -2,6 +2,17 @@
 - name: Validate dedicated tunnel certificate contract
   ansible.builtin.assert:
     that:
+      - ultra_spec.xray_wire is not defined
+      - ultra_spec.tunnel_transport is not defined
+      - ultra_spec.tunnel_xmux is not defined
+      - ultra_spec.splithttp_tls.alpn is not defined
+      - ultra_spec.splithttp_tls.fingerprint is not defined
+      - "'sni_mode' not in (ultra_spec.splithttp_tls | default({}))"
+      - "'omit_sni' not in (ultra_spec.splithttp_tls | default({}))"
+      - "'profile' not in (ultra_spec.anti_censor | default({}))"
+      - "'fragment' not in (ultra_spec.anti_censor | default({}))"
+      - "'splithttp_padding' not in (ultra_spec.anti_censor | default({}))"
+      - "'splithttp_max_chunk_kb' not in (ultra_spec.anti_censor | default({}))"
       - ultra_spec.role == 'exit'
       - ultra_spec.vless_port | int != 80
       - ultra_spec.tunnel_tls_provision == 'acme_letsencrypt'

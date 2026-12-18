@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 )
 
 type manualUpdateTarget struct {
@@ -25,11 +26,14 @@ const (
 type manualUpdateSequenceOps struct {
 	Prepare              func(context.Context, manualUpdateTarget) error
 	AcquireVerifiedFence func(context.Context) (release func() error, err error)
-	Activate             func(context.Context, manualUpdateTarget) error
-	ReadState            func(context.Context, manualUpdateTarget) (manualUpdateNodeState, error)
-	VerifyTraffic        func(context.Context, manualUpdateTarget) error
-	VerifyRecovery       func(context.Context, manualUpdateTarget) error
-	Rollback             func(context.Context, manualUpdateTarget) error
+	// VerifyAlternative must freshly prove payload on another exit. It is
+	// required when the inventory contains multiple exits.
+	VerifyAlternative func(context.Context, manualUpdateTarget) error
+	Activate          func(context.Context, manualUpdateTarget) error
+	ReadState         func(context.Context, manualUpdateTarget) (manualUpdateNodeState, error)
+	VerifyTraffic     func(context.Context, manualUpdateTarget) error
+	VerifyRecovery    func(context.Context, manualUpdateTarget) error
+	Rollback          func(context.Context, manualUpdateTarget) error
 }
 
 // manualUpdateUncertainError marks outcomes where the durable node state cannot
@@ -74,7 +78,47 @@ func runManualUpdateSequence(ctx context.Context, targets []manualUpdateTarget, 
 		}
 	}()
 
+	activated := make([]manualUpdateTarget, 0, len(ordered))
+	// Roll back only nodes whose activation is durably known. An unknown
+	// activation may still be running, so its fence stays reserved for recovery.
+	rollbackKnown := func(cause error) error {
+		if len(activated) == 0 {
+			return cause
+		}
+		for i := len(activated) - 1; i >= 0; i-- {
+			target := activated[i]
+			recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+			err := ops.Rollback(recovery, target)
+			if err == nil {
+				var state manualUpdateNodeState
+				state, err = ops.ReadState(recovery, target)
+				if err == nil && state != manualUpdateStateRolledBack {
+					err = fmt.Errorf("durable state is %q", state)
+				}
+			}
+			cancel()
+			if err != nil {
+				return &manualUpdateUncertainError{err: errors.Join(cause,
+					fmt.Errorf("rollback %s %s: %w", target.Role, target.ID, err))}
+			}
+		}
+		// Check the whole restored fleet after all reverse-order rollbacks;
+		// checking midway could reject an otherwise recoverable mixed version.
+		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 75*time.Second)
+		defer cancel()
+		if err := ops.VerifyRecovery(recovery, ordered[len(ordered)-1]); err != nil {
+			return &manualUpdateUncertainError{err: errors.Join(cause,
+				fmt.Errorf("verify restored fleet: %w", err))}
+		}
+		return cause
+	}
+
 	for _, target := range ordered {
+		if target.Role == "exit" && len(ordered) > 2 {
+			if err := ops.VerifyAlternative(ctx, target); err != nil {
+				return rollbackKnown(fmt.Errorf("verify alternative before exit %s: %w", target.ID, err))
+			}
+		}
 		activateErr := ops.Activate(ctx, target)
 		state, stateErr := ops.ReadState(ctx, target)
 		if stateErr != nil {
@@ -89,19 +133,18 @@ func runManualUpdateSequence(ctx context.Context, targets []manualUpdateTarget, 
 			}
 		}
 		if state == manualUpdateStateRolledBack {
-			if ops.VerifyRecovery != nil {
-				if err := ops.VerifyRecovery(ctx, target); err != nil {
-					return &manualUpdateUncertainError{
-						err: fmt.Errorf("verify automatically restored %s %s: %w", target.Role, target.ID, err),
-					}
-				}
+			cause := fmt.Errorf("activate %s %s: node restored its previous binaries (activation error: %v)",
+				target.Role, target.ID, activateErr)
+			if len(activated) > 0 {
+				return rollbackKnown(cause)
 			}
-			return fmt.Errorf(
-				"activate %s %s: node restored its previous binaries (activation error: %v)",
-				target.Role,
-				target.ID,
-				activateErr,
-			)
+			recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 75*time.Second)
+			defer cancel()
+			if err := ops.VerifyRecovery(recovery, target); err != nil {
+				return &manualUpdateUncertainError{err: errors.Join(cause,
+					fmt.Errorf("verify automatically restored %s %s: %w", target.Role, target.ID, err))}
+			}
+			return cause
 		}
 		if state != manualUpdateStateActivated {
 			if state != manualUpdateStatePrepared {
@@ -131,20 +174,9 @@ func runManualUpdateSequence(ctx context.Context, targets []manualUpdateTarget, 
 			}
 		}
 
+		activated = append(activated, target)
 		if err := ops.VerifyTraffic(ctx, target); err != nil {
-			rollbackErr := ops.Rollback(ctx, target)
-			if rollbackErr != nil {
-				return &manualUpdateUncertainError{
-					err: fmt.Errorf(
-						"verify traffic for activated %s %s: %v; rollback failed: %w",
-						target.Role,
-						target.ID,
-						err,
-						rollbackErr,
-					),
-				}
-			}
-			return fmt.Errorf("verify traffic for activated %s %s: %w (node rolled back)", target.Role, target.ID, err)
+			return rollbackKnown(fmt.Errorf("verify traffic for activated %s %s: %w", target.Role, target.ID, err))
 		}
 	}
 	return nil
@@ -155,7 +187,7 @@ func validateManualUpdateSequence(targets []manualUpdateTarget, ops manualUpdate
 		return errors.New("manual update requires at least one exit and exactly one bridge")
 	}
 	if ops.Prepare == nil || ops.AcquireVerifiedFence == nil || ops.Activate == nil || ops.ReadState == nil || ops.VerifyTraffic == nil ||
-		ops.Rollback == nil {
+		ops.Rollback == nil || ops.VerifyRecovery == nil || (len(targets) > 2 && ops.VerifyAlternative == nil) {
 		return errors.New("manual update sequence callbacks must all be configured")
 	}
 	seen := make(map[string]bool, len(targets))

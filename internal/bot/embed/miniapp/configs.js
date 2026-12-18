@@ -249,12 +249,20 @@ async function loadConfigMonth(user, version) {
     button("retry-config-month", () => loadConfigMonth(user, version));
   }
 }
+function renderActivityCard(data) {
+  const signals = data.signals || [];
+  return `<div class="card"><h2>Активность VPN-доступа</h2><p class="muted">Число устройств определить нельзя: один человек может менять IP, а несколько устройств — использовать один IP. Периоды считаются отдельно.</p><div class="metrics">${metric("Разные IP за 1 минуту", data.concurrent_ips, `Порог: более ${data.concurrent_threshold ?? 5}`)}${metric("Разные IP за 24 часа", data.unique_ips_24h, `Порог: более ${data.unique_ips_24h_threshold ?? 10}`)}</div>${data.suspicious ? '<p class="badge wait">Порог активности превышен</p>' : '<p class="badge good">Порог активности не превышен</p>'}${signals.map((s) => `<div class="event"><strong>${esc(s.Kind || s.kind)}</strong><span> · Оценка ${esc(s.Score ?? s.score ?? "—")}</span><small> · ${esc(dateLabel(s.CreatedAt || s.created_at))}</small></div>`).join("") || '<p class="muted">Сигналов нет.</p>'}</div>`;
+}
 async function loadConfigSignals(user, version) {
   const target = document.querySelector("#config-signals");
+  if (!user.uuid) {
+    target.innerHTML = '<div class="card empty-state"><h2>Активность VPN-доступа</h2><p>Для этого конфига не найден идентификатор доступа.</p></div>';
+    return;
+  }
   try {
     const data = await api(`/api/users/${encodeURIComponent(user.uuid)}/leak`);
     if (version !== viewVersion) return;
-    target.innerHTML = `<div class="card"><h2>Подозрительная активность</h2><p class="muted">Количество устройств неизвестно. Один телефон может сменить несколько IP, а несколько устройств могут выходить через один IP.</p><div class="metrics">${metric("Разные IP за минуту", data.concurrent_ips, `Алерт при > ${data.concurrent_threshold ?? 5}`)}${metric("Разные IP за 24 часа", data.unique_ips_24h, `Алерт при > ${data.unique_ips_24h_threshold ?? 10}`)}</div>${data.suspicious ? '<p class="badge wait">Порог активности превышен</p>' : '<p class="badge good">Порог активности не превышен</p>'}${(data.signals || []).map((s) => `<div class="event"><strong>${esc(s.Kind || s.kind)}</strong><span> · Оценка ${esc(s.Score ?? s.score ?? "—")}</span><small> · ${esc(dateLabel(s.CreatedAt || s.created_at))}</small></div>`).join("")}</div>`;
+    target.innerHTML = renderActivityCard(data);
   } catch {
     if (version !== viewVersion) return;
     target.innerHTML = panelError(

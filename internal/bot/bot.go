@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"golang.org/x/net/proxy"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db"
@@ -23,16 +22,17 @@ import (
 
 // Bot orchestrates long polling and the Mini App HTTP server.
 type Bot struct {
-	self                atomic.Pointer[tgbotapi.User]
+	self                atomic.Pointer[telegramUser]
 	telegramLastSuccess atomic.Int64
 	subscriptionCache   *subscriptionCache
 	databaseReady       func(context.Context) bool
 	memberships         membershipCache
 	picker              memberPicker
-	api                 *tgbotapi.BotAPI
+	api                 *http.Client
 	botToken            string
 	adminRepo           botAdminRepo
 	teleRepo            *db.TelegramRepo
+	leakRepo            leakSummaryRepo
 	alertsTele          alertsTeleRepo
 	msgSender           messageSender
 	miniAppURL          string // public HTTPS URL of the Mini App (e.g. https://bot.example.com:8444)
@@ -70,16 +70,14 @@ func New(
 		}
 	}
 	// Construction is entirely local: Telegram can be unavailable at startup.
-	api := &tgbotapi.BotAPI{Token: botToken, Client: client, Buffer: 100}
-	api.SetAPIEndpoint(tgbotapi.APIEndpoint)
 	bot := &Bot{
 		happAcceptanceFile: os.Getenv("ULTRA_HAPP_ACCEPTANCE_FILE"),
-		api:                api,
+		api:                client,
 		botToken:           botToken,
 		adminRepo:          adminRepo,
 		teleRepo:           teleRepo,
+		leakRepo:           teleRepo,
 		alertsTele:         teleRepo,
-		msgSender:          api,
 		miniAppURL:         miniAppURL,
 		adminAPIURL:        adminAPIURL,
 		adminAPIToken:      adminAPIToken,
@@ -91,7 +89,7 @@ func New(
 // RunPolling starts Telegram long polling and blocks until ctx is cancelled.
 func (b *Bot) RunPolling(ctx context.Context) error {
 	for attempt := 0; ctx.Err() == nil; attempt++ {
-		var self tgbotapi.User
+		var self telegramUser
 		if err := b.telegramJSON(ctx, "getMe", nil, &self); err == nil {
 			b.self.Store(&self)
 			if b.subscriptionCache != nil && validBotUsername(self.UserName) {
@@ -108,14 +106,11 @@ func (b *Bot) RunPolling(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (b *Bot) telegramSelf() tgbotapi.User {
+func (b *Bot) telegramSelf() telegramUser {
 	if self := b.self.Load(); self != nil {
 		return *self
 	}
-	if b.api != nil {
-		return b.api.Self
-	}
-	return tgbotapi.User{}
+	return telegramUser{}
 }
 
 // Handler returns an http.Handler serving the Mini App API and embedded frontend.

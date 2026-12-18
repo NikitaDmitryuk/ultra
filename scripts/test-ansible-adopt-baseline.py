@@ -4,6 +4,18 @@ import hashlib
 import importlib.util
 from pathlib import Path
 from copy import deepcopy
+from jinja2 import Environment
+
+root = Path(__file__).resolve().parents[1]
+unit_template = root / 'deploy/ansible/roles/relay/templates/ultra-relay.service.j2'
+unit_source = unit_template.read_text()
+rendered_unit = Environment().from_string(unit_source).render().encode()
+assert hashlib.sha256(rendered_unit).hexdigest() != hashlib.sha256(unit_source.encode()).hexdigest(), 'unit fixture must exercise Jinja defaults'
+adopt_playbook = (root / 'deploy/ansible/playbooks/adopt.yml').read_text()
+relay_role = (root / 'deploy/ansible/roles/relay/tasks/main.yml').read_text()
+assert "lookup('template', playbook_dir + '/../roles/relay/templates/ultra-relay.service.j2'" in adopt_playbook
+assert 'ultra_compatible_relay_unit_sha256s' in adopt_playbook
+assert '22814726911fc15d6bf437a92adcd92fe6268acf2a6a00a3623562416a86d815' in relay_role
 
 source = Path(__file__).resolve().parents[1] / 'deploy/ansible/library/ultra_adopt_probe.py'
 spec = importlib.util.spec_from_file_location('adopt_probe', source)
@@ -53,6 +65,7 @@ class FakeModule:
     def __init__(self):
         self.params = {'preserve_runtime': True, 'installed_manifest': manifest,
                        'previous_unit_sha256': '', 'verified_rollback_sha256': '',
+                       'compatible_unit_sha256s': [hashlib.sha256(b'previous managed unit').hexdigest()],
                        'specification': {'role': 'bridge'}, 'environment': 'TOKEN=fixture\n',
                        'unit_sha256': hashlib.sha256(b'unit').hexdigest(),
                        'binary_sha256': hashlib.sha256(candidate).hexdigest()}
@@ -135,6 +148,18 @@ with tempfile.TemporaryDirectory() as temporary:
     assert invoke(module).get('verified') is True, 'exit release newer than bridge'
     write('/usr/local/bin/ultra-relay', b'unknown binary')
     assert invoke(module).get('failed') is True, 'unknown exit binary refused'
+
+    # Exact authenticated historical relay unit hashes remain admissible in
+    # addition to the newly rendered template, while arbitrary drift is not.
+    write('/usr/local/bin/ultra-relay', candidate)
+    write('/etc/systemd/system/ultra-relay.service', b'previous managed unit')
+    module = FakeModule()
+    module.params['specification'] = {'role': 'exit'}
+    module.params['binary_sha256'] = hashlib.sha256(b'new candidate').hexdigest()
+    assert invoke(module).get('verified') is True, 'exact previous managed relay unit refused'
+    write('/etc/systemd/system/ultra-relay.service', b'unknown modified unit')
+    assert invoke(module).get('failed') is True, 'unknown relay unit drift accepted'
+    write('/etc/systemd/system/ultra-relay.service', b'unit')
     write('/usr/local/bin/ultra-relay', candidate)
     owners[str(mapped(local_manifest_path))] = 1000
     assert invoke(module).get('failed') is True, 'unowned exit manifest refused'

@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 
-from recovery import atomic_json, private, restore
+from recovery import atomic_json, private, restore, valid_recipient
 
 
 def command(args):
@@ -21,7 +21,7 @@ def command(args):
 
 def recipient(identity):
     value = command(['age-keygen', '-y', str(private(identity))]).decode().strip()
-    if not __import__('re').fullmatch(r'age1[a-z0-9]{50,100}', value):
+    if not valid_recipient(value):
         raise ValueError('invalid_age_recipient')
     return value
 

@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
@@ -28,7 +27,6 @@ func TestExperimentalGatewayTLSAuthAccountingAndRestart(t *testing.T) {
 	user := auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", Name: "test", IsActive: true, Kind: "vless"}
 	spec := bridgeSpecForAntiCensorTest()
 	spec.SplitRouting = BoolPtr(false)
-	spec.LegacyPublicEnabled = BoolPtr(false)
 	spec.PrimaryXHTTP = &PrimaryXHTTPIngress{
 		Host:               "127.0.0.1",
 		BackendPort:        freePort(t),
@@ -37,9 +35,9 @@ func TestExperimentalGatewayTLSAuthAccountingAndRestart(t *testing.T) {
 	spec.GatewayVLESSPort = freePort(t)
 	spec.Stats = &StatsSpec{APIListen: net.JoinHostPort("127.0.0.1", strconv.Itoa(freePort(t)))}
 	spec.Database = &DatabaseSpec{}
-	strat, _ := mimic.New("steamlike")
+
 	render := func(users []auth.User) []byte {
-		raw, err := BuildBridgeXRayJSON(spec, users, nil, "", strat, "error")
+		raw, err := BuildBridgeXRayJSON(spec, users, nil, "", "error")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -67,7 +65,6 @@ func TestExperimentalGatewayTLSAuthAccountingAndRestart(t *testing.T) {
 				CertificateFile: cert,
 				KeyFile:         key,
 				Path:            "/experiment",
-				Mode:            "stream-up",
 			},
 		},
 	}

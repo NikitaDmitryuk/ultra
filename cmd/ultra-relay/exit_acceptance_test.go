@@ -20,7 +20,6 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -152,11 +151,7 @@ func (r *acceptanceRunner) diagnostics(t *testing.T, nodes []exits.Node) {
 }
 
 func acceptanceTransportJSON(spec *config.Spec, nodes []exits.Node) ([]byte, error) {
-	strategy, err := mimic.New(spec.MimicPreset)
-	if err != nil {
-		return nil, err
-	}
-	raw, err := config.BuildBridgeXRayJSON(spec, nil, nodes, nodes[0].ID, strategy, "none")
+	raw, err := config.BuildBridgeXRayJSON(spec, nil, nodes, nodes[0].ID, "none")
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +175,6 @@ func acceptanceTransportJSON(spec *config.Spec, nodes []exits.Node) ([]byte, err
 func TestAcceptanceTransportComparisonDetectsWrongMimic(t *testing.T) {
 	spec := &config.Spec{
 		Role:          config.RoleBridge,
-		MimicPreset:   "steamlike",
 		PublicHost:    "127.0.0.1",
 		VLESSPort:     443,
 		SplitRouting:  config.BoolPtr(false),
@@ -197,17 +191,12 @@ func TestAcceptanceTransportComparisonDetectsWrongMimic(t *testing.T) {
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatal("isolated inbound changed outbound transport")
 	}
-	isolated.MimicPreset = "apijson"
+	isolated.SplithttpPath = "/different-fixture"
 	after, err = acceptanceTransportJSON(&isolated, nodes)
 	if err != nil || bytes.Equal(before, after) {
-		t.Fatal("preset mismatch not detected")
+		t.Fatal("tunnel path mismatch not detected")
 	}
-	isolated = *spec
-	isolated.XrayWire = &config.XrayWireSpec{SplithttpMode: "stream-one"}
-	after, err = acceptanceTransportJSON(&isolated, nodes)
-	if err != nil || bytes.Equal(before, after) {
-		t.Fatal("wire mode mismatch not detected")
-	}
+
 }
 
 // Explicit opt-in keeps a production-cadence acceptance out of ordinary suites.
@@ -224,7 +213,7 @@ func TestExitAcceptanceProductionCadence(t *testing.T) {
 		PayloadURL string       `json:"payload_url"`
 		Expected   []string     `json:"expected"`
 	}
-	strategy, _ := mimic.New("apijson")
+
 	spec := &config.Spec{
 		Role:          config.RoleBridge,
 		DevMode:       true,
@@ -254,24 +243,13 @@ func TestExitAcceptanceProductionCadence(t *testing.T) {
 			}
 		}
 		// Whitelist transport settings; database, users, listeners and workers cannot be inherited.
-		spec.MimicPreset = fixture.Tunnel.MimicPreset
-		spec.XrayWire = fixture.Tunnel.XrayWire
-		strategy, err = mimic.New(spec.MimicPreset)
-		if err != nil {
-			t.Fatal("fixture transport preset unavailable")
-		}
 		spec.SplitHTTPTLS = fixture.Tunnel.SplitHTTPTLS
 		spec.SplithttpPath = fixture.Tunnel.SplithttpPath
 		spec.SplithttpHost = fixture.Tunnel.SplithttpHost
-		spec.TunnelTransport = fixture.Tunnel.TunnelTransport
+
 		spec.TunnelTLSProvision = fixture.Tunnel.TunnelTLSProvision
 		spec.AntiCensor = fixture.Tunnel.AntiCensor
 		spec.ProbeURLs = fixture.Tunnel.ProbeURLs
-		if spec.AntiCensor != nil {
-			copy := *spec.AntiCensor
-			copy.PublicXHTTPPort = 0
-			spec.AntiCensor = &copy
-		}
 	} else {
 		cert, key, pin := cacheTestCertificate(t)
 		spec.SplithttpHost = "cache.test"
@@ -293,7 +271,7 @@ func TestExitAcceptanceProductionCadence(t *testing.T) {
 			exitSpec.VLESSPort = node.Port
 			exitSpec.Exit.TunnelUUID = node.TunnelUUID
 			exitSpec.ExitCertPaths = config.CertPaths{CertFile: cert, KeyFile: key}
-			cacheTestExit(t, &exitSpec, server.Listener.Addr().String(), strategy)
+			cacheTestExit(t, &exitSpec, server.Listener.Addr().String())
 			fixture.Nodes = append(fixture.Nodes, node)
 		}
 	}
@@ -374,7 +352,7 @@ func TestExitAcceptanceProductionCadence(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- runBridge(ctx, spec, "unused", statePath, "isolated-test-token", runner, strategy, "none", slog.New(slog.NewTextHandler(io.Discard, nil)), bridgeOptions{CacheOnly: true})
+		done <- runBridge(ctx, spec, "unused", statePath, "isolated-test-token", runner, "none", slog.New(slog.NewTextHandler(io.Discard, nil)), bridgeOptions{CacheOnly: true})
 	}()
 	t.Cleanup(func() {
 		cancel()

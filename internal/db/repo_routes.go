@@ -7,76 +7,56 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
+	"github.com/NikitaDmitryuk/ultra/internal/db/sqlc"
 	"github.com/google/uuid"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 type RouteRepo struct{ db *DB }
 
 func NewRouteRepo(d *DB) *RouteRepo { return &RouteRepo{db: d} }
 func (r *RouteRepo) Attach(ctx context.Context, users []auth.User) ([]auth.User, error) {
-	var rows []struct {
-		UserUUID   string `gorm:"column:user_uuid"`
-		UUID       string
-		LocationID string
-		Name       string
-		ExitID     *string
-		Published  bool
-	}
-	e := r.db.orm.WithContext(ctx).
-		Table("vpn_route_credentials AS c").
-		Select("c.user_uuid, c.uuid, l.id AS location_id, l.name, l.exit_id, (l.published AND l.applied) AS published").
-		Joins("JOIN vpn_locations l ON l.id = c.location_id").
-		Order("l.name, c.uuid").
-		Find(&rows).
-		Error
+	rows, e := r.db.Queries.AttachRouteCredentials(ctx)
 	if e != nil {
 		return nil, e
 	}
 	byOwner := map[string][]auth.RouteCredential{}
 	for _, row := range rows {
-		byOwner[row.UserUUID] = append(
-			byOwner[row.UserUUID],
-			auth.RouteCredential{UUID: row.UUID, LocationID: row.LocationID, Name: row.Name, ExitID: row.ExitID, Published: row.Published},
+		var exitID *string
+		if row.ExitID.Valid {
+			value := fromPGUUID(row.ExitID)
+			exitID = &value
+		}
+		userUUID := fromPGUUID(row.UserUuid)
+		byOwner[userUUID] = append(
+			byOwner[userUUID],
+			auth.RouteCredential{UUID: fromPGUUID(row.Uuid), LocationID: fromPGUUID(row.LocationID), Name: row.Name, ExitID: exitID, Published: row.Published.Bool},
 		)
 	}
 
 	for i := range users {
 		users[i].Routes = byOwner[users[i].UUID]
 	}
-	var quotaRows []struct {
-		UUID   string
-		ExitID string
-		Reason string
-	}
-	e = r.db.orm.WithContext(ctx).
-		Table("users AS u").
-		Select("u.uuid, b.exit_id, COALESCE(NULLIF(q.reason, ''), 'quota_pending') AS reason").
-		Joins("CROSS JOIN exit_traffic_budgets b").
-		Joins("LEFT JOIN user_exit_quotas q ON q.user_uuid = u.uuid AND q.exit_id = b.exit_id").
-		Where("COALESCE(q.blocked, true)").
-		Find(&quotaRows).
-		Error
+	quotaRows, e := r.db.Queries.AttachBlockedExits(ctx)
 	if e != nil {
 		return nil, e
 	}
 	blocked := map[string][]string{}
 	reasons := map[string]map[string]string{}
 	for _, row := range quotaRows {
-		blocked[row.UUID] = append(blocked[row.UUID], row.ExitID)
-		if reasons[row.UUID] == nil {
-			reasons[row.UUID] = map[string]string{}
+		userUUID, exitID := fromPGUUID(row.Uuid), fromPGUUID(row.ExitID)
+		blocked[userUUID] = append(blocked[userUUID], exitID)
+		if reasons[userUUID] == nil {
+			reasons[userUUID] = map[string]string{}
 		}
-		reasons[row.UUID][row.ExitID] = row.Reason
+		reasons[userUUID][exitID] = row.Reason
 	}
-	var fallbackRows []struct{ ExitID string }
-	if e = r.db.orm.WithContext(ctx).Table("exit_traffic_budgets").Select("exit_id").Where("is_fallback").Find(&fallbackRows).Error; e != nil {
+	fallbackRows, e := r.db.Queries.AttachFallbackExit(ctx)
+	if e != nil {
 		return nil, e
 	}
 	fallback := ""
 	if len(fallbackRows) > 0 {
-		fallback = fallbackRows[0].ExitID
+		fallback = fromPGUUID(fallbackRows[0])
 	}
 
 	for i := range users {
@@ -137,18 +117,26 @@ func (r *RouteRepo) IsPublished(ctx context.Context, region, exitID string) (boo
 }
 
 func (r *RouteRepo) Unpublish(ctx context.Context, exitID string) error {
-	return r.db.orm.WithContext(ctx).
-		Table("vpn_locations").
-		Where("exit_id = ?", exitID).
-		Updates(map[string]any{"published": false, "exit_id": nil}).
-		Error
+	id, err := toPGUUID(exitID)
+	if err != nil {
+		return err
+	}
+	return r.db.Queries.UnpublishExitRoutes(ctx, id)
 }
 func (r *RouteRepo) SetPin(ctx context.Context, exitID, pin string) error {
-	return r.db.orm.WithContext(ctx).Table("exit_nodes").Where("id = ?", exitID).Update("pinned_peer_cert_sha256", pin).Error
+	id, err := toPGUUID(exitID)
+	if err != nil {
+		return err
+	}
+	return r.db.Queries.SetExitPin(ctx, sqlc.SetExitPinParams{ID: id, PinnedPeerCertSha256: pin})
 }
 
 func (r *RouteRepo) Applied(ctx context.Context, exitID string) error {
-	return r.db.orm.WithContext(ctx).Table("vpn_locations").Where("exit_id = ?", exitID).Update("applied", true).Error
+	id, err := toPGUUID(exitID)
+	if err != nil {
+		return err
+	}
+	return r.db.Queries.MarkExitRoutesApplied(ctx, id)
 }
 
 func (r *RouteRepo) IsApplied(ctx context.Context, exitID string) (bool, error) {
@@ -160,19 +148,11 @@ func (r *RouteRepo) IsApplied(ctx context.Context, exitID string) (bool, error) 
 }
 
 func (r *RouteRepo) ReplicationState(ctx context.Context, id, state string, free, required int64, detail string) error {
-	row := map[string]any{"node_id": id, "state": state, "free_bytes": free, "required_bytes": required, "detail": detail}
-	updates := map[string]any{"state": state, "detail": detail, "checked_at": gorm.Expr("NOW()")}
-	if free > 0 {
-		updates["free_bytes"] = free
+	nodeID, err := toPGUUID(id)
+	if err != nil {
+		return err
 	}
-	if required > 0 {
-		updates["required_bytes"] = required
-	}
-	return r.db.orm.WithContext(ctx).
-		Table("node_replication").
-		Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "node_id"}}, DoUpdates: clause.Assignments(updates)}).
-		Create(row).
-		Error
+	return r.db.Queries.UpsertNodeReplicationState(ctx, sqlc.UpsertNodeReplicationStateParams{NodeID: nodeID, State: state, FreeBytes: free, RequiredBytes: required, Detail: detail})
 }
 
 // PrepareManual preserves the local installer path without exposing a manual cloud UI.
@@ -211,9 +191,5 @@ func (r *RouteRepo) PrepareManual(ctx context.Context) error {
 	return tx.Commit(ctx)
 }
 func (r *RouteRepo) AppliedManual(ctx context.Context) error {
-	return r.db.orm.WithContext(ctx).
-		Table("vpn_locations").
-		Where("provider_region IS NULL AND published AND NOT applied").
-		Update("applied", true).
-		Error
+	return r.db.Queries.MarkManualRoutesApplied(ctx)
 }

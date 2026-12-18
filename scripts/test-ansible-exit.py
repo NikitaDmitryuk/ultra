@@ -386,7 +386,7 @@ def main():
     arguments = parser.parse_args()
     fixture_preflight()
     arguments.ansible_playbook = str(Path(arguments.ansible_playbook).resolve(strict=True))
-    if 'core 2.20.0' not in run([arguments.ansible_playbook, '--version']):
+    if 'core 2.20.12' not in run([arguments.ansible_playbook, '--version']):
         raise ValueError('fixture_pinned_ansible_required')
     image = 'ultra-ansible-exit-fixture'
     run(['docker', 'build', '-q', '-t', image, str(ROOT / 'deploy/ansible/tests')])
@@ -405,7 +405,7 @@ def main():
                 run(['docker', 'exec', container, 'python3', '-m', 'venv', '/tmp/runtime-venv'])
                 run(['docker', 'exec', container, '/tmp/runtime-venv/bin/pip', 'install', '--no-index',
                      '--require-hashes', '--find-links=/tmp/runtime/wheels', '-r', '/tmp/runtime/requirements.lock'])
-                assert 'core 2.20.0' in run(['docker', 'exec', container, '/tmp/runtime-venv/bin/ansible-playbook', '--version'])
+                assert 'core 2.20.12' in run(['docker', 'exec', container, '/tmp/runtime-venv/bin/ansible-playbook', '--version'])
             run(['docker', 'cp', str(ROOT / 'deploy/ansible/tests/ufw.py'), container + ':/usr/sbin/ufw'])
             run(['docker', 'exec', container, 'chmod', '755', '/usr/sbin/ufw'])
             port = int(run(['docker', 'port', container, '22/tcp']).split(':')[-1])
@@ -425,7 +425,7 @@ def main():
             request = {
                 'host': '127.0.0.1', 'port': port, 'user': 'root', 'identity': str(identity),
                 'known_hosts': str(known_hosts), 'bridge_ipv4': '192.0.2.1',
-                'spec': {'role': 'exit', 'schema_version': 1, 'mimic_preset': 'steamlike',
+                'spec': {'role': 'exit', 'schema_version': 1,
                          'listen_address': '0.0.0.0', 'vless_port': 8443,
                          'splithttp_host': 'example.com', 'splithttp_path': '/fixture',
                          'exit': {'tunnel_uuid': str(uuid.uuid4())},

@@ -95,27 +95,60 @@ class RestoreContracts(unittest.TestCase):
     def test_clean_operator_runtime_uses_authenticated_wheels_and_explicit_executor(self):
         import restore_ansible as adapter
         import tarfile
-        stage=self.root/'stage';deployment=stage/'state/etc/ultra-recovery/deployment.json'
-        deployment.parent.mkdir(parents=True);deployment.write_text(json.dumps({'controller_directory':'/opt/ultra-ansible/releases/v1.0.0'}))
-        prefix='opt/ultra-ansible/releases/v1.0.0/runtime/'
-        files={}
-        for name,payload in [('requirements.lock',b'locked requirements'),('wheels/pip-25.3-py3-none-any.whl',b'synthetic wheel')]:
-            path=stage/'artifacts'/prefix/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(payload)
-            files[prefix+name]={'sha256':common.sha(path),'bytes':len(payload)}
-        config={}
-        with mock.patch.object(common,'stage_manifests',return_value=({}, {'files':files})), mock.patch.object(adapter.subprocess,'run',return_value=subprocess.CompletedProcess([],0,b'{"executable":"/private/runtime/venv/bin/ansible-playbook"}')) as execute:
-            executable=adapter.prepare_runtime(config,self.root)
-            command=execute.call_args.args[0]
-            self.assertIn('prepare-recovery-runtime',command)
-            self.assertIn('--runtime-archive',command)
-            archive=self.root/'operator-runtime.tar.gz';first=archive.read_bytes()
-            with tarfile.open(archive) as content:self.assertEqual(content.getnames(),['requirements.lock','wheels/pip-25.3-py3-none-any.whl'])
-            adapter.prepare_runtime(config,self.root);self.assertEqual(archive.read_bytes(),first)
-            self.assertEqual(adapter.runtime_arguments(config),['--executable',executable])
-            (stage/'artifacts'/prefix/'requirements.lock').write_bytes(b'changed')
-            with self.assertRaisesRegex(ValueError,'authenticated_offline_runtime_changed'):
-                adapter.prepare_runtime({},self.root)
+        for pip_version in ('25.3', '26.3.1'):
+            with self.subTest(pip_version=pip_version):
+                root=self.root/pip_version;root.mkdir()
+                stage=root/'stage';deployment=stage/'state/etc/ultra-recovery/deployment.json'
+                deployment.parent.mkdir(parents=True);deployment.write_text(json.dumps({'controller_directory':'/opt/ultra-ansible/releases/v1.0.0'}))
+                prefix='opt/ultra-ansible/releases/v1.0.0/runtime/'
+                wheel_name='wheels/pip-'+pip_version+'-py3-none-any.whl'
+                wheel_payload=b'synthetic wheel'
+                lock_payload=('pip=='+pip_version+' --hash=sha256:'+hashlib.sha256(wheel_payload).hexdigest()+'\n').encode()
+                files={}
+                for name,payload in [('requirements.lock',lock_payload),(wheel_name,wheel_payload)]:
+                    path=stage/'artifacts'/prefix/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(payload)
+                    files[prefix+name]={'sha256':common.sha(path),'bytes':len(payload)}
+                for arch in ('amd64','arm64'):
+                    name='opt/ultra-ansible/releases/v1.0.0/age/age-v1.4.0-linux-'+arch+'.tar.gz'
+                    path=stage/'artifacts'/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes((arch+' age').encode())
+                    files[name]={'sha256':common.sha(path),'bytes':path.stat().st_size}
+                config={}
+                with mock.patch.object(common,'stage_manifests',return_value=({}, {'files':files})), mock.patch.object(adapter.subprocess,'run',return_value=subprocess.CompletedProcess([],0,b'{"executable":"/private/runtime/venv/bin/ansible-playbook"}')) as execute:
+                    executable=adapter.prepare_runtime(config,root)
+                    command=execute.call_args.args[0]
+                    self.assertIn('prepare-recovery-runtime',command)
+                    self.assertIn('--runtime-archive',command)
+                    archive=root/'operator-runtime.tar.gz';first=archive.read_bytes()
+                    with tarfile.open(archive) as content:self.assertEqual(content.getnames(),['requirements.lock',wheel_name])
+                    adapter.prepare_runtime(config,root);self.assertEqual(archive.read_bytes(),first)
+                    self.assertEqual(adapter.runtime_arguments(config),['--executable',executable])
+                    self.assertEqual(config['ansible_bundle_sha256'],common.sha(Path(config['ansible_bundle_source'])))
+                    with tarfile.open(config['ansible_bundle_source']) as content:
+                        self.assertEqual(content.getnames(),['roles/age/files/age-v1.4.0-linux-amd64.tar.gz','roles/age/files/age-v1.4.0-linux-arm64.tar.gz'])
+                    age_path=stage/'artifacts/opt/ultra-ansible/releases/v1.0.0/age/age-v1.4.0-linux-amd64.tar.gz'
+                    original_age=age_path.read_bytes();age_path.write_bytes(b'changed')
+                    with self.assertRaisesRegex(ValueError,'authenticated_offline_age_missing_or_changed'):
+                        adapter.prepare_runtime({},root)
+                    age_path.write_bytes(original_age)
+
+                    (stage/'artifacts'/prefix/'requirements.lock').write_bytes(b'changed')
+                    with self.assertRaisesRegex(ValueError,'authenticated_offline_runtime_changed'):
+                        adapter.prepare_runtime({},root)
         with self.assertRaisesRegex(ValueError,'offline_recovery_runtime_not_prepared'):adapter.runtime_arguments({})
+
+    def test_operator_runtime_release_requires_verified_ansible_payload(self):
+        import restore_ansible as adapter
+        bundle=self.root/'ultra-ansible.tar.gz';bundle.write_bytes(b'verified release fixture')
+        response={'executable':'/private/runtime/venv/bin/ansible-playbook',
+                  'ansible_bundle_source':str(bundle),'ansible_bundle_sha256':common.sha(bundle)}
+        config={'release_dir':str(self.root/'release')}
+        with mock.patch.object(common,'stage_manifests',return_value=({}, {'files':{}})), mock.patch.object(adapter.subprocess,'run',return_value=subprocess.CompletedProcess([],0,json.dumps(response).encode())) as execute:
+            adapter.prepare_runtime(config,self.root)
+            self.assertIn('--release-dir',execute.call_args.args[0])
+            self.assertEqual(config['ansible_bundle_source'],str(bundle))
+            bundle.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError,'authenticated_offline_age_missing_or_changed'):
+                adapter.prepare_runtime(config,self.root)
 
     def test_preserved_address_requires_distinct_machine_and_bound_fence(self):
         config=json.loads(Path(__file__).with_name('restore.example.json').read_text())
@@ -379,16 +412,39 @@ class RestoreContracts(unittest.TestCase):
         for path in ('etc/ssh/sshd_config', 'root/.ssh/authorized_keys', 'var/lib/postgresql/16/data', 'etc/passwd', '../etc/shadow'):
             with self.assertRaises(ValueError): common.destination(path)
     def test_relocation_preserves_credentials_sni_and_other_bridges(self):
-        spec={'public_host':'old.example','primary_xhttp':{'host':'old.example','server_name':'stable.example'},
-              'subscription_bridges':[{'host':'192.0.2.1','transport':'xhttp','server_name':'stable.example'},{'host':'old.example','transport':'tcp','public_key':'unchanged'},{'host':'other.example'}],
+        spec={'public_host':'old.example','primary_xhttp':{'host':'old.example','server_name':'stable.example','port':443,'path':'/connect','backend_port':18080},
+              'subscription_bridges':[{'host':'192.0.2.1','server_name':'stable.example'},
+                                      {'host':'old.example','server_name':'other.example'},
+                                      {'host':'other.example','server_name':'remote.example'}],
               'public_entries':[{'host':'192.0.2.1'},{'host':'nl.example'}], 'users':[{'uuid':'stable-user'}], 'exits':[{'address':'192.0.2.1'}]}
         changed=host.relocate_spec(spec,'192.0.2.1','192.0.2.2')
         self.assertEqual([x['host'] for x in changed['subscription_bridges']],['192.0.2.2','192.0.2.2','other.example'])
         self.assertEqual(changed['primary_xhttp']['server_name'],'stable.example')
         self.assertEqual(changed['users'],[{'uuid':'stable-user'}]);self.assertEqual(changed['exits'],[{'address':'192.0.2.1'}])
         self.assertEqual(changed['public_entries'][1]['host'],'nl.example')
+    def test_relocation_rejects_legacy_transport_specs_before_mutation(self):
+        valid={'public_host':'old.example','primary_xhttp':{'host':'old.example','server_name':'stable.example','port':443,'path':'/connect','backend_port':18080}}
+        host.validate_recovery_spec(valid)
+        for legacy in (
+            {'reality':{}}, {'mimic_preset':'legacy'}, {'legacy_public_enabled':False},
+            {'vless_flow':'xtls-rprx-vision'}, {'tunnel_transport':'grpc'}, {'tunnel_transport':'splithttp'},
+            {'xray_wire':{}}, {'tunnel_xmux':{}}, {'splithttp_tls':{'alpn':['h2']}},
+            {'splithttp_tls':{'sni_mode':'omit'}}, {'splithttp_tls':{'omit_sni':True}},
+            {'primary_xhttp':{**valid['primary_xhttp'],'mode':'stream-up'}},
+            {'primary_xhttp':{**valid['primary_xhttp'],'xmux':{}}},
+            {'primary_xhttp':{**valid['primary_xhttp'],'fingerprint':'firefox'}},
+            {'subscription_bridges':[{'security':'reality','transport':'xhttp'}]},
+            {'subscription_bridges':[{'security':'tls','transport':'tcp'}]},
+            {'anti_censor':{'public_xhttp_port':443}},
+            {'public_entries':[{'xhttp_reality_port':8443}]},
+        ):
+            with self.subTest(legacy=tuple(legacy)), self.assertRaisesRegex(ValueError,'^unsupported_legacy_relay_spec$'):
+                host.relocate_spec(dict(valid, **legacy),'192.0.2.1','192.0.2.2')
+        with self.assertRaisesRegex(ValueError,'^unsupported_legacy_relay_spec$'):
+            host.relocate_spec({'public_host':'old.example'},'192.0.2.1','192.0.2.2')
+        self.assertEqual(valid['public_host'],'old.example')
     def test_certificate_inventory_uses_only_explicit_file_fields(self):
-        value={'public_xhttp_tls':{'cert_file':'/etc/letsencrypt/live/vpn/fullchain.pem','key_file':'/etc/letsencrypt/live/vpn/privkey.pem'},'reality':{'private_key':'opaque-secret'},'other':{'key_file':'not-a-path'}}
+        value={'public_xhttp_tls':{'cert_file':'/etc/letsencrypt/live/vpn/fullchain.pem','key_file':'/etc/letsencrypt/live/vpn/privkey.pem'},'other':{'key_file':'not-a-path'}}
         self.assertEqual(host.certificate_files(value),['/etc/letsencrypt/live/vpn/fullchain.pem','/etc/letsencrypt/live/vpn/privkey.pem'])
     def test_dsn_requires_dedicated_database_tunnel_endpoint(self):
         self.assertEqual(host.database_spec({'database':{'dsn':'postgres://app:p%40ss@localhost:25432/app?sslmode=disable'}}), ('app','app','p@ss'))

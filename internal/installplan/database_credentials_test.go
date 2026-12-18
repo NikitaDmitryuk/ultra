@@ -19,7 +19,6 @@ func TestFreshBridgeCanReusePreservedDedicatedDatabaseCredentials(t *testing.T) 
 			"DATABASE_IP":         "192.0.2.40",
 			"DB_CREDENTIALS_FILE": path,
 			"REUSE_BRIDGE_SPEC":   "false",
-			"REALITY_DEST":        "example.com:443",
 		},
 	)
 	completePlanFixture(p)
@@ -76,7 +75,6 @@ func TestDatabaseCredentialsRejectPublicSymlinkAndWrongIdentity(t *testing.T) {
 			"DATABASE_IP":         "192.0.2.40",
 			"DB_CREDENTIALS_FILE": path,
 			"REUSE_BRIDGE_SPEC":   "false",
-			"REALITY_DEST":        "example.com:443",
 		},
 	)
 	completePlanFixture(p)
@@ -94,7 +92,7 @@ func TestExplicitDatabaseCredentialRepairPolicyRequiresDatabase(t *testing.T) {
 	})
 	p.Bridge.ReuseSpec = false
 	completePlanFixture(p)
-	p.Bridge.RealityDest = "origin.example.net:443"
+
 	if err := validatePlanRoles(p); err != nil {
 		t.Fatal(err)
 	}

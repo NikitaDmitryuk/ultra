@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -99,7 +100,15 @@ func preparePinnedAnsibleRuntime(ctx context.Context, stateRoot, archive, expect
 	if err = extractRuntime(archive, directory); err != nil {
 		return "", err
 	}
-	wheels, err := filepath.Glob(filepath.Join(directory, "wheels", "pip-25.3-*.whl"))
+	lock, err := os.ReadFile(filepath.Join(directory, "requirements.lock"))
+	if err != nil {
+		return "", errors.New("pinned offline requirements lock missing")
+	}
+	pipVersion, err := lockedPipVersion(lock)
+	if err != nil {
+		return "", err
+	}
+	wheels, err := filepath.Glob(filepath.Join(directory, "wheels", "pip-"+pipVersion+"-*.whl"))
 	if err != nil || len(wheels) != 1 {
 		return "", errors.New("pinned offline pip wheel missing")
 	}
@@ -132,6 +141,32 @@ func preparePinnedAnsibleRuntime(ctx context.Context, stateRoot, archive, expect
 		return "", err
 	}
 	return executable, nil
+}
+
+var offlineWheelVersionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`)
+
+func lockedPipVersion(lock []byte) (string, error) {
+	version := ""
+	for _, line := range strings.Split(string(lock), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		pin := strings.SplitN(line, " --hash=", 2)[0]
+		name, value, ok := strings.Cut(pin, "==")
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "pip") {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if version != "" || !offlineWheelVersionPattern.MatchString(value) {
+			return "", errors.New("offline pip pin is invalid or ambiguous")
+		}
+		version = value
+	}
+	if version == "" {
+		return "", errors.New("offline pip pin missing")
+	}
+	return version, nil
 }
 
 func installedRuntimeMatches(executable, marker, sha string) bool {

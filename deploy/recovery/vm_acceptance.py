@@ -131,7 +131,6 @@ def synthetic_upgrade_config(plan, release, public_key):
         'BRIDGE_SSH_KEY':bridge.get('ssh_identity',ssh_config['identity']),
         'PUBLIC_HOST':bridge['public_host'],
         'REUSE_BRIDGE_SPEC':bridge.get('reuse_spec',False),
-        'REALITY_DEST':bridge['reality_dest'],'REALITY_SNI':bridge['reality_sni'],
         'VLESS_PORT':bridge['vless_port'],
         'MAIN_EXIT_IP':main_exit['ssh_host'],
         'MAIN_EXIT_SSH_KEY':main_exit.get('ssh_identity',ssh_config['identity']),

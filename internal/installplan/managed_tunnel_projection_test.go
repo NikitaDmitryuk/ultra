@@ -16,8 +16,7 @@ func managedTunnelProjectionFixture(t *testing.T, role config.Role) (*InstallPla
 	p.Features.MainExitDomain = "tunnel.example.com"
 	p.Features.SplitHTTPHost = p.Features.MainExitDomain
 	p.Features.SplitHTTPPath = "/ultra-xhttp"
-	p.Features.Preset = "standard"
-	p.Features.Transport = "splithttp"
+
 	p.Features.GenerateExitTLS = false
 	p.Exits[0].DialAddr = p.Exits[0].SSHHost
 	previous, node := *opts.ExistingBridge, ""
@@ -25,12 +24,10 @@ func managedTunnelProjectionFixture(t *testing.T, role config.Role) (*InstallPla
 		previous, node = *opts.ExistingExits["primary"], "primary"
 	}
 	previous.TunnelTLSProvision = config.TunnelTLSACME
-	previous.TunnelTransport = config.TunnelTransportSplitHTTP
-	previous.MimicPreset = "standard"
+
 	previous.SplithttpHost = p.Features.MainExitDomain
 	previous.SplithttpPath = p.Features.SplitHTTPPath
 	previous.SplitHTTPTLS.ServerName = p.Features.MainExitDomain
-	previous.SplitHTTPTLS.SNIMode = "send"
 	previous.Exit.Address = p.Exits[0].DialAddr
 	previous.Exit.PinnedPeerCertSHA256 = ""
 	previous.ExitCertPaths = config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"}
@@ -89,12 +86,9 @@ func TestManagedTunnelProjectionRejectsIdentityChanges(t *testing.T) {
 		"changed domain":     func(p *InstallPlan, _ *config.Spec) { p.Features.MainExitDomain = "other.example.com" },
 		"host":               func(_ *InstallPlan, s *config.Spec) { s.SplithttpHost = "other.example.com" },
 		"sni":                func(_ *InstallPlan, s *config.Spec) { s.SplitHTTPTLS.ServerName = "other.example.com" },
-		"omit sni":           func(_ *InstallPlan, s *config.Spec) { s.SplitHTTPTLS.OmitSNI = true },
-		"unknown sni policy": func(_ *InstallPlan, s *config.Spec) { s.SplitHTTPTLS.SNIMode = "future" },
 		"pin":                func(_ *InstallPlan, s *config.Spec) { s.Exit.PinnedPeerCertSHA256 = strings.Repeat("a", 64) },
 		"provision":          func(_ *InstallPlan, s *config.Spec) { s.TunnelTLSProvision = config.TunnelTLSUserProv },
 		"path":               func(p *InstallPlan, _ *config.Spec) { p.Features.SplitHTTPPath = "/changed" },
-		"transport":          func(p *InstallPlan, _ *config.Spec) { p.Features.Transport = "grpc" },
 		"rotate certificate": func(p *InstallPlan, _ *config.Spec) { p.Features.GenerateExitTLS = true },
 		"port":               func(p *InstallPlan, _ *config.Spec) { p.Exits[0].Port++ },
 		"exit identity":      func(p *InstallPlan, _ *config.Spec) { p.Exits[0].TunnelUUID = "changed" },

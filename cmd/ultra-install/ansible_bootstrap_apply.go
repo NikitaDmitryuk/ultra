@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -83,6 +87,14 @@ func applyReservedBootstrap(
 			returnErr = errors.Join(returnErr, err)
 		}
 	}()
+	components, engineErr := bootstrapUsesComponents(directory)
+	if engineErr != nil {
+		return engineErr
+	}
+	operationVars, err := bootstrapOperationVariables(ctx, p, inventory, directory, stateRoot, components)
+	if err != nil {
+		return err
+	}
 	if p.AdoptRuntime {
 		preflight, err := os.MkdirTemp(directory, "adoption-preflight-")
 		if err != nil {
@@ -93,15 +105,7 @@ func applyReservedBootstrap(
 			return err
 		}
 	}
-	operationVars := map[string]any{"ultra_lock_directory": stateRoot}
-	if preservingBootstrapPrimary(p) {
-		operationVars["ultra_bootstrap_ingress_enabled"] = p.Automation != nil && p.Automation.Ingress != nil
-	}
 	emitInstallEvent(format, installplan.EventStep, "", "applying Ansible bootstrap", "")
-	components, engineErr := bootstrapUsesComponents(directory)
-	if engineErr != nil {
-		return engineErr
-	}
 	if p.AdoptRuntime && !components {
 		return errors.New("adoption_component_anchor_required")
 	}
@@ -197,6 +201,11 @@ func bootstrapReplacementController(
 	if err != nil {
 		return err
 	}
+	bundle, err := upgradeAsset(manifest, "ultra-ansible.tar.gz")
+	if err != nil {
+		return err
+	}
+
 	stage := filepath.Join(directory, "controller-sources")
 	if err = os.MkdirAll(stage, 0700); err != nil {
 		return err
@@ -211,10 +220,82 @@ func bootstrapReplacementController(
 		"ultra_fleet_provider_bridge_ip":   a.BridgeIPv4,
 		"ultra_controller_directory":       managedControllerDirectory(a.Version),
 		"ultra_controller_bridge_address":  p.Bridge.Address,
+		"ultra_ansible_bundle_source":      filepath.Join(a.ReleaseDir, bundle.Name),
+		"ultra_ansible_bundle_sha256":      bundle.SHA,
 		"ultra_controller_runtime_archive": filepath.Join(a.ReleaseDir, runtime.Name),
 		"ultra_controller_runtime_sha256":  runtime.SHA,
 		"ultra_install_source":             filepath.Join(a.ReleaseDir, installer.Name),
 		"ultra_install_sha256":             installer.SHA,
 	}, directory, "automation", generation, python, executable)
 	return err
+}
+
+// The first host mutation already installs age. Seed the component anchor with
+// the same manifest identity used by the later controller and recovery stages.
+func bootstrapApplyVariables(p *installplan.InstallPlan, stateRoot string) (map[string]any, error) {
+	if p.Automation == nil {
+		return nil, errors.New("authenticated_bootstrap_age_source_required")
+	}
+	manifest, err := verifyAutomationRelease(p.Automation.ReleaseDir, p.Automation.Version)
+	if err != nil {
+		return nil, err
+	}
+	bundle, err := upgradeAsset(manifest, "ultra-ansible.tar.gz")
+	if err != nil {
+		return nil, err
+	}
+	variables := map[string]any{
+		"ultra_lock_directory":        stateRoot,
+		"ultra_ansible_bundle_source": filepath.Join(p.Automation.ReleaseDir, bundle.Name),
+		"ultra_ansible_bundle_sha256": bundle.SHA,
+	}
+	if preservingBootstrapPrimary(p) {
+		variables["ultra_bootstrap_ingress_enabled"] = p.Automation.Ingress != nil
+	}
+	return variables, nil
+}
+
+// A published anchor owns its original base variables, including legacy jobs
+// created before external age assets were introduced. Reconstruct the exact
+// request and verify its job binding before using any of those frozen inputs.
+func bootstrapOperationVariables(ctx context.Context, p *installplan.InstallPlan, inventory map[string]any, directory, stateRoot string, components bool) (map[string]any, error) {
+	stage, operation := "apply", "bootstrap"
+	if components {
+		stage, operation = "bootstrap-postgres", "bootstrap-postgres"
+	}
+	anchor := filepath.Join(directory, stage)
+	if _, err := os.Lstat(anchor); os.IsNotExist(err) {
+		return bootstrapApplyVariables(p, stateRoot)
+	} else if err != nil {
+		return nil, err
+	}
+	raw, err := readBootstrapGenerationInput(filepath.Join(anchor, "request.json"))
+	if err != nil {
+		return nil, err
+	}
+	jobRaw, err := readBootstrapGenerationInput(filepath.Join(anchor, "job.json"))
+	if err != nil {
+		return nil, err
+	}
+	var request struct {
+		Variables map[string]any `json:"variables"`
+	}
+	var job struct {
+		Schema     int    `json:"schema_version"`
+		Operation  string `json:"operation"`
+		RequestSHA string `json:"request_sha256"`
+		BinarySHA  string `json:"binary_sha256"`
+	}
+	hash := sha256.Sum256(raw)
+	digest := hex.EncodeToString(hash[:])
+	if json.Unmarshal(raw, &request) != nil || request.Variables == nil || json.Unmarshal(jobRaw, &job) != nil ||
+		job.Schema != 1 || job.Operation != operation || job.RequestSHA != digest || job.BinarySHA != digest ||
+		request.Variables["ultra_lock_directory"] != stateRoot {
+		return nil, errors.New("bootstrap_frozen_anchor_identity_invalid")
+	}
+	expected, err := deployansible.LocalRequestBytes(ctx, operation, anchor, inventory, request.Variables)
+	if err != nil || !bytes.Equal(raw, expected) {
+		return nil, errors.New("bootstrap_frozen_anchor_identity_invalid")
+	}
+	return request.Variables, nil
 }

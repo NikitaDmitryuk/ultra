@@ -22,5 +22,14 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 PrivateTmp=true
 
+# Resource and sandbox limits. GOMEMLIMIT stays below MemoryMax so the Go
+# GC reacts before systemd would kill the process; the same share keeps
+# room for the co-located PostgreSQL standby on small bridges.
+MemoryMax={{ relay_memory_max | default('512M') }}
+Environment=GOMEMLIMIT={{ relay_gomemlimit | default('384MiB') }}
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+
 [Install]
 WantedBy=multi-user.target

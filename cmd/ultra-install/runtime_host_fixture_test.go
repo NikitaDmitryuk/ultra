@@ -20,28 +20,24 @@ func runtimeHostFixture(t *testing.T) (runtimeHostStore, runtimeHostRequest) {
 	r := runtimeHostRequest{
 		Transaction: "test-1",
 		Role:        config.RoleBridge,
-		Bridge:      installplan.BridgeConfig{Address: "192.0.2.1", SSHHost: "192.0.2.1", VLESSPort: 7443, RealityDest: "example.com:443"},
+		Bridge:      installplan.BridgeConfig{Address: "192.0.2.1", SSHHost: "192.0.2.1", VLESSPort: 7443},
 		Exits:       []runtimeHostExit{{Name: "primary", SSHHost: "192.0.2.2", DialAddr: "exit.example.com", Port: 9443}},
-		Features:    installplan.FeatureConfig{Preset: "apijson", Transport: "grpc"},
+		Features:    installplan.FeatureConfig{},
 	}
 	spec := config.Spec{
 		SchemaVersion: config.CurrentSpecSchemaVersion,
 		GeoAssetsDir:  "/srv/ultra/geo",
 		Role:          config.RoleBridge,
-		MimicPreset:   "steamlike",
 		VLESSPort:     7443,
 		PublicHost:    "vpn.example.com",
-		Reality: config.RealitySpec{
-			PrivateKey:  "private-fixture",
-			PublicKey:   "public-fixture",
-			Dest:        "example.com:443",
-			ServerNames: []string{"example.com"},
+		PrimaryXHTTP: &config.PrimaryXHTTPIngress{
+			Host: "vpn.example.com", BackendPort: 18080, Published: config.BoolPtr(true),
+			PublicXHTTPTLSSpec: config.PublicXHTTPTLSSpec{Port: 443, ServerName: "vpn.example.com", Path: "/connect"},
 		},
-		Exit:            config.ExitTunnelSpec{Address: "exit.example.com", Port: 9443, TunnelUUID: "11111111-1111-1111-1111-111111111111"},
-		TunnelTransport: config.TunnelTransportGRPC,
-		AntiCensor:      &config.AntiCensorSpec{DisableDOH: true, Profile: "stealth", SplitHTTPMaxChunkKB: 64},
-		ExitCertPaths:   config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
-		Database:        &config.DatabaseSpec{DSN: "postgres://fixture:secret-fixture@127.0.0.1:25432/fixture"},
+		Exit:          config.ExitTunnelSpec{Address: "exit.example.com", Port: 9443, TunnelUUID: "11111111-1111-1111-1111-111111111111"},
+		AntiCensor:    &config.AntiCensorSpec{DisableDOH: true},
+		ExitCertPaths: config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
+		Database:      &config.DatabaseSpec{DSN: "postgres://fixture:secret-fixture@127.0.0.1:25432/fixture"},
 	}
 	raw, _ := json.Marshal(spec)
 	var doc map[string]json.RawMessage
@@ -63,7 +59,7 @@ func runtimeHostFixture(t *testing.T) (runtimeHostStore, runtimeHostRequest) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseline, _ := json.Marshal(runtimeHostAttestation{desired, installed})
+	baseline, _ := json.Marshal(runtimeHostAttestation{DesiredIdentity: desired, RuntimeIdentity: installed})
 	if err = os.WriteFile(s.path(runtimeHostIdentityFile), baseline, 0600); err != nil {
 		t.Fatal(err)
 	}

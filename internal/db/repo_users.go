@@ -13,8 +13,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/xtls/xray-core/common/uuid"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // UserRepo handles user CRUD against PostgreSQL.
@@ -55,7 +53,7 @@ func (r *UserRepo) Add(ctx context.Context, kind, name string) (auth.User, error
 	if err != nil {
 		return auth.User{}, err
 	}
-	err = r.db.orm.WithContext(ctx).Table("users").Create(map[string]any{"uuid": fromPGUUID(pgUUID), "name": u.Name, "kind": "vless"}).Error
+	err = r.db.Queries.InsertVlessUser(ctx, sqlc.InsertVlessUserParams{Uuid: pgUUID, Name: u.Name})
 	return u, err
 }
 
@@ -69,16 +67,11 @@ func (r *UserRepo) Rename(ctx context.Context, id, name string) (auth.User, erro
 	if err != nil {
 		return auth.User{}, err
 	}
-	var row userRow
-	result := r.db.orm.WithContext(ctx).Model(&row).Clauses(clause.Returning{}).Where("uuid = ?", fromPGUUID(pgUUID)).Update("name", name)
-	err = result.Error
-	if err == nil && result.RowsAffected == 0 {
-		err = pgx.ErrNoRows
-	}
+	row, err := r.db.Queries.RenameUser(ctx, sqlc.RenameUserParams{Name: name, Uuid: pgUUID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return auth.User{}, auth.ErrUserNotFound
 	}
-	return row.user(), err
+	return userFromSQLC(sqlc.GetUserRow(row)), err
 }
 
 // Remove soft-deletes a user by UUID (sets is_active=false).
@@ -87,11 +80,7 @@ func (r *UserRepo) Remove(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	result := r.db.orm.WithContext(ctx).
-		Table("users").
-		Where("uuid = ? AND is_active", fromPGUUID(pgUUID)).
-		Updates(map[string]any{"is_active": false, "disabled_at": gorm.Expr("NOW()")})
-	affected, err := result.RowsAffected, result.Error
+	affected, err := r.db.Queries.DisableUser(ctx, pgUUID)
 	if err != nil {
 		return err
 	}
@@ -105,23 +94,21 @@ func (r *UserRepo) Remove(ctx context.Context, id string) error {
 // (traffic_stats, monthly_traffic, notifications, user_ip_observations,
 // user_leak_signals) wipes related history.
 func (r *UserRepo) Purge(ctx context.Context, id string) error {
-	var row userRow
-	if err := cloudLookupError(r.db.orm.WithContext(ctx).Select("enrollment_source").Where("uuid = ?", id).Take(&row).Error); err != nil {
+	pgUUID, err := toPGUUID(id)
+	if err != nil {
+		return err
+	}
+	source, err := r.db.Queries.GetUserEnrollmentSource(ctx, pgUUID)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return auth.ErrUserNotFound
 		}
 		return err
 	}
-	if row.EnrollmentSource != nil {
+	if source.Valid {
 		return errors.New("enrolled accounts must be disabled, not purged")
 	}
-
-	pgUUID, err := toPGUUID(id)
-	if err != nil {
-		return err
-	}
-	result := r.db.orm.WithContext(ctx).Where("uuid = ?", fromPGUUID(pgUUID)).Delete(&userRow{})
-	affected, err := result.RowsAffected, result.Error
+	affected, err := r.db.Queries.DeleteUser(ctx, pgUUID)
 	if err != nil {
 		return err
 	}
@@ -147,11 +134,7 @@ func (r *UserRepo) Enable(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	result := r.db.orm.WithContext(ctx).
-		Table("users").
-		Where("uuid = ? AND kind = ?", fromPGUUID(pgUUID), "vless").
-		Updates(map[string]any{"is_active": true, "disabled_at": nil})
-	affected, err := result.RowsAffected, result.Error
+	affected, err := r.db.Queries.EnableUser(ctx, pgUUID)
 	if err != nil {
 		return err
 	}
@@ -171,23 +154,14 @@ func (r *UserRepo) SetPreferredExit(ctx context.Context, id string, exitID *stri
 	if err != nil {
 		return auth.User{}, err
 	}
-	var row userRow
-	result := r.db.orm.WithContext(ctx).
-		Model(&row).
-		Clauses(clause.Returning{}).
-		Where("uuid = ? AND is_active", fromPGUUID(pgUUID)).
-		Update("preferred_exit_id", ptrFromPGUUID(pgExitID))
-	err = result.Error
-	if err == nil && result.RowsAffected == 0 {
-		err = pgx.ErrNoRows
-	}
+	row, err := r.db.Queries.SetUserPreferredExit(ctx, sqlc.SetUserPreferredExitParams{Uuid: pgUUID, PreferredExitID: pgExitID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return auth.User{}, auth.ErrUserNotFound
 	}
 	if err != nil {
 		return auth.User{}, err
 	}
-	return row.user(), nil
+	return userFromSQLC(sqlc.GetUserRow(row)), nil
 }
 
 // RotateUUID replaces a user's UUID and updates references in related tables.
@@ -392,28 +366,26 @@ func uuidRotationFailureClass(err error) string {
 
 // List returns all active users ordered by creation time.
 func (r *UserRepo) List(ctx context.Context) ([]auth.User, error) {
-	rows := []userRow{}
-	err := r.db.orm.WithContext(ctx).Where("is_active").Order("created_at").Find(&rows).Error
+	rows, err := r.db.Queries.ListActiveUsers(ctx)
 	if err != nil {
 		return nil, err
 	}
 	users := make([]auth.User, 0, len(rows))
 	for _, row := range rows {
-		users = append(users, row.user())
+		users = append(users, userFromSQLC(sqlc.GetUserRow(row)))
 	}
 	return users, nil
 }
 
 // ListAll returns active and disabled users ordered by creation time.
 func (r *UserRepo) ListAll(ctx context.Context) ([]auth.User, error) {
-	rows := []userRow{}
-	err := r.db.orm.WithContext(ctx).Order("created_at").Find(&rows).Error
+	rows, err := r.db.Queries.ListAllUsers(ctx)
 	if err != nil {
 		return nil, err
 	}
 	users := make([]auth.User, 0, len(rows))
 	for _, row := range rows {
-		users = append(users, row.user())
+		users = append(users, userFromSQLC(sqlc.GetUserRow(row)))
 	}
 	users, err = r.attachServices(ctx, users)
 	if err != nil {
@@ -428,13 +400,39 @@ func (r *UserRepo) Lookup(ctx context.Context, id string) (auth.User, bool, erro
 	if err != nil {
 		return auth.User{}, false, err
 	}
-	var row userRow
-	err = cloudLookupError(r.db.orm.WithContext(ctx).Where("uuid = ?", fromPGUUID(pgUUID)).Take(&row).Error)
+	row, err := r.db.Queries.GetUser(ctx, pgUUID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return auth.User{}, false, nil
 	}
 	if err != nil {
 		return auth.User{}, false, err
 	}
-	return row.user(), true, nil
+	return userFromSQLC(row), true, nil
+}
+
+// userFromSQLC preserves the public nullable fields for all user projections.
+func userFromSQLC(row sqlc.GetUserRow) auth.User {
+	out := auth.User{
+		UUID: fromPGUUID(row.Uuid), AccountID: fromPGUUID(row.AccountID),
+		Name: row.Name, Kind: row.Kind, IsActive: row.IsActive,
+		Enrolled: row.EnrollmentSource.Valid, DisabledAt: ptrFromPGTime(row.DisabledAt),
+		SocksUsername: row.SocksUsername.String, SocksPassword: row.SocksPassword.String,
+		LeakPolicy: row.LeakPolicy, PreferredExitID: ptrFromPGUUID(row.PreferredExitID),
+	}
+	if row.SocksPort.Valid {
+		v := int(row.SocksPort.Int32)
+		out.SocksPort = &v
+	}
+	if row.LeakMaxConcurrentIps.Valid {
+		v := int(row.LeakMaxConcurrentIps.Int32)
+		out.LeakMaxConcurrentIPs = &v
+	}
+	if row.LeakMaxUniqueIps24h.Valid {
+		v := int(row.LeakMaxUniqueIps24h.Int32)
+		out.LeakMaxUniqueIPs24h = &v
+	}
+	if out.Kind == "" {
+		out.Kind = "vless"
+	}
+	return out
 }

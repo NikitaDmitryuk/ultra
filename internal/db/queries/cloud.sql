@@ -1,6 +1,31 @@
 -- name: LockCloudReservation :exec
 SELECT pg_advisory_xact_lock(817365005);
 
+-- name: SaveCloudOffer :exec
+INSERT INTO cloud_offers(id,actor,expires_at,body) VALUES($1,$2,$3,$4);
+
+-- name: GetCloudOfferBody :one
+SELECT body FROM cloud_offers WHERE id=$1;
+
+-- name: ListCloudOperationBodies :many
+SELECT body FROM cloud_operations ORDER BY created_at;
+
+-- name: SaveCloudOperation :execrows
+UPDATE cloud_operations SET state=$2,body=$3,occupies_slot=$4
+WHERE id=$1 AND COALESCE(body->>'reinstall_job_id','')=$5::text
+AND COALESCE(body->>'reinstall_target','')=$6::text;
+
+-- name: InsertCloudAudit :exec
+INSERT INTO cloud_audit(actor,operation_id,action) VALUES($1,$2,$3);
+
+-- name: InsertCloudEvent :exec
+INSERT INTO cloud_operation_events(operation_id,phase,outcome,code,http_status,duration_ms,created_at)
+VALUES($1,$2,$3,$4,$5,$6,$7);
+
+-- name: ListCloudEvents :many
+SELECT operation_id,phase,outcome,code,http_status,duration_ms,created_at
+FROM cloud_operation_events WHERE operation_id=$1 ORDER BY id DESC LIMIT 100;
+
 -- name: CloudOperationBody :one
 SELECT body FROM cloud_operations WHERE id=$1;
 

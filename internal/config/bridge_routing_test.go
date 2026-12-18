@@ -224,7 +224,7 @@ func TestGeminiRoutePreservesExplicitDirect(t *testing.T) {
 				}
 			}
 		}
-		if first != resolveXrayWire(s).OutboundDirectTag {
+		if first != fixedXrayProfile().OutboundDirectTag {
 			t.Fatal(mode, first)
 		}
 		s.DomainDirect = nil

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -62,11 +65,15 @@ func githubFixture(t *testing.T) (map[string][]byte, githubReleaseInventory, str
 		"ultra-ansible-runtime-linux-amd64.tar.gz",
 		"ultra-ansible-runtime-linux-arm64.tar.gz",
 		"mobile-bootstrap.sh",
+		"ssh-direct-socket.py",
 	}
 	var sums strings.Builder
 	var rows []map[string]any
 	for _, name := range names {
 		content := []byte(name)
+		if name == "ultra-ansible.tar.gz" {
+			content = fixtureAnsibleAgeBundle(t)
+		}
 		files[name] = content
 		digest := sha256.Sum256(content)
 		hash := hex.EncodeToString(digest[:])
@@ -119,6 +126,35 @@ printf '%s\n' "$2" >> "$MINISIGN_TEST_LOG"
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	return files, inventory, signer
 }
+
+func fixtureAnsibleAgeBundle(t *testing.T) []byte {
+	t.Helper()
+	var raw bytes.Buffer
+	zipped := gzip.NewWriter(&raw)
+	archive := tar.NewWriter(zipped)
+	for _, architecture := range []string{"amd64", "arm64"} {
+		payload := []byte("fixture age archive for " + architecture)
+		header := &tar.Header{
+			Name: "roles/age/files/age-v1.4.0-linux-" + architecture + ".tar.gz",
+			Mode: 0600,
+			Size: int64(len(payload)),
+		}
+		if err := archive.WriteHeader(header); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := archive.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zipped.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return raw.Bytes()
+}
+
 func githubFixtureClient(files map[string][]byte, inventory githubReleaseInventory, requests *[]string) *http.Client {
 	return &http.Client{Transport: githubFixtureTransport(func(r *http.Request) (*http.Response, error) {
 		*requests = append(*requests, r.URL.String())

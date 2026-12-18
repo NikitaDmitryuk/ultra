@@ -95,10 +95,12 @@ func (r *TelegramRepo) InsertLeakSignal(ctx context.Context, userUUID, kind stri
 	if err != nil {
 		return err
 	}
-	return r.db.orm.WithContext(ctx).
-		Select("user_uuid", "kind", "score", "detail").
-		Create(&leakSignalRow{UserUUID: fromPGUUID(pgUUID), Kind: kind, Score: int(int32(score)), Detail: raw}).
-		Error
+	return r.db.Queries.InsertLeakSignal(ctx, sqlc.InsertLeakSignalParams{
+		UserUuid: pgUUID,
+		Kind:     kind,
+		Score:    int32(score),
+		Detail:   raw,
+	})
 }
 
 func (r *TelegramRepo) RecentUserLeakSignals(ctx context.Context, userUUID string, limit int) ([]LeakSignal, error) {
@@ -109,13 +111,13 @@ func (r *TelegramRepo) RecentUserLeakSignals(ctx context.Context, userUUID strin
 	if err != nil {
 		return nil, err
 	}
-	rows := []leakSignalRow{}
-	if err := r.db.orm.WithContext(ctx).Where("user_uuid = ?", fromPGUUID(pgUUID)).Order("created_at DESC").Limit(limit).Find(&rows).Error; err != nil {
+	rows, err := r.db.Queries.RecentUserLeakSignals(ctx, sqlc.RecentUserLeakSignalsParams{UserUuid: pgUUID, Limit: int32(limit)})
+	if err != nil {
 		return nil, err
 	}
 	out := make([]LeakSignal, 0, len(rows))
 	for _, row := range rows {
-		v := LeakSignal{ID: row.ID, UserUUID: row.UserUUID, Kind: row.Kind, Score: row.Score, CreatedAt: row.CreatedAt}
+		v := LeakSignal{ID: row.ID, UserUUID: fromPGUUID(row.UserUuid), Kind: row.Kind, Score: int(row.Score), CreatedAt: row.CreatedAt.Time}
 		if len(row.Detail) > 0 {
 			_ = json.Unmarshal(row.Detail, &v.Detail)
 		}

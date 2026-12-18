@@ -62,6 +62,32 @@ func (q *Queries) CloudReplacementEligible(ctx context.Context, id pgtype.UUID) 
 	return column_1, err
 }
 
+const getCloudOfferBody = `-- name: GetCloudOfferBody :one
+SELECT body FROM cloud_offers WHERE id=$1
+`
+
+func (q *Queries) GetCloudOfferBody(ctx context.Context, id pgtype.UUID) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getCloudOfferBody, id)
+	var body []byte
+	err := row.Scan(&body)
+	return body, err
+}
+
+const insertCloudAudit = `-- name: InsertCloudAudit :exec
+INSERT INTO cloud_audit(actor,operation_id,action) VALUES($1,$2,$3)
+`
+
+type InsertCloudAuditParams struct {
+	Actor       int64       `json:"actor"`
+	OperationID pgtype.UUID `json:"operation_id"`
+	Action      string      `json:"action"`
+}
+
+func (q *Queries) InsertCloudAudit(ctx context.Context, arg InsertCloudAuditParams) error {
+	_, err := q.db.Exec(ctx, insertCloudAudit, arg.Actor, arg.OperationID, arg.Action)
+	return err
+}
+
 const insertCloudConfirmation = `-- name: InsertCloudConfirmation :exec
 INSERT INTO cloud_audit(actor,operation_id,action) VALUES($1,$2,'confirmed')
 `
@@ -73,6 +99,34 @@ type InsertCloudConfirmationParams struct {
 
 func (q *Queries) InsertCloudConfirmation(ctx context.Context, arg InsertCloudConfirmationParams) error {
 	_, err := q.db.Exec(ctx, insertCloudConfirmation, arg.Actor, arg.OperationID)
+	return err
+}
+
+const insertCloudEvent = `-- name: InsertCloudEvent :exec
+INSERT INTO cloud_operation_events(operation_id,phase,outcome,code,http_status,duration_ms,created_at)
+VALUES($1,$2,$3,$4,$5,$6,$7)
+`
+
+type InsertCloudEventParams struct {
+	OperationID pgtype.UUID        `json:"operation_id"`
+	Phase       string             `json:"phase"`
+	Outcome     string             `json:"outcome"`
+	Code        string             `json:"code"`
+	HttpStatus  int32              `json:"http_status"`
+	DurationMs  int64              `json:"duration_ms"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) InsertCloudEvent(ctx context.Context, arg InsertCloudEventParams) error {
+	_, err := q.db.Exec(ctx, insertCloudEvent,
+		arg.OperationID,
+		arg.Phase,
+		arg.Outcome,
+		arg.Code,
+		arg.HttpStatus,
+		arg.DurationMs,
+		arg.CreatedAt,
+	)
 	return err
 }
 
@@ -89,6 +143,73 @@ type InsertReservedCloudOperationParams struct {
 func (q *Queries) InsertReservedCloudOperation(ctx context.Context, arg InsertReservedCloudOperationParams) error {
 	_, err := q.db.Exec(ctx, insertReservedCloudOperation, arg.ID, arg.State, arg.Body)
 	return err
+}
+
+const listCloudEvents = `-- name: ListCloudEvents :many
+SELECT operation_id,phase,outcome,code,http_status,duration_ms,created_at
+FROM cloud_operation_events WHERE operation_id=$1 ORDER BY id DESC LIMIT 100
+`
+
+type ListCloudEventsRow struct {
+	OperationID pgtype.UUID        `json:"operation_id"`
+	Phase       string             `json:"phase"`
+	Outcome     string             `json:"outcome"`
+	Code        string             `json:"code"`
+	HttpStatus  int32              `json:"http_status"`
+	DurationMs  int64              `json:"duration_ms"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) ListCloudEvents(ctx context.Context, operationID pgtype.UUID) ([]ListCloudEventsRow, error) {
+	rows, err := q.db.Query(ctx, listCloudEvents, operationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListCloudEventsRow
+	for rows.Next() {
+		var i ListCloudEventsRow
+		if err := rows.Scan(
+			&i.OperationID,
+			&i.Phase,
+			&i.Outcome,
+			&i.Code,
+			&i.HttpStatus,
+			&i.DurationMs,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCloudOperationBodies = `-- name: ListCloudOperationBodies :many
+SELECT body FROM cloud_operations ORDER BY created_at
+`
+
+func (q *Queries) ListCloudOperationBodies(ctx context.Context) ([][]byte, error) {
+	rows, err := q.db.Query(ctx, listCloudOperationBodies)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items [][]byte
+	for rows.Next() {
+		var body []byte
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		items = append(items, body)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockCloudCapacity = `-- name: LockCloudCapacity :exec
@@ -117,6 +238,57 @@ SELECT pg_advisory_lock(817365006)
 func (q *Queries) LockCloudWorker(ctx context.Context) error {
 	_, err := q.db.Exec(ctx, lockCloudWorker)
 	return err
+}
+
+const saveCloudOffer = `-- name: SaveCloudOffer :exec
+INSERT INTO cloud_offers(id,actor,expires_at,body) VALUES($1,$2,$3,$4)
+`
+
+type SaveCloudOfferParams struct {
+	ID        pgtype.UUID        `json:"id"`
+	Actor     int64              `json:"actor"`
+	ExpiresAt pgtype.Timestamptz `json:"expires_at"`
+	Body      []byte             `json:"body"`
+}
+
+func (q *Queries) SaveCloudOffer(ctx context.Context, arg SaveCloudOfferParams) error {
+	_, err := q.db.Exec(ctx, saveCloudOffer,
+		arg.ID,
+		arg.Actor,
+		arg.ExpiresAt,
+		arg.Body,
+	)
+	return err
+}
+
+const saveCloudOperation = `-- name: SaveCloudOperation :execrows
+UPDATE cloud_operations SET state=$2,body=$3,occupies_slot=$4
+WHERE id=$1 AND COALESCE(body->>'reinstall_job_id','')=$5::text
+AND COALESCE(body->>'reinstall_target','')=$6::text
+`
+
+type SaveCloudOperationParams struct {
+	ID           pgtype.UUID `json:"id"`
+	State        string      `json:"state"`
+	Body         []byte      `json:"body"`
+	OccupiesSlot bool        `json:"occupies_slot"`
+	Column5      string      `json:"column_5"`
+	Column6      string      `json:"column_6"`
+}
+
+func (q *Queries) SaveCloudOperation(ctx context.Context, arg SaveCloudOperationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, saveCloudOperation,
+		arg.ID,
+		arg.State,
+		arg.Body,
+		arg.OccupiesSlot,
+		arg.Column5,
+		arg.Column6,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const unlockCloudCapacity = `-- name: UnlockCloudCapacity :exec

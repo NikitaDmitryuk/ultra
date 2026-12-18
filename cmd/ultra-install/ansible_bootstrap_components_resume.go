@@ -328,7 +328,7 @@ func bootstrapComponentBundleTree(root string) (map[string]any, error) {
 			}
 			return nil
 		}
-		raw, err := readBootstrapGenerationInput(path)
+		raw, err := readBootstrapBundleInput(path, filepath.ToSlash(rel))
 		if err != nil {
 			return err
 		}

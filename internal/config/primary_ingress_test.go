@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 )
 
 func TestPrimaryIngressPublicationAndListeners(t *testing.T) {
@@ -18,7 +17,6 @@ func TestPrimaryIngressPublicationAndListeners(t *testing.T) {
 		BackendPort:        18080,
 		PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: 443, ServerName: "site.example", Path: "/connect"},
 	}
-	s.LegacyPublicEnabled = BoolPtr(false)
 	s.GatewayVLESSPort = 18081
 	u := auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", IsActive: true}
 	exp, err := BuildSubscriptionExport(s, u, "")
@@ -30,8 +28,8 @@ func TestPrimaryIngressPublicationAndListeners(t *testing.T) {
 		uri.Hostname() != "bridge.example" {
 		t.Fatal("wrong primary export")
 	}
-	strat, _ := mimic.New("steamlike")
-	raw, err := BuildBridgeXRayJSON(s, []auth.User{u}, nil, "", strat, "error")
+
+	raw, err := BuildBridgeXRayJSON(s, []auth.User{u}, nil, "", "error")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,14 +50,8 @@ func TestPrimaryIngressPublicationAndListeners(t *testing.T) {
 		t.Fatal("wrong listener set", found)
 	}
 	s.PrimaryXHTTP.Published = BoolPtr(false)
-	s.LegacyPublicEnabled = nil
-	old, err := BuildSubscriptionExport(s, u, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	uri, _ = url.Parse(old.VLESSURI)
-	if uri.Query().Get("security") == "tls" {
-		t.Fatal("staged ingress published")
+	if _, err := BuildSubscriptionExport(s, u, ""); err == nil {
+		t.Fatal("unpublished XHTTP/TLS endpoint was exported")
 	}
 }
 
@@ -98,9 +90,8 @@ func TestPrimaryIngressForwardingEntries(t *testing.T) {
 	s.PrimaryXHTTP = &PrimaryXHTTPIngress{
 		Host:               "bridge.example",
 		BackendPort:        18080,
-		PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: 443, ServerName: "site.example", Path: "/connect", Fingerprint: "firefox"},
+		PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: 443, ServerName: "site.example", Path: "/connect"},
 	}
-	s.LegacyPublicEnabled = BoolPtr(false)
 	s.PublicEntries = []PublicEntry{
 		{ID: "tls", Host: "backup.example", TCPPort: 8443, XHTTPTLSPort: 9443},
 		{ID: "legacy", Host: "legacy.example", TCPPort: 8443},
@@ -121,5 +112,32 @@ func TestPrimaryIngressForwardingEntries(t *testing.T) {
 	}
 	if s.PrimaryXHTTP.Host != "bridge.example" || s.PrimaryXHTTP.Port != 443 {
 		t.Fatal("primary endpoint mutated")
+	}
+}
+
+func TestClientProfilesUsePublicTLSFallbackWhenPrimaryIsUnpublished(t *testing.T) {
+	s := bridgeSpecForAntiCensorTest()
+	s.DevMode = false
+	s.PrimaryXHTTP = &PrimaryXHTTPIngress{
+		Host:               "bridge.example",
+		BackendPort:        18080,
+		Published:          BoolPtr(false),
+		PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: 443, ServerName: "primary.example", Path: "/primary"},
+	}
+	s.PublicXHTTPTLS = &PublicXHTTPTLSSpec{Port: 8443, ServerName: "fallback.example", Path: "/fallback"}
+
+	profiles, err := BuildClientProfiles(s, auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", IsActive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(profiles) != 1 || profiles[0].Transport != "xhttp" {
+		t.Fatalf("fallback profiles = %#v, want one XHTTP TLS profile", profiles)
+	}
+	uri, err := url.Parse(profiles[0].VLESSURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uri.Host != "1.2.3.4:8443" || uri.Query().Get("sni") != "fallback.example" || uri.Query().Get("path") != "/fallback" {
+		t.Fatalf("profile did not select configured public TLS fallback: %s", profiles[0].VLESSURI)
 	}
 }

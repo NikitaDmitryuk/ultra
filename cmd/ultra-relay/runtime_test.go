@@ -15,7 +15,6 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 )
@@ -178,10 +177,6 @@ func runtimeFixture(t *testing.T) (*bridgeRuntime, *testRuntimeRunner, runtimeSn
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	now := time.Now().UTC()
-	strat, e := mimic.New("apijson")
-	if e != nil {
-		t.Fatal(e)
-	}
 	spec := &config.Spec{
 		Role:          config.RoleBridge,
 		DevMode:       true,
@@ -194,7 +189,6 @@ func runtimeFixture(t *testing.T) (*bridgeRuntime, *testRuntimeRunner, runtimeSn
 		state:        store,
 		runner:       runner,
 		spec:         spec,
-		strategy:     strat,
 		logLevel:     "error",
 		log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		now:          func() time.Time { return now },
@@ -378,5 +372,70 @@ func TestRuntimeFailoverDoesNotWaitForControlRefresh(t *testing.T) {
 		if user.EffectiveExitID != "b" {
 			t.Fatal("unhealthy preferred exit retained", user.EffectiveExitID)
 		}
+	}
+}
+
+// Exercise the production reconciliation loop with a deterministic clock and
+// signals. The authoritative read is substituted so no PostgreSQL is needed.
+func TestRuntimeRefreshLoopRenewsUnchangedStateAndObservesWake(t *testing.T) {
+	r, runner, payload := runtimeFixture(t)
+	now := r.now().Add(-2 * time.Hour)
+	initial := now
+	r.now = func() time.Time { return now }
+	commitFixture(t, r, payload)
+	reloads := len(runner.configs)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wake := make(chan struct{}, 1)
+	ticks := make(chan time.Time, 1)
+	calls := 0
+	r.refreshLoop(ctx, wake, ticks, func(context.Context) error {
+		calls++
+		switch calls {
+		case 1:
+			// A successful periodic confirmation of identical data must renew
+			// the lease without restarting the core.
+			now = initial.Add(time.Hour)
+			commitFixture(t, r, payload)
+			if !r.confirmed.Equal(now) || len(runner.configs) != reloads {
+				t.Fatal("unchanged confirmation failed to renew without reload")
+			}
+			ticks <- now
+		case 2:
+			// An external change discovered by the next periodic read.
+			payload.Users = nil
+			commitFixture(t, r, payload)
+			if len(r.users) != 0 {
+				t.Fatal("periodic refresh missed external user removal")
+			}
+			wake <- struct{}{}
+		case 3:
+			// Even with the same spec, a wake must read authoritative state.
+			confirmed := r.confirmed
+			now = now.Add(10 * time.Minute)
+			r.setError("database_refresh_failed")
+			if !r.confirmed.Equal(confirmed) {
+				t.Fatal("database error extended lease")
+			}
+			ticks <- now
+			return errors.New("database unavailable")
+		case 4:
+			now = now.Add(10 * time.Minute)
+			commitFixture(t, r, payload)
+			if !r.online || !r.confirmed.Equal(now) {
+				t.Fatal("refresh did not recover and renew lease")
+			}
+			cancel()
+		default:
+			t.Fatal("unexpected refresh after cancellation")
+		}
+		return nil
+	})
+	if calls != 4 {
+		t.Fatalf("got %d refreshes, want 4", calls)
+	}
+	saved, err := r.state.LoadSnapshot()
+	if err != nil || !saved.ConfirmedAt.Equal(now) {
+		t.Fatal("renewed lease not persisted", saved, err)
 	}
 }

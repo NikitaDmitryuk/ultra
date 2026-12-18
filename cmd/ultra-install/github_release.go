@@ -640,6 +640,7 @@ func signedReleaseMetadata(ctx context.Context, directory, key, signer string) (
 		"ultra-ansible-runtime-linux-amd64.tar.gz": true,
 		"ultra-ansible-runtime-linux-arm64.tar.gz": true,
 		"mobile-bootstrap.sh":                      true, "checksums.txt": true,
+		"ssh-direct-socket.py": true,
 	}
 	if len(manifest.Assets) != len(required) {
 		return nil, errors.New("signed manifest differs from published asset inventory")

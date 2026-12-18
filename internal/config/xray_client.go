@@ -1,7 +1,6 @@
 package config
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -9,11 +8,6 @@ import (
 	"strings"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
-)
-
-const (
-	ClientProfileFastTCPReality       = "fast_tcp_reality"
-	ClientProfileFallbackXHTTPReality = "fallback_xhttp_reality"
 )
 
 // ClientExport holds wire-format artifacts for compatible clients (JSON fragment and connection URI).
@@ -78,71 +72,34 @@ func WithClientAPIBaseURLProfiles(profiles []ClientProfileExport, clientAPIBaseU
 
 // BuildClientExport builds a minimal outbound fragment and a connection URI for one user.
 func vlessUserFields(spec *Spec, userUUID string) map[string]any {
-	u := map[string]any{
+	return map[string]any{
 		"id":         userUUID,
-		"encryption": resolveXrayWire(spec).VLESSEncryption,
+		"encryption": fixedXrayProfile().VLESSEncryption,
 	}
-	if flow := spec.PublicVLESSFlow(); flow != "" {
-		u["flow"] = flow
-	}
-	return u
 }
 
 func vlessUserFieldsNoFlow(spec *Spec, userUUID string) map[string]any {
 	return map[string]any{
 		"id":         userUUID,
-		"encryption": resolveXrayWire(spec).VLESSEncryption,
+		"encryption": fixedXrayProfile().VLESSEncryption,
 	}
-}
-
-func clientRealityFingerprint(spec *Spec) string {
-	if spec.Reality.Fingerprint != "" {
-		return spec.Reality.Fingerprint
-	}
-	if spec.AntiCensor != nil && len(spec.AntiCensor.RealityFingerprints) > 0 {
-		return spec.AntiCensor.RealityFingerprints[0]
-	}
-	return "chrome"
-}
-
-func legacySpiderX(spec *Spec) string {
-	if spec.Reality.SpiderX != "" {
-		return spec.Reality.SpiderX
-	}
-	return "/"
-}
-
-func profileSpiderX(user auth.User, profileID string) string {
-	seed := user.UUID + ":" + profileID
-	sum := sha256.Sum256([]byte(seed))
-	return "/assets/" + base64.RawURLEncoding.EncodeToString(sum[:9])
-}
-
-func fallbackXHTTPPort(spec *Spec) int {
-	if spec.AntiCensor != nil && spec.AntiCensor.PublicXHTTPPort > 0 {
-		return spec.AntiCensor.PublicXHTTPPort
-	}
-	return spec.VLESSPort
-}
-
-func fallbackXHTTPPadding(spec *Spec) string { return effectivePadding(spec) }
-
-func fallbackXHTTPPath(spec *Spec) string {
-	if spec.SplithttpPath != "" {
-		return spec.SplithttpPath
-	}
-	return "/xhttp"
 }
 
 // BuildClientExport builds a minimal outbound fragment and a connection URI for one user.
 func BuildClientExport(spec *Spec, user auth.User) (*ClientExport, error) {
+	if spec == nil {
+		return nil, fmt.Errorf("client: subscription bridge configuration is unsupported")
+	}
+	if spec.PrimaryXHTTP != nil && !spec.PrimaryXHTTPIsPublished() {
+		return nil, fmt.Errorf("client: primary XHTTP/TLS ingress is not published")
+	}
 	if spec.PrimaryXHTTPIsPublished() {
 		return buildXHTTPTLSExport(spec, user, spec.PrimaryXHTTP.Host, &spec.PrimaryXHTTP.PublicXHTTPTLSSpec), nil
 	}
-	if !spec.LegacyPublicIsEnabled() {
-		return nil, fmt.Errorf("client: no primary ingress configured")
+	if !spec.DevMode && spec.PublicXHTTPTLS != nil {
+		return buildPublicTLSExport(spec, user), nil
 	}
-	w := resolveXrayWire(spec)
+	w := fixedXrayProfile()
 	enc := w.VLESSEncryption
 	if spec.DevMode {
 		frag := map[string]any{
@@ -172,67 +129,11 @@ func BuildClientExport(spec *Spec, user auth.User) (*ClientExport, error) {
 			user.UUID, spec.PublicHost, spec.VLESSPort, q.Encode(), url.PathEscape(user.Name))
 		return &ClientExport{XRayOutboundJSON: frag, VLESSURI: uri}, nil
 	}
-
-	sni := spec.Reality.ServerNames[0]
-	fp := clientRealityFingerprint(spec)
-	sid := ""
-	if len(spec.Reality.ShortIDs) > 0 {
-		sid = spec.Reality.ShortIDs[0]
-	}
-	spx := legacySpiderX(spec)
-
-	frag := map[string]any{
-		"protocol": "vless",
-		"settings": map[string]any{
-			"vnext": []any{
-				map[string]any{
-					"address": spec.PublicHost,
-					"port":    spec.VLESSPort,
-					"users": []any{
-						vlessUserFields(spec, user.UUID),
-					},
-				},
-			},
-		},
-		"streamSettings": map[string]any{
-			"network":  "tcp",
-			"security": "reality",
-			"realitySettings": map[string]any{
-				"show":        false,
-				"fingerprint": fp,
-				"serverName":  sni,
-				"publicKey":   spec.Reality.PublicKey,
-				"shortId":     sid,
-				"spiderX":     spx,
-			},
-		},
-		"tag": w.ClientOutboundTag,
-	}
-
-	q := url.Values{}
-	q.Set("encryption", enc)
-	q.Set("security", "reality")
-	q.Set("type", "tcp")
-	q.Set("fp", fp)
-	q.Set("sni", sni)
-	q.Set("pbk", spec.Reality.PublicKey)
-	q.Set("sid", sid)
-	q.Set("spx", spx)
-	if flow := spec.PublicVLESSFlow(); flow != "" {
-		q.Set("flow", flow)
-	}
-	name := user.Name
-	if name == "" {
-		name = "user"
-	}
-	uri := fmt.Sprintf("vless://%s@%s:%d?%s#%s",
-		user.UUID, spec.PublicHost, spec.VLESSPort, q.Encode(), url.PathEscape(name))
-
-	return &ClientExport{XRayOutboundJSON: frag, VLESSURI: uri}, nil
+	return nil, fmt.Errorf("client: no published XHTTP/TLS ingress is configured")
 }
 
 func fullClientXRayJSONForOutbound(spec *Spec, user auth.User, outbound map[string]any) ([]byte, error) {
-	w := resolveXrayWire(spec)
+	w := fixedXrayProfile()
 	remarks := user.Name
 	if remarks == "" {
 		remarks = "ultra-relay"
@@ -279,79 +180,15 @@ func FullClientXRayJSON(spec *Spec, user auth.User) (vlessURI string, jsonBytes 
 	return exp.VLESSURI, b, nil
 }
 
-func buildFallbackXHTTPExport(spec *Spec, user auth.User) (*ClientExport, error) {
-	w := resolveXrayWire(spec)
-	enc := w.VLESSEncryption
-	if spec.DevMode {
-		return BuildClientExport(spec, user)
-	}
-	sni := spec.Reality.ServerNames[0]
-	fp := clientRealityFingerprint(spec)
-	sid := ""
-	if len(spec.Reality.ShortIDs) > 0 {
-		sid = spec.Reality.ShortIDs[0]
-	}
-	spx := profileSpiderX(user, ClientProfileFallbackXHTTPReality)
-	path := fallbackXHTTPPath(spec)
-	padding := fallbackXHTTPPadding(spec)
-	frag := map[string]any{
-		"protocol": "vless",
-		"settings": map[string]any{
-			"vnext": []any{
-				map[string]any{
-					"address": spec.PublicHost,
-					"port":    fallbackXHTTPPort(spec),
-					"users": []any{
-						vlessUserFieldsNoFlow(spec, user.UUID),
-					},
-				},
-			},
-		},
-		"streamSettings": map[string]any{
-			"network":  "xhttp",
-			"security": "reality",
-			"realitySettings": map[string]any{
-				"show":        false,
-				"fingerprint": fp,
-				"serverName":  sni,
-				"publicKey":   spec.Reality.PublicKey,
-				"shortId":     sid,
-				"spiderX":     spx,
-			},
-			"xhttpSettings": map[string]any{
-				"path":          path,
-				"mode":          "auto",
-				"xPaddingBytes": padding,
-			},
-		},
-		"tag": w.ClientOutboundTag,
-	}
-
-	q := url.Values{}
-	q.Set("encryption", enc)
-	q.Set("security", "reality")
-	q.Set("type", "xhttp")
-	q.Set("fp", fp)
-	q.Set("sni", sni)
-	q.Set("pbk", spec.Reality.PublicKey)
-	q.Set("sid", sid)
-	q.Set("spx", spx)
-	q.Set("path", path)
-	q.Set("mode", "auto")
-	extra, _ := json.Marshal(map[string]any{"xPaddingBytes": padding})
-	q.Set("extra", string(extra))
-	name := user.Name
-	if name == "" {
-		name = "user"
-	}
-	uri := fmt.Sprintf("vless://%s@%s:%d?%s#%s",
-		user.UUID, spec.PublicHost, fallbackXHTTPPort(spec), q.Encode(), url.PathEscape(name+" fallback"))
-	return &ClientExport{XRayOutboundJSON: frag, VLESSURI: uri}, nil
-}
-
-// BuildClientProfiles exports only configured listeners. Legacy TCP fields remain unchanged.
+// BuildClientProfiles exports only configured XHTTP TLS listeners.
 func buildTransportProfiles(spec *Spec, user auth.User) ([]ClientProfileExport, error) {
-	fast, err := BuildClientExport(spec, user)
+	exportSpec := spec
+	if spec != nil && spec.PrimaryXHTTP != nil && !spec.PrimaryXHTTPIsPublished() && !spec.DevMode && spec.PublicXHTTPTLS != nil {
+		fallback := *spec
+		fallback.PrimaryXHTTP = nil
+		exportSpec = &fallback
+	}
+	fast, err := BuildClientExport(exportSpec, user)
 	if err != nil {
 		return nil, err
 	}
@@ -375,39 +212,19 @@ func buildTransportProfiles(spec *Spec, user auth.User) ([]ClientProfileExport, 
 		)
 		return nil
 	}
-	id, name, transport := ClientProfileFastTCPReality, "Основной · TCP REALITY", "tcp"
-	if spec.PrimaryXHTTPIsPublished() {
-		id, name, transport = "primary_xhttp_tls", "Основной · XHTTP TLS", "xhttp"
+	if !spec.PrimaryXHTTPIsPublished() && (spec.PublicXHTTPTLS == nil || spec.DevMode) {
+		return nil, fmt.Errorf("client profiles: only published XHTTP TLS profiles are supported")
 	}
+	id, name := "primary_xhttp_tls", "Основной · XHTTP TLS"
+	transport := "xhttp"
 	if err := add(id, name, transport, fast); err != nil {
 		return nil, err
-	}
-	if spec.LegacyPublicIsEnabled() && spec.AntiCensor != nil && spec.AntiCensor.PublicXHTTPPort > 0 && !spec.DevMode {
-		fallback, err := buildFallbackXHTTPExport(spec, user)
-		if err != nil {
-			return nil, err
-		}
-		if err := add(ClientProfileFallbackXHTTPReality, "Резерв · XHTTP REALITY", "xhttp", fallback); err != nil {
-			return nil, err
-		}
-	}
-	if spec.PublicXHTTPTLS != nil && !spec.DevMode {
-		exp := buildPublicTLSExport(spec, user)
-		if err := add("fallback_xhttp_tls", "Резерв · XHTTP TLS", "xhttp", exp); err != nil {
-			return nil, err
-		}
 	}
 	for _, entry := range spec.PublicEntries {
 		child := *spec
 		child.PublicEntries = nil
 		child.PublicHost = entry.Host
 		child.VLESSPort = entry.TCPPort
-		anti := AntiCensorSpec{}
-		if spec.AntiCensor != nil {
-			anti = *spec.AntiCensor
-		}
-		anti.PublicXHTTPPort = entry.XHTTPRealityPort
-		child.AntiCensor = &anti
 		if spec.PrimaryXHTTPIsPublished() {
 			// Entries without a TLS forwarding port cannot carry the published transport.
 			if entry.XHTTPTLSPort == 0 {
@@ -485,8 +302,8 @@ func BuildClientProfiles(spec *Spec, user auth.User) ([]ClientProfileExport, err
 	return base, nil
 }
 
-// BuildSubscriptionExport selects one configured transport without expanding routes
-// or rendering full client configs. Legacy exports and listeners remain unchanged.
+// BuildSubscriptionExport selects one configured TLS transport without expanding routes
+// or rendering full client configs.
 func BuildSubscriptionExport(spec *Spec, user auth.User, transport string) (*ClientExport, error) {
 	if transport == "xhttp-tls" {
 		if spec.PrimaryXHTTPIsPublished() {
@@ -500,14 +317,11 @@ func BuildSubscriptionExport(spec *Spec, user auth.User, transport string) (*Cli
 	if transport != "" {
 		return nil, fmt.Errorf("subscription: unknown transport")
 	}
-	if spec.PrimaryXHTTPIsPublished() || !spec.LegacyPublicIsEnabled() {
+	if spec.PrimaryXHTTPIsPublished() {
 		return BuildClientExport(spec, user)
 	}
-	if !spec.DevMode && spec.AntiCensor != nil && spec.AntiCensor.PublicXHTTPPort > 0 {
-		if len(spec.Reality.ServerNames) == 0 {
-			return nil, fmt.Errorf("subscription: REALITY server name is required")
-		}
-		return buildFallbackXHTTPExport(spec, user)
+	if !spec.DevMode && spec.PublicXHTTPTLS != nil {
+		return buildPublicTLSExport(spec, user), nil
 	}
 	return BuildClientExport(spec, user)
 }

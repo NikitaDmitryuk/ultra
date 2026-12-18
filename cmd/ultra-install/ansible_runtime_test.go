@@ -11,6 +11,27 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/installplan"
 )
 
+func TestLockedPipVersionSupportsAuthenticatedOldAndCurrentRuntimes(t *testing.T) {
+	for _, want := range []string{"25.3", "26.3.1"} {
+		got, err := lockedPipVersion([]byte("ansible-core==2.20.12 --hash=sha256:abc\npip==" + want + " --hash=sha256:def\n"))
+		if err != nil || got != want {
+			t.Fatalf("lockedPipVersion() = %q, %v; want %q", got, err, want)
+		}
+	}
+}
+
+func TestLockedPipVersionRejectsMissingAmbiguousAndUnsafePins(t *testing.T) {
+	for _, lock := range []string{
+		"ansible-core==2.20.12 --hash=sha256:abc\n",
+		"pip==25.3 --hash=sha256:abc\npip==26.3.1 --hash=sha256:def\n",
+		"pip==../../escape --hash=sha256:abc\n",
+	} {
+		if got, err := lockedPipVersion([]byte(lock)); err == nil {
+			t.Fatalf("lockedPipVersion(%q) = %q, want error", lock, got)
+		}
+	}
+}
+
 func TestOfflineRuntimeArchiveBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name, member string

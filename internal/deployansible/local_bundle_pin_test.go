@@ -1,7 +1,9 @@
 package deployansible
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -82,5 +84,119 @@ func TestPinnedBootstrapBundleRejectsUnsafeTree(t *testing.T) {
 	}
 	if _, err = pinnedBootstrapExporter(source, filepath.Join(source, "next"), "bootstrap", request); err == nil {
 		t.Fatal("unsafe bundle symlink accepted")
+	}
+}
+
+func largePinnedAgeArchive(t *testing.T) []byte {
+	t.Helper()
+	var raw bytes.Buffer
+	zipped, err := gzip.NewWriterLevel(&raw, gzip.NoCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := tar.NewWriter(zipped)
+	payload := bytes.Repeat([]byte("a"), (1<<20)+4096)
+	if err := archive.WriteHeader(&tar.Header{Name: "age/age", Mode: 0755, Size: int64(len(payload))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := archive.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zipped.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if raw.Len() <= 1<<20 {
+		t.Fatal("fixture did not exceed the generic cap")
+	}
+	return raw.Bytes()
+}
+
+func TestPinnedBootstrapClonesLargeAgeArchives(t *testing.T) {
+	source, _ := retryFixture(t)
+	if err := Export(filepath.Join(source, "bundle")); err != nil {
+		t.Fatal(err)
+	}
+	data := largePinnedAgeArchive(t)
+	for _, architecture := range []string{"amd64", "arm64"} {
+		path := filepath.Join(source, "bundle", "roles", "age", "files", "age-v1.4.0-linux-"+architecture+".tar.gz")
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request, err := os.ReadFile(filepath.Join(source, "request.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(source, "next-generation")
+	export, err := pinnedBootstrapExporter(source, target, "bootstrap", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256(request)
+	if err := prepareLocalOperation(target, "bootstrap", request, hex.EncodeToString(hash[:]), export); err != nil {
+		t.Fatal(err)
+	}
+	for _, architecture := range []string{"amd64", "arm64"} {
+		cloned, err := os.ReadFile(filepath.Join(target, "bundle", "roles", "age", "files", "age-v1.4.0-linux-"+architecture+".tar.gz"))
+		if err != nil || !bytes.Equal(cloned, data) {
+			t.Fatal("large archive changed during clone", err)
+		}
+	}
+}
+
+func TestPinnedBootstrapBundleSizeScope(t *testing.T) {
+	for _, relative := range []string{"controller.py", "roles/age/files/untrusted.tar.gz", "other/roles/age/files/age-v1.4.0-linux-amd64.tar.gz"} {
+		t.Run(relative, func(t *testing.T) {
+			source, _ := retryFixture(t)
+			if err := Export(filepath.Join(source, "bundle")); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(source, "bundle", filepath.FromSlash(relative))
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, bytes.Repeat([]byte("a"), (1<<20)+1), 0600); err != nil {
+				t.Fatal(err)
+			}
+			request, err := os.ReadFile(filepath.Join(source, "request.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(source, "next-generation")
+			export, err := pinnedBootstrapExporter(source, target, "bootstrap", request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hash := sha256.Sum256(request)
+			if err := prepareLocalOperation(target, "bootstrap", request, hex.EncodeToString(hash[:]), export); err == nil {
+				t.Fatal("oversized non-age source accepted")
+			}
+		})
+	}
+}
+
+func TestPinnedBootstrapAgeArchiveUpperBound(t *testing.T) {
+	for _, architecture := range []string{"amd64", "arm64"} {
+		relative := "roles/age/files/age-v1.4.0-linux-" + architecture + ".tar.gz"
+		path := filepath.Join(t.TempDir(), "archive")
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Truncate((32 << 20) + 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readPinnedBundleFile(path, relative); err == nil {
+			t.Fatal("age archive exceeded 32 MiB cap")
+		}
 	}
 }

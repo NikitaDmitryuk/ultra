@@ -8,7 +8,6 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 )
 
 // statsAPIListen returns the gRPC API listen address from spec, defaulting to "127.0.0.1:10085".
@@ -39,43 +38,17 @@ func BuildBridgeXRayJSON(
 	users []auth.User,
 	exitNodes []exits.Node,
 	activeExitID string,
-	strat mimic.Strategy,
 	xrayLogLevel string,
 ) ([]byte, error) {
+	if spec == nil {
+		return nil, fmt.Errorf("config: retired public ingress configuration")
+	}
 	if spec.Role != RoleBridge {
 		return nil, fmt.Errorf("config: expected bridge role")
 	}
-	switch spec.SplitHTTPTLS.SNIMode {
-	case "", "auto", "omit":
-	case "send":
-		if spec.SplitHTTPTLS.OmitSNI {
-			return nil, fmt.Errorf("conflicting tunnel SNI settings")
-		}
-	default:
-		return nil, fmt.Errorf("unknown tunnel SNI mode")
-	}
-	if spec.SplitHTTPTLS.OmitSNI || spec.SplitHTTPTLS.SNIMode == "omit" {
-		if spec.TunnelTLSProvision != TunnelTLSSelfSigned {
-			return nil, fmt.Errorf("omit_sni requires pinned self-signed tunnels")
-		}
-		check := func(address, pin string) bool {
-			decoded, err := hex.DecodeString(normalizeCertSHA256(pin))
-			return net.ParseIP(address) != nil && err == nil && len(decoded) == 32
-		}
-		enabled := exits.FilterEnabled(exitNodes)
-		if len(enabled) == 0 && !check(spec.Exit.Address, spec.Exit.PinnedPeerCertSHA256) {
-			return nil, fmt.Errorf("omit_sni requires IP and certificate pin")
-		}
-		for _, node := range enabled {
-			if !check(node.Address, node.PinnedPeerCertSHA256) {
-				return nil, fmt.Errorf("omit_sni requires IP and certificate pin for every exit")
-			}
-		}
-	}
 	statsEnabled := spec.Stats != nil && spec.Database != nil
 
-	w := resolveXrayWire(spec)
-	clients := make([]map[string]any, 0, len(users))
+	w := fixedXrayProfile()
 	xhttpClients := make([]map[string]any, 0, len(users))
 	userExitTags := make(map[string]string)
 	for _, u := range users {
@@ -86,14 +59,6 @@ func BuildBridgeXRayJSON(
 			continue
 		}
 		email := u.UUID
-		client := map[string]any{
-			"id":    u.UUID,
-			"email": email,
-		}
-		if flow := spec.PublicVLESSFlow(); flow != "" {
-			client["flow"] = flow
-		}
-		clients = append(clients, client)
 		xhttpClients = append(xhttpClients, map[string]any{
 			"id":    u.UUID,
 			"email": email,
@@ -108,9 +73,8 @@ func BuildBridgeXRayJSON(
 	if xrayLogLevel == "" {
 		xrayLogLevel = "warning"
 	}
-	inStream := bridgeInboundStream(spec)
 	buildOutStream := func(address, pinnedPeerCertSHA256 string) map[string]any {
-		// The IP and certificate pin authenticate this peer. An unrelated mimic
+		// The IP and certificate pin authenticate this peer. An unrelated synthetic
 		// SNI adds no authentication and can make an otherwise reachable tunnel stall.
 		child := *spec
 		pin, pinErr := hex.DecodeString(normalizeCertSHA256(pinnedPeerCertSHA256))
@@ -120,12 +84,8 @@ func BuildBridgeXRayJSON(
 		if safeOmission {
 			child.TunnelTLSProvision = TunnelTLSSelfSigned
 		}
-		child.SplitHTTPTLS.OmitSNI = spec.SplitHTTPTLS.OmitSNI || spec.SplitHTTPTLS.SNIMode == "omit" ||
-			(spec.SplitHTTPTLS.SNIMode != "send" && safeOmission)
-		if spec.UsesGRPC() {
-			return grpcOutboundStream(&child, strat, pinnedPeerCertSHA256)
-		}
-		return splithttpOutboundStream(&child, strat, w, pinnedPeerCertSHA256)
+		child.SplitHTTPTLS.OmitSNI = safeOmission
+		return splithttpOutboundStream(&child, w, pinnedPeerCertSHA256)
 	}
 
 	domainStrategy, routeRules := buildBridgeRouting(spec, resolveActiveExitTag(activeExitID, w), userExitTags)
@@ -188,55 +148,26 @@ func BuildBridgeXRayJSON(
 	}
 
 	apiListenHost, apiListenPort, _ := splitHostPort(statsAPIListen(spec))
-	sniffing := map[string]any{
-		"enabled":      true,
-		"destOverride": w.SniffingDestOverride,
-		"ipsExcluded":  []string{ExitPingIPv4},
-	}
-	if ip := net.ParseIP(spec.PublicHost); ip != nil {
-		// Preserve the bridge endpoint when another VPN connection carries its REALITY SNI.
-		if ip.String() != ExitPingIPv4 {
+	inbounds := []any{}
+	if spec.DevMode && !spec.PrimaryXHTTPIsPublished() {
+		// DevMode is a loopback-only harness. Keep its plaintext TCP inbound so
+		// local routing/failover tests can exercise bridge behavior without a
+		// certificate or public ingress; production schemas require XHTTP/TLS.
+		sniffing := map[string]any{
+			"enabled":      true,
+			"destOverride": w.SniffingDestOverride,
+			"ipsExcluded":  []string{ExitPingIPv4},
+		}
+		if ip := net.ParseIP(spec.PublicHost); ip != nil && ip.String() != ExitPingIPv4 {
 			sniffing["ipsExcluded"] = append(sniffing["ipsExcluded"].([]string), ip.String())
 		}
-	}
-
-	inbounds := []any{
-		map[string]any{
-			"tag":      w.InboundVLESSTag,
-			"listen":   spec.ListenAddress,
-			"port":     spec.VLESSPort,
-			"protocol": "vless",
-			"settings": map[string]any{
-				"clients":    clients,
-				"decryption": w.VLESSEncryption,
-				"fallbacks":  []any{},
-			},
-			"streamSettings": inStream,
-			"sniffing":       sniffing,
-		},
-	}
-	if !spec.LegacyPublicIsEnabled() {
-		inbounds = nil
-	}
-	if spec.LegacyPublicIsEnabled() && spec.AntiCensor != nil && spec.AntiCensor.PublicXHTTPPort > 0 && !spec.DevMode {
-		xhttpStream := bridgeInboundStream(spec)
-		xhttpStream["network"] = "xhttp"
-		xhttpStream["xhttpSettings"] = map[string]any{
-			"path":          fallbackXHTTPPath(spec),
-			"mode":          "auto",
-			"xPaddingBytes": fallbackXHTTPPadding(spec),
-		}
 		inbounds = append(inbounds, map[string]any{
-			"tag":      w.InboundVLESSTag + "-xhttp",
-			"listen":   spec.ListenAddress,
-			"port":     spec.AntiCensor.PublicXHTTPPort,
-			"protocol": "vless",
-			"settings": map[string]any{
-				"clients":    xhttpClients,
-				"decryption": w.VLESSEncryption,
-				"fallbacks":  []any{},
-			},
-			"streamSettings": xhttpStream,
+			"tag":            w.InboundVLESSTag + "-dev",
+			"listen":         "127.0.0.1",
+			"port":           spec.VLESSPort,
+			"protocol":       "vless",
+			"settings":       map[string]any{"clients": xhttpClients, "decryption": w.VLESSEncryption},
+			"streamSettings": map[string]any{"network": "tcp", "security": "none"},
 			"sniffing":       sniffing,
 		})
 	}
@@ -312,9 +243,6 @@ func BuildBridgeXRayJSON(
 
 	outbounds := buildBridgeExitOutbounds(spec, exitNodes, w, buildOutStream)
 	outbounds = append(outbounds, exitPingBlackhole())
-	if fragment := tunnelFragmentOutbound(spec); fragment != nil {
-		outbounds = append(outbounds, fragment)
-	}
 	outbounds = append(outbounds,
 		map[string]any{
 			"tag":      w.OutboundDirectTag,

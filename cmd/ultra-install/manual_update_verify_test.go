@@ -46,7 +46,7 @@ func TestManualUpdateTrafficVerifierRequiresFreshExactExitAndHappProbe(t *testin
 	}
 	if fmt.Sprint(
 		commands[2],
-	) != "[/var/lib/ultra-update/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ultra-install manual-update-happ-probe --allow-unpublished]" ||
+	) != "[/var/lib/ultra-update/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ultra-install manual-update-happ-probe --allow-unpublished --prepared-spec]" ||
 		string(inputs[2]) == "" ||
 		strings.Contains(strings.Join(commands[2], " "), route.TunnelUUID) {
 		t.Fatalf("Happ probe should receive route privately on stdin: cmd=%v input=%q", commands[2], inputs[2])

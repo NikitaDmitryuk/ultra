@@ -9,8 +9,7 @@ PUBLIC_HOST=192.0.2.10
 MAIN_EXIT_IP=192.0.2.20
 MAIN_EXIT_SSH_KEY=/secure/exit_ed25519
 REUSE_BRIDGE_SPEC=false
-REALITY_DEST=origin.example.net:443
-REALITY_SNI=origin.example.net
+# The client ingress and bridge→exit tunnel use XHTTP/TLS and SplitHTTP.
 VLESS_PORT=24443
 MAIN_EXIT_DOMAIN=tunnel.example.com
 DATABASE_IP=192.0.2.40

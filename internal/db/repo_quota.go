@@ -5,10 +5,11 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/NikitaDmitryuk/ultra/internal/db/sqlc"
 	"github.com/NikitaDmitryuk/ultra/internal/quota"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	"github.com/jackc/pgx/v5"
-	"gorm.io/gorm/clause"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type QuotaRepo struct {
@@ -72,11 +73,11 @@ func (r *QuotaRepo) Budgets(ctx context.Context) ([]ExitBudget, error) {
 	return out, rows.Err()
 }
 func (r *QuotaRepo) EnsureVultr(ctx context.Context, id, instance string, monthly int64) error {
-	return r.db.orm.WithContext(ctx).
-		Table("exit_traffic_budgets").
-		Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "exit_id"}}, DoUpdates: clause.AssignmentColumns([]string{"instance_id", "monthly_bytes"})}).
-		Create(map[string]any{"exit_id": id, "instance_id": instance, "monthly_bytes": monthly, "source": "vultr"}).
-		Error
+	exitID, err := toPGUUID(id)
+	if err != nil {
+		return err
+	}
+	return r.db.Queries.EnsureVultrBudget(ctx, sqlc.EnsureVultrBudgetParams{ExitID: exitID, InstanceID: instance, MonthlyBytes: monthly})
 }
 
 // Recalculate persists monthly allowances. Only changed exclusions require applying Xray.
@@ -225,22 +226,27 @@ type QuotaSnapshot struct {
 }
 
 func (r *QuotaRepo) Snapshot(ctx context.Context) ([]QuotaSnapshot, error) {
-	result := []QuotaSnapshot{}
-	err := r.db.orm.WithContext(ctx).
-		Table("user_exit_quotas").
-		Select("user_uuid AS user, exit_id AS exit, day, used_bytes AS used, limit_bytes AS limit, blocked, reason").
-		Where("NOT applied").
-		Find(&result).
-		Error
-	return result, err
+	rows, err := r.db.Queries.GetUnappliedQuotaSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]QuotaSnapshot, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, QuotaSnapshot{User: fromPGUUID(row.UserUuid), Exit: fromPGUUID(row.ExitID), Day: row.Day.Time, Used: row.UsedBytes, Limit: row.LimitBytes, Blocked: row.Blocked, Reason: row.Reason})
+	}
+	return result, nil
 }
 func (r *QuotaRepo) Acknowledge(ctx context.Context, snapshot []QuotaSnapshot) error {
 	for _, s := range snapshot {
-		err := r.db.orm.WithContext(ctx).
-			Table("user_exit_quotas").
-			Where(map[string]any{"user_uuid": s.User, "exit_id": s.Exit, "day": s.Day, "used_bytes": s.Used, "limit_bytes": s.Limit, "blocked": s.Blocked, "reason": s.Reason}).
-			Update("applied", true).
-			Error
+		userID, err := toPGUUID(s.User)
+		if err != nil {
+			return err
+		}
+		exitID, err := toPGUUID(s.Exit)
+		if err != nil {
+			return err
+		}
+		err = r.db.Queries.MarkQuotaSnapshotApplied(ctx, sqlc.MarkQuotaSnapshotAppliedParams{UserUuid: userID, ExitID: exitID, Day: pgtype.Date{Time: s.Day, Valid: true}, UsedBytes: s.Used, LimitBytes: s.Limit, Blocked: s.Blocked, Reason: s.Reason})
 		if err != nil {
 			return err
 		}
@@ -386,16 +392,9 @@ func minTime(a, b time.Time) time.Time {
 
 // HasAvailableExit reports whether this user has an enabled, unblocked exit.
 func (r *QuotaRepo) HasAvailableExit(ctx context.Context, userUUID string) (bool, error) {
-	var rows []struct {
-		UserUUID string `gorm:"column:user_uuid"`
+	userID, err := toPGUUID(userUUID)
+	if err != nil {
+		return false, err
 	}
-	err := r.db.orm.WithContext(ctx).
-		Table("user_exit_quotas AS q").
-		Select("q.user_uuid").
-		Joins("JOIN exit_nodes x ON x.id = q.exit_id").
-		Where("q.user_uuid = ? AND NOT q.blocked AND x.enabled", userUUID).
-		Limit(1).
-		Find(&rows).
-		Error
-	return len(rows) > 0, err
+	return r.db.Queries.HasAvailableQuotaExit(ctx, userID)
 }

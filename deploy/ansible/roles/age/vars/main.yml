@@ -1,0 +1,9 @@
+---
+# Official v1.4.0 release asset SHA-256 digests (GitHub release API).
+age_version: v1.4.0
+age_architectures:
+  x86_64: amd64
+  aarch64: arm64
+age_archive_sha256:
+  amd64: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+  arm64: 2d6f8a8c3eb30f365103993601a71fce71e57eeccf6a4c43c42192f899eab436

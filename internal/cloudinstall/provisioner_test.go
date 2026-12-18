@@ -12,7 +12,6 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/deployansible"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 )
 
 func TestReinstallRequiresExactUnpublishedPinnedTarget(t *testing.T) {
@@ -42,18 +41,16 @@ func TestReinstallRequiresExactUnpublishedPinnedTarget(t *testing.T) {
 
 func TestProvisionedExitPreservesWireTransport(t *testing.T) {
 	bridge := &config.Spec{
-		MimicPreset:        "steamlike",
 		TunnelTLSProvision: config.TunnelTLSACME,
 		SplithttpPath:      "/fixture",
-		XrayWire:           &config.XrayWireSpec{SplithttpMode: "stream-one", SniffingDestOverride: []string{"tls"}},
 	}
 	p := &Provisioner{Bridge: bridge}
 	spec := p.exitSpec(exits.Node{Port: 8443, TunnelUUID: "11111111-2222-3333-4444-555555555555"})
 	if spec.TunnelTLSProvision != config.TunnelTLSSelfSigned || bridge.TunnelTLSProvision != config.TunnelTLSACME {
 		t.Fatal("cloud IP exit inherited the static ACME policy or mutated the bridge")
 	}
-	strategy, _ := mimic.New(bridge.MimicPreset)
-	raw, err := config.BuildExitXRayJSON(&spec, strategy, "none")
+
+	raw, err := config.BuildExitXRayJSON(&spec, "none")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,13 +66,10 @@ func TestProvisionedExitPreservesWireTransport(t *testing.T) {
 	if err = json.Unmarshal(raw, &rendered); err != nil {
 		t.Fatal(err)
 	}
-	if got := rendered.Inbounds[0].Stream.Split.Mode; got != "stream-one" {
-		t.Fatalf("provisioned tunnel mode = %q, want bridge stream-one", got)
+	if got := rendered.Inbounds[0].Stream.Split.Mode; got != "stream-up" {
+		t.Fatalf("provisioned tunnel mode = %q, want fixed stream-up", got)
 	}
-	spec.XrayWire.SniffingDestOverride[0] = "http"
-	if bridge.XrayWire.SniffingDestOverride[0] != "tls" {
-		t.Fatal("exit aliases bridge wire settings")
-	}
+
 }
 
 type failedAnsibleConfigurer struct{}

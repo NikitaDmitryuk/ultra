@@ -54,6 +54,10 @@ ON CONFLICT (dedupe_key) DO UPDATE SET
   last_payload=EXCLUDED.last_payload,
   updated_at=NOW();
 
+-- name: MarkMemberNotificationSent :exec
+UPDATE vpn_member_notifications SET sent_at=NOW()
+WHERE member_id=$1 AND admin_id=$2;
+
 -- name: PruneSentNotifications :execrows
 DELETE FROM notifications
 WHERE sent_at IS NOT NULL AND sent_at < NOW() - INTERVAL '30 days';

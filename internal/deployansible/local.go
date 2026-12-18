@@ -222,6 +222,10 @@ func runLocal(
 			return localDispatchFailure("bootstrap_exporter_unpinned", err)
 		}
 	}
+	export, err = releaseAssetExporter(variables, export)
+	if err != nil {
+		return localDispatchFailure("release_bundle_unavailable", err)
+	}
 	if receipt, cached, cacheErr := collectedRetentionResult(operation, directory, raw, id); cached {
 		return receipt, cacheErr
 	}

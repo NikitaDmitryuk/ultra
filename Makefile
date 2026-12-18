@@ -5,22 +5,32 @@ INSTALL_BINARY=ultra-install
 BOT_BINARY=ultra-bot
 
 # Pin tool versions here; CI invokes these same Make targets.
-GOIMPORTS_PKG=golang.org/x/tools/cmd/goimports@v0.50.0
+GOIMPORTS_PKG=golang.org/x/tools/cmd/goimports@v0.54.0
 GOLINES_PKG=github.com/segmentio/golines@v0.13.0
-GOLANGCI_LINT_VERSION=v2.14.0
+GOLANGCI_LINT_VERSION=v2.16.0
 SQLC_VERSION=v1.31.1
 
 build:
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BINARY) ./cmd/ultra-relay
+	CGO_ENABLED=0 go build -trimpath -o $(BINARY) ./cmd/ultra-relay
 
 build-install:
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(INSTALL_BINARY) ./cmd/ultra-install
+	CGO_ENABLED=0 go build -trimpath -o $(INSTALL_BINARY) ./cmd/ultra-install
 
 build-bot:
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BOT_BINARY) ./cmd/ultra-bot
+	CGO_ENABLED=0 go build -trimpath -o $(BOT_BINARY) ./cmd/ultra-bot
 
 test:
 	CGO_ENABLED=0 go test -timeout 20m ./...
+
+.PHONY: dev-db-up dev-db-test dev-db-down
+dev-db-up:
+	bash scripts/dev-postgres.sh start
+
+dev-db-test:
+	DATABASE_URL="postgres://$$(id -un)@127.0.0.1:55432/ultra_test?sslmode=disable" go test ./internal/db
+
+dev-db-down:
+	bash scripts/dev-postgres.sh stop
 
 generate-db:
 	go run github.com/sqlc-dev/sqlc/cmd/sqlc@$(SQLC_VERSION) generate
@@ -112,33 +122,33 @@ benchmark-relay:
 		$(if $(BENCH_SOCKS_PORT),-p '$(BENCH_SOCKS_PORT)',)
 
 build-linux-amd64:
-	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BINARY)-linux-amd64 ./cmd/ultra-relay
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o $(BINARY)-linux-amd64 ./cmd/ultra-relay
 
 build-install-linux-amd64:
-	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(INSTALL_BINARY)-linux-amd64 ./cmd/ultra-install
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o $(INSTALL_BINARY)-linux-amd64 ./cmd/ultra-install
 
 build-bot-linux-amd64:
-	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BOT_BINARY)-linux-amd64 ./cmd/ultra-bot
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o $(BOT_BINARY)-linux-amd64 ./cmd/ultra-bot
 
 build-linux-arm64:
-	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BINARY)-linux-arm64 ./cmd/ultra-relay
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o $(BINARY)-linux-arm64 ./cmd/ultra-relay
 
 build-install-linux-arm64:
-	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(INSTALL_BINARY)-linux-arm64 ./cmd/ultra-install
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o $(INSTALL_BINARY)-linux-arm64 ./cmd/ultra-install
 
 build-bot-linux-arm64:
-	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o $(BOT_BINARY)-linux-arm64 ./cmd/ultra-bot
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o $(BOT_BINARY)-linux-arm64 ./cmd/ultra-bot
 
 release-dist: ansible-dist build-client-release build-linux-amd64 build-install-linux-amd64 build-bot-linux-amd64 build-linux-arm64 build-install-linux-arm64 build-bot-linux-arm64
 	mkdir -p dist
 	cp $(BINARY)-linux-amd64 $(INSTALL_BINARY)-linux-amd64 $(BOT_BINARY)-linux-amd64 \
 	   $(BINARY)-linux-arm64 $(INSTALL_BINARY)-linux-arm64 $(BOT_BINARY)-linux-arm64 \
-	   ultra-client-linux-amd64 ultra-client-linux-arm64 deploy/mobile-bootstrap.sh dist/
+	   ultra-client-linux-amd64 ultra-client-linux-arm64 deploy/mobile-bootstrap.sh scripts/ssh-direct-socket.py dist/
 	tar -czf dist/ultra-recovery.tar.gz -C deploy/recovery $$(cd deploy/recovery && find . -maxdepth 1 -type f \( -name "*.py" -o -name "*.service" -o -name "*.timer" -o -name "ssh_policy.json" \) ! -name "test_*" ! -name "vm_*" ! -name "test-*" -printf "%f\n" | sort)
 	(cd dist && sha256sum \
 	   $(BINARY)-linux-amd64 $(INSTALL_BINARY)-linux-amd64 $(BOT_BINARY)-linux-amd64 \
 	   $(BINARY)-linux-arm64 $(INSTALL_BINARY)-linux-arm64 $(BOT_BINARY)-linux-arm64 \
-	   ultra-client-linux-amd64 ultra-client-linux-arm64 ultra-recovery.tar.gz mobile-bootstrap.sh \
+	   ultra-client-linux-amd64 ultra-client-linux-arm64 ultra-recovery.tar.gz mobile-bootstrap.sh ssh-direct-socket.py \
 	   ultra-ansible.tar.gz ultra-ansible-runtime-linux-amd64.tar.gz ultra-ansible-runtime-linux-arm64.tar.gz > checksums.txt)
 	scripts/build-release-manifest.sh dist "$$(git describe --tags --always --dirty 2>/dev/null || true)"
 
@@ -167,7 +177,6 @@ test-ui:
 	python3 scripts/test-verify-miniapp.py
 	python3 scripts/test-ingress-ssh.py
 	python3 scripts/test-bridge-subscription.py
-	python3 scripts/test-reality-reserve.py
 	node --test scripts/test-happ-import.cjs scripts/test-cabinet.cjs scripts/test-miniapp-preview.cjs
 
 test-race:
@@ -175,14 +184,14 @@ test-race:
 
 .PHONY: build-client-release
 build-client-release:
-	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ultra-client-linux-amd64 ./cmd/ultra-client
-	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ultra-client-linux-arm64 ./cmd/ultra-client
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o ultra-client-linux-amd64 ./cmd/ultra-client
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o ultra-client-linux-arm64 ./cmd/ultra-client
 
 .PHONY: ansible-dist test-ansible test-ansible-exit test-replacement-ssh
 
 ansible-dist:
 	mkdir -p dist
-	tar --exclude=__pycache__ --exclude=\*.pyc -czf dist/ultra-ansible.tar.gz -C deploy/ansible ansible.cfg requirements.txt controller.py playbooks roles library callback_plugins module_utils
+	python3 scripts/build-ansible-bundle.py --output dist/ultra-ansible.tar.gz
 	python3 scripts/manual-deploy-runtime.py --architecture amd64 --output dist/ultra-ansible-runtime-linux-amd64.tar.gz
 	python3 scripts/manual-deploy-runtime.py --architecture arm64 --output dist/ultra-ansible-runtime-linux-arm64.tar.gz
 
@@ -213,6 +222,7 @@ test-ansible:
 	python3 scripts/test-ansible-adoption-tls.py
 	python3 scripts/test-ansible-forward.py
 	python3 scripts/test-ansible-exit-pin-rebind.py
+	python3 scripts/test-ansible-age.py
 	ANSIBLE_CONFIG="$(CURDIR)/deploy/ansible/ansible.cfg" ansible-lint --offline deploy/ansible/playbooks deploy/ansible/roles
 
 # Disposable container: real SSH/Ansible with a simulated service manager.
@@ -238,6 +248,7 @@ test-manual-deploy:
 # Offline operator/recovery scripts are explicitly gated; Docker checks stay separate.
 .PHONY: test-operator
 test-operator: test-manual-deploy
+	python3 scripts/test-benchmark-direct-ssh.py
 	python3 scripts/test-operator-inputs.py
 	python3 scripts/test-forward-broker-guard.py
 	python3 scripts/test-operator-db-dump.py

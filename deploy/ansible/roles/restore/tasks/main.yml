@@ -63,10 +63,14 @@
   when: ultra_restore_phase == 'prepare'
 - name: Prepare target dependencies
   ansible.builtin.apt:
-    name: [nginx, libnginx-mod-stream, certbot, dnsutils, age, openssh-client, curl, openssl, ca-certificates, iproute2]
+    name: [nginx, libnginx-mod-stream, certbot, dnsutils, openssh-client, curl, openssl, ca-certificates, iproute2]
     state: present
     update_cache: true
     cache_valid_time: 3600
+  when: ultra_restore_phase == 'prepare'
+- name: Prepare supported recovery encryption tools
+  ansible.builtin.include_role:
+    name: age
   when: ultra_restore_phase == 'prepare'
 - name: Ensure supported restored service accounts
   ansible.builtin.user:

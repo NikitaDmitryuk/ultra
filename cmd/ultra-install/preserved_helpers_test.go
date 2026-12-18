@@ -298,10 +298,9 @@ func TestManagedIPRuntimePreservesIdentityAndDetectsChanges(t *testing.T) {
 	r.Features.LogLevel = "info"
 	spec := config.Spec{
 		SchemaVersion: config.CurrentSpecSchemaVersion, Role: config.RoleExit,
-		VLESSPort: 9443, MimicPreset: "steamlike", TunnelTransport: config.TunnelTransportGRPC,
-		TunnelTLSProvision: config.TunnelTLSSelfSigned,
-		Exit:               config.ExitTunnelSpec{TunnelUUID: "11111111-1111-1111-1111-111111111111"},
-		ExitCertPaths:      config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
+		VLESSPort: 9443, TunnelTLSProvision: config.TunnelTLSSelfSigned,
+		Exit:          config.ExitTunnelSpec{TunnelUUID: "11111111-1111-1111-1111-111111111111"},
+		ExitCertPaths: config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
 	}
 	raw, _ := json.Marshal(spec)
 	if err := os.WriteFile(s.path(runtimeHostFiles[0]), raw, 0600); err != nil {
@@ -409,11 +408,11 @@ func TestRuntimeHostPrepareApplyRollbackExact(t *testing.T) {
 	if json.Unmarshal(raw, &spec) != nil {
 		t.Fatal("invalid candidate")
 	}
-	if spec.MimicPreset != "apijson" || spec.AntiCensor.DisableDOH || spec.AntiCensor.SplitHTTPMaxChunkKB != 0 {
+	if spec.AntiCensor.DisableDOH {
 		t.Fatal("desired settings/reset did not apply")
 	}
-	if !bytes.Contains(raw, []byte("unknown-fixture")) || spec.Reality.PrivateKey != "private-fixture" {
-		t.Fatal("unknown fields or credentials lost")
+	if !bytes.Contains(raw, []byte("unknown-fixture")) || spec.PrimaryXHTTP == nil || spec.PrimaryXHTTP.Path != "/connect" {
+		t.Fatal("unknown fields or configured XHTTP TLS ingress lost")
 	}
 	env, _ := os.ReadFile(s.path(runtimeHostFiles[1]))
 	if !bytes.Contains(env, []byte("ULTRA_RELAY_LOG_LEVEL=info")) || !bytes.Contains(env, []byte("secret-fixture")) {
@@ -511,13 +510,11 @@ func TestRuntimeHostRollbackRestoresAbsentEnvironment(t *testing.T) {
 	r.Role = config.RoleExit
 	r.Node = "primary"
 	spec := config.Spec{
-		SchemaVersion:   config.CurrentSpecSchemaVersion,
-		Role:            config.RoleExit,
-		VLESSPort:       9443,
-		MimicPreset:     "steamlike",
-		TunnelTransport: config.TunnelTransportGRPC,
-		Exit:            config.ExitTunnelSpec{TunnelUUID: "11111111-1111-1111-1111-111111111111"},
-		ExitCertPaths:   config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
+		SchemaVersion: config.CurrentSpecSchemaVersion,
+		Role:          config.RoleExit,
+		VLESSPort:     9443,
+		Exit:          config.ExitTunnelSpec{TunnelUUID: "11111111-1111-1111-1111-111111111111"},
+		ExitCertPaths: config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
 	}
 	raw, _ := json.Marshal(spec)
 	if err := os.WriteFile(s.path(runtimeHostFiles[0]), raw, 0640); err != nil {
@@ -528,7 +525,7 @@ func TestRuntimeHostRollbackRestoresAbsentEnvironment(t *testing.T) {
 	}
 	desired, _ := runtimeHostDesiredIdentity(r)
 	installed, _ := runtimeHostInstalledIdentity(raw)
-	raw, _ = json.Marshal(runtimeHostAttestation{desired, installed})
+	raw, _ = json.Marshal(runtimeHostAttestation{DesiredIdentity: desired, RuntimeIdentity: installed})
 	if err := os.WriteFile(s.path(runtimeHostIdentityFile), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -572,13 +569,11 @@ func TestRuntimeHostFirstExitWithPinnedCallerProof(t *testing.T) {
 	r.Role = config.RoleExit
 	r.Node = "primary"
 	spec := config.Spec{
-		SchemaVersion:   config.CurrentSpecSchemaVersion,
-		Role:            config.RoleExit,
-		VLESSPort:       9443,
-		MimicPreset:     "steamlike",
-		TunnelTransport: config.TunnelTransportGRPC,
-		Exit:            config.ExitTunnelSpec{TunnelUUID: "11111111-1111-1111-1111-111111111111"},
-		ExitCertPaths:   config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
+		SchemaVersion: config.CurrentSpecSchemaVersion,
+		Role:          config.RoleExit,
+		VLESSPort:     9443,
+		Exit:          config.ExitTunnelSpec{TunnelUUID: "11111111-1111-1111-1111-111111111111"},
+		ExitCertPaths: config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
 	}
 	raw, _ := json.Marshal(spec)
 	if err := os.WriteFile(s.path(runtimeHostFiles[0]), raw, 0640); err != nil {
@@ -710,7 +705,7 @@ func TestRuntimeTransitionNativeExactBindingApplyAndRollback(t *testing.T) {
 		name   string
 		update func(*runtimeHostRequest)
 	}{
-		{"tunnel", func(r *runtimeHostRequest) { r.Features.Transport = "splithttp"; r.Features.SplitHTTPPath = "/changed" }},
+		{"tunnel", func(r *runtimeHostRequest) { r.Features.SplitHTTPPath = "/changed" }},
 		{"listener", func(r *runtimeHostRequest) { r.Bridge.VLESSPort = 7444; r.Bridge.AdminListen = "127.0.0.1:8444" }},
 		{"tls-policy", func(r *runtimeHostRequest) { r.Features.GenerateExitTLS = true }},
 	} {

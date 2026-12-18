@@ -10,7 +10,7 @@ func exitPingPlan(t *testing.T, values map[string]string) *InstallPlan {
 	t.Helper()
 	base := canonicalFixture()
 	base["REUSE_BRIDGE_SPEC"] = "false"
-	base["REALITY_DEST"] = "example.com:443"
+
 	for key, value := range values {
 		base[key] = value
 	}

@@ -2,12 +2,13 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/installplan"
@@ -18,6 +19,7 @@ func runManualUpdateInventory(args []string, out io.Writer) error {
 	flags.SetOutput(out)
 	config := flags.String("config", "install.config", "canonical operator configuration")
 	release := flags.String("release", "", "optional local manual-update release.json for schema admission")
+	schemaAudit := flags.Bool("schema-audit", false, "inspect active relay spec schema without printing values")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -38,30 +40,45 @@ func runManualUpdateInventory(args []string, out io.Writer) error {
 		plan.Automation == nil || plan.Automation.KnownHostsFile == "" {
 		return errors.New("dedicated PostgreSQL primary and pinned SSH hosts are required")
 	}
+	var releaseMetadata *manualUpdateRelease
+	if *release != "" {
+		if filepath.Base(*release) != "release.json" {
+			return errors.New("--release must name a manual-update release.json")
+		}
+		metadata, err := readManualUpdateRelease(filepath.Dir(*release))
+		if err != nil {
+			return err
+		}
+		releaseMetadata = &metadata
+	}
+	if err := admitManualUpdateInventorySSH(plan, os.Executable, releaseMetadata); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	observed, err := observeReplacementPrimary(ctx, plan)
 	if err != nil {
 		return err
 	}
-	if *release != "" {
-		raw, err := os.ReadFile(*release)
-		if err != nil {
-			return err
-		}
-		var metadata struct {
-			SchemaMax int `json:"database_schema_max"`
-		}
-		if err := json.Unmarshal(raw, &metadata); err != nil {
-			return err
-		}
-		if err := validateUnchangedDatabaseSchema(observed, metadata.SchemaMax); err != nil {
+	if releaseMetadata != nil {
+		if err := validateUnchangedDatabaseSchema(observed, releaseMetadata.SchemaMax); err != nil {
 			return err
 		}
 	}
 	nodes, err := manualUpdateExitInventory(plan, observed)
 	if err != nil {
 		return err
+	}
+	var audit []manualUpdateSchemaAudit
+	if *schemaAudit {
+		hosts, err := manualUpdateHosts(plan, nodes)
+		if err != nil {
+			return err
+		}
+		audit, err = readManualUpdateSchemaAudit(ctx, plan, hosts)
+		if err != nil {
+			return err
+		}
 	}
 	var retained int
 	for _, node := range nodes {
@@ -71,7 +88,34 @@ func runManualUpdateInventory(args []string, out io.Writer) error {
 	}
 	_, err = fmt.Fprintf(out, "bridge=1 bot=%t enabled_exits=%d static_exits=%d managed_exits=%d\n",
 		plan.Bot.Enabled, len(nodes), len(nodes)-retained, retained)
+	for i, item := range audit {
+		if err != nil {
+			break
+		}
+		name := "bridge"
+		if item.Role == "exit" {
+			name = fmt.Sprintf("exit-%d", i+1)
+		}
+		_, err = fmt.Fprintf(out,
+			"schema_audit node=%s schema=%d tunnel=%s rejected=%s identity_fields=%s\n",
+			name, item.SchemaVersion, item.TunnelCategory,
+			strings.Join(item.RetiredFields, ","), strings.Join(item.IdentityFields, ","))
+	}
 	return err
+}
+
+func admitManualUpdateInventorySSH(
+	plan *installplan.InstallPlan,
+	executable func() (string, error),
+	release *manualUpdateRelease,
+) error {
+	if plan.SSH.ManualUpdateDirectInterface == "" && plan.SSH.ManualUpdateDirectSource == "" {
+		return nil
+	}
+	if release == nil {
+		return errors.New("direct SSH inventory requires --release with a helper checksum")
+	}
+	return admitManualUpdateDirectSSH(plan, executable, release.SSHDirectHelperSHA256)
 }
 
 func manualUpdateExitInventory(plan *installplan.InstallPlan, observed replacementPrimary) ([]replacementPingRoute, error) {

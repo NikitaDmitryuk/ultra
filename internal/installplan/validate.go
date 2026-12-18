@@ -108,14 +108,6 @@ func validatePlanRoles(p *InstallPlan) error {
 	if strings.TrimSpace(p.Bridge.AdminListen) == "" {
 		p.Bridge.AdminListen = "127.0.0.1:8443"
 	}
-	if !p.Bridge.ReuseSpec {
-		if strings.TrimSpace(p.Bridge.RealityDest) == "" {
-			return errors.New("bridge.reality_dest is required unless bridge.reuse_spec=true")
-		}
-		if _, _, err := net.SplitHostPort(p.Bridge.RealityDest); err != nil {
-			return errors.New("bridge.reality_dest must be host:port")
-		}
-	}
 	if len(p.Exits) == 0 {
 		return errors.New("at least one exit node is required")
 	}
@@ -177,25 +169,12 @@ func validatePlanRoles(p *InstallPlan) error {
 			domain == p.Bot.Domain {
 			return errors.New("MAIN_EXIT_DOMAIN must be a distinct single label in DNS_ZONE")
 		}
-		p.Features.Preset = "standard"
-		p.Features.Transport = string(config.TunnelTransportSplitHTTP)
+
 		p.Features.GenerateExitTLS = false
 		p.Features.SplitHTTPHost = domain
 		if p.Features.SplitHTTPPath == "" {
 			p.Features.SplitHTTPPath = "/ultra-xhttp"
 		}
-	}
-	if strings.TrimSpace(p.Features.Preset) == "" || p.Features.Preset == "plusgaming" {
-		p.Features.Preset = "apijson"
-	}
-	if p.Features.Preset != "apijson" && p.Features.Preset != "steamlike" && p.Features.Preset != "standard" {
-		return errors.New("features.preset is unsupported")
-	}
-	if strings.TrimSpace(p.Features.Transport) == "" {
-		p.Features.Transport = string(config.TunnelTransportSplitHTTP)
-	}
-	if p.Features.Transport != string(config.TunnelTransportSplitHTTP) && p.Features.Transport != string(config.TunnelTransportGRPC) {
-		return errors.New("features.transport must be splithttp or grpc")
 	}
 	if p.Features.RoutingMode != "" && p.Features.RoutingMode != config.RoutingModeBlocklist &&
 		p.Features.RoutingMode != config.RoutingModeRUDirect {
@@ -209,9 +188,6 @@ func validatePlanRoles(p *InstallPlan) error {
 	}
 	if p.Features.WARPPort == 0 {
 		p.Features.WARPPort = 40000
-	}
-	if p.Features.VLESSFlow == "" {
-		p.Features.VLESSFlow = config.DefaultVLESSFlow
 	}
 	if p.Bot.Enabled {
 		if strings.TrimSpace(p.Bot.Domain) == "" {

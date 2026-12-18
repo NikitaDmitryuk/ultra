@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db"
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
 func TestGroupMemberAdmission(t *testing.T) {
@@ -140,11 +139,11 @@ func TestStartMemberOpensCabinetWithoutConsumingAdminInvite(t *testing.T) {
 	repo := &startMemberRepo{}
 	sender := &fakeMsgSender{}
 	b := &Bot{adminRepo: repo, msgSender: sender, miniAppURL: "https://access.example.net"}
-	msg := &tgbotapi.Message{
-		From:     &tgbotapi.User{ID: 42},
-		Chat:     &tgbotapi.Chat{ID: 42, Type: "private"},
+	msg := &telegramMessage{
+		From:     &telegramUser{ID: 42},
+		Chat:     &telegramChat{ID: 42, Type: "private"},
 		Text:     "/start member",
-		Entities: []tgbotapi.MessageEntity{{Type: "bot_command", Offset: 0, Length: 6}},
+		Entities: []telegramMessageEntity{{Type: "bot_command", Offset: 0, Length: 6}},
 	}
 	b.handleStart(context.Background(), msg)
 	if repo.consumed != 0 || sender.calls != 1 {

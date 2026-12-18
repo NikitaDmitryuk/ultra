@@ -38,12 +38,7 @@ func countedDB(t *testing.T, d *DB) (*DB, *statementCounter) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	orm, adapter, err := newORM(pool)
-	if err != nil {
-		pool.Close()
-		t.Fatal(err)
-	}
-	shared := &DB{Pool: pool, Queries: sqlc.New(pool), orm: orm, ormSQL: adapter}
+	shared := &DB{Pool: pool, Queries: sqlc.New(pool)}
 	t.Cleanup(shared.Close)
 	return shared, counter
 }

@@ -17,7 +17,6 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
@@ -25,12 +24,6 @@ import (
 
 // Keep client credentials and the client core unchanged across real bridge reloads.
 func TestAutoFailoverWithFixedLocationLocalTransfer(t *testing.T) {
-	for _, transport := range []TunnelTransport{TunnelTransportGRPC, TunnelTransportSplitHTTP} {
-		t.Run(string(transport), func(t *testing.T) { testAutoFailoverTransport(t, transport) })
-	}
-}
-
-func testAutoFailoverTransport(t *testing.T, transport TunnelTransport) {
 	cert, key := testCertificate(t)
 	raw, err := os.ReadFile(cert)
 	if err != nil {
@@ -38,10 +31,6 @@ func testAutoFailoverTransport(t *testing.T, transport TunnelTransport) {
 	}
 	block, _ := pem.Decode(raw)
 	pin := sha256.Sum256(block.Bytes)
-	strategy, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
 	spec := &Spec{
 		Role:               RoleBridge,
 		ListenAddress:      "127.0.0.1",
@@ -49,12 +38,12 @@ func testAutoFailoverTransport(t *testing.T, transport TunnelTransport) {
 		VLESSPort:          freePort(t),
 		DevMode:            true,
 		SplitRouting:       BoolPtr(false),
-		TunnelTransport:    transport,
 		TunnelTLSProvision: TunnelTLSSelfSigned,
 		SplithttpPath:      "/failover",
 		SplithttpHost:      "example.com",
 		SplitHTTPTLS:       SplitHTTPTLSSpec{ServerName: "example.com"},
 	}
+
 	nodes := []exits.Node{
 		{
 			ID:                   "primary",
@@ -109,7 +98,7 @@ func testAutoFailoverTransport(t *testing.T, transport TunnelTransport) {
 		exitSpec.Exit = ExitTunnelSpec{TunnelUUID: n.TunnelUUID}
 		exitSpec.ExitCertPaths.CertFile = cert
 		exitSpec.ExitCertPaths.KeyFile = key
-		data, e := BuildExitXRayJSON(&exitSpec, strategy, "error")
+		data, e := BuildExitXRayJSON(&exitSpec, "error")
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -153,7 +142,7 @@ func testAutoFailoverTransport(t *testing.T, transport TunnelTransport) {
 		for i := range users {
 			users[i].EffectiveExitID = users[i].SelectExit(nodes, selector.ActiveID(), selector.HealthSnapshot())
 		}
-		data, e := BuildBridgeXRayJSON(spec, users, nodes, selector.ActiveID(), strategy, "error")
+		data, e := BuildBridgeXRayJSON(spec, users, nodes, selector.ActiveID(), "error")
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -230,9 +219,6 @@ func testAutoFailoverTransport(t *testing.T, transport TunnelTransport) {
 	defer func() { _ = stream.Body.Close() }()
 	checkStream := func() {
 		t.Helper()
-		if transport == TunnelTransportGRPC {
-			return // The pinned gRPC reconnect lifecycle still requires a full reload.
-		}
 		select {
 		case streamGates[1] <- struct{}{}:
 		case <-time.After(time.Second):
@@ -265,7 +251,7 @@ func testAutoFailoverTransport(t *testing.T, transport TunnelTransport) {
 		t.Fatal(err)
 	}
 	// Observe actual tunnel recovery instead of assuming every probe succeeded.
-	// XHTTP preserves live outbounds; gRPC keeps its full reload lifecycle.
+	// XHTTP preserves live outbounds while the exit recovers.
 	recoveryDeadline := time.Now().Add(8 * time.Second)
 	for {
 		selector.ProbeAndSelect(context.Background(), nodes)
@@ -288,11 +274,7 @@ func testAutoFailoverTransport(t *testing.T, transport TunnelTransport) {
 	check(clients[0], 'a')
 	check(clients[1], 'a')
 	checkStream()
-	if transport == TunnelTransportGRPC {
-		if bridge.Status().Count != 3 || bridge.Status().RoutingCount != 0 {
-			t.Fatal("gRPC health changes must retain full reload", bridge.Status())
-		}
-	} else if bridge.Status().RoutingCount != 2 {
+	if bridge.Status().RoutingCount != 2 {
 		t.Fatal("expected failover and failback rule replacements", bridge.Status())
 	}
 	_ = stream.Body.Close()
