@@ -23,7 +23,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db"
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
 func TestConstructionDoesNotContactTelegram(t *testing.T) {
@@ -75,15 +74,15 @@ func TestFailedDeliveryIsNotAcknowledged(t *testing.T) {
 	}
 }
 func TestRetryAfterAndTerminalDelivery(t *testing.T) {
-	after, terminal := telegramFailure(tgbotapi.Error{Code: 429, ResponseParameters: tgbotapi.ResponseParameters{RetryAfter: 73}})
+	after, terminal := telegramFailure(telegramAPIError{Code: 429, ResponseParameters: telegramResponseParameters{RetryAfter: 73}})
 	if terminal || retryDelay(0, after) != 73*time.Second {
 		t.Fatal("retry_after ignored")
 	}
-	_, terminal = telegramFailure(tgbotapi.Error{Code: 403})
+	_, terminal = telegramFailure(telegramAPIError{Code: 403})
 	if !terminal {
 		t.Fatal("permanent recipient failure not terminal")
 	}
-	_, terminal = telegramFailure(tgbotapi.Error{Code: 401})
+	_, terminal = telegramFailure(telegramAPIError{Code: 401})
 	if terminal {
 		t.Fatal("bot credential failure discarded queued message")
 	}
@@ -340,14 +339,14 @@ func TestInvalidBulkResponseRetainsOriginalCacheLease(t *testing.T) {
 }
 
 func TestTelegramFailurePreservesValueAndPointerErrors(t *testing.T) {
-	for _, err := range []error{tgbotapi.Error{Code: 429, ResponseParameters: tgbotapi.ResponseParameters{RetryAfter: 73}}, &tgbotapi.Error{Code: 429, ResponseParameters: tgbotapi.ResponseParameters{RetryAfter: 73}}, fmt.Errorf("send: %w", error(&tgbotapi.Error{Code: 429, ResponseParameters: tgbotapi.ResponseParameters{RetryAfter: 73}}))} {
+	for _, err := range []error{telegramAPIError{Code: 429, ResponseParameters: telegramResponseParameters{RetryAfter: 73}}, &telegramAPIError{Code: 429, ResponseParameters: telegramResponseParameters{RetryAfter: 73}}, fmt.Errorf("send: %w", error(&telegramAPIError{Code: 429, ResponseParameters: telegramResponseParameters{RetryAfter: 73}}))} {
 		after, terminal := telegramFailure(err)
 		if after != 73 || terminal {
 			t.Fatalf("rate limit lost for %T: %d %v", err, after, terminal)
 		}
 	}
 	for _, code := range []int{400, 401, 403} {
-		for _, err := range []error{tgbotapi.Error{Code: code}, &tgbotapi.Error{Code: code}} {
+		for _, err := range []error{telegramAPIError{Code: code}, &telegramAPIError{Code: code}} {
 			_, terminal := telegramFailure(err)
 			if terminal != (code != 401) {
 				t.Fatalf("wrong terminal decision %d %T: %v", code, err, terminal)
@@ -415,8 +414,8 @@ func TestProductionOutboxSendIsBoundedAndUsesRetryAfter(t *testing.T) {
 			Header:     make(http.Header),
 		}, nil
 	})}
-	api := &tgbotapi.BotAPI{Token: "synthetic", Client: client}
-	b := &Bot{api: api, botToken: "synthetic", msgSender: api, alertsTele: repo}
+	api := client
+	b := &Bot{api: api, botToken: "synthetic", alertsTele: repo}
 	started := time.Now()
 	b.flushOutboxOnce(context.Background())
 	if requests != 1 || repo.claims != 1 || repo.retries != 1 || repo.completes != 0 || repo.attempt != 3 || repo.terminal {
@@ -428,7 +427,7 @@ func TestProductionOutboxSendIsBoundedAndUsesRetryAfter(t *testing.T) {
 }
 func TestClaimedOutboxPointerFailureDoesNotAcknowledge(t *testing.T) {
 	repo := &reliabilityClaims{fakeAlertsTele: &fakeAlertsTele{}}
-	sender := &fakeMsgSender{err: &tgbotapi.Error{Code: 403}}
+	sender := &fakeMsgSender{err: &telegramAPIError{Code: 403}}
 	b := &Bot{alertsTele: repo, msgSender: sender}
 	b.flushOutboxOnce(context.Background())
 	if repo.retries != 1 || !repo.terminal || repo.completes != 0 || repo.attempt != 3 {
@@ -581,10 +580,10 @@ func TestFormerAdminMemberNotificationIsCanceledNotMarkedSent(t *testing.T) {
 		t.Fatal(err)
 	}
 	sends := 0
-	api := &tgbotapi.BotAPI{Client: &http.Client{Transport: reliabilityRoundTrip(func(*http.Request) (*http.Response, error) {
+	api := &http.Client{Transport: reliabilityRoundTrip(func(*http.Request) (*http.Response, error) {
 		sends++
 		return nil, errors.New("unexpected send to former administrator")
-	})}}
+	})}
 	b := &Bot{api: api, botToken: "synthetic", adminRepo: db.NewBotAdminRepo(database), teleRepo: db.NewTelegramRepo(database)}
 	b.flushMemberNotificationsOnce(ctx)
 	var sentAt *time.Time
@@ -619,7 +618,7 @@ func TestAdminLookupOutageIsExplicitAndCannotMutateRelay(t *testing.T) {
 			defer relay.Close()
 			messages := []map[string]any{}
 			methods := []string{}
-			api := &tgbotapi.BotAPI{Client: &http.Client{Transport: reliabilityRoundTrip(func(r *http.Request) (*http.Response, error) {
+			api := &http.Client{Transport: reliabilityRoundTrip(func(r *http.Request) (*http.Response, error) {
 				var body map[string]any
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					t.Error(err)
@@ -631,9 +630,9 @@ func TestAdminLookupOutageIsExplicitAndCannotMutateRelay(t *testing.T) {
 					Body:       io.NopCloser(strings.NewReader(`{"ok":true,"result":true}`)),
 					Header:     make(http.Header),
 				}, nil
-			})}}
+			})}
 			b := &Bot{api: api, botToken: "synthetic", adminRepo: &reliabilityUnavailableAdmin{}, adminAPIURL: relay.URL}
-			msg := &tgbotapi.Message{From: &tgbotapi.User{ID: 42}, Chat: &tgbotapi.Chat{ID: 42, Type: "private"}, Text: "/invitevpn 123"}
+			msg := &telegramMessage{From: &telegramUser{ID: 42}, Chat: &telegramChat{ID: 42, Type: "private"}, Text: "/invitevpn 123"}
 			switch scenario {
 			case "invite":
 				b.inviteVPNCommand(context.Background(), msg)
@@ -642,7 +641,7 @@ func TestAdminLookupOutageIsExplicitAndCannotMutateRelay(t *testing.T) {
 			case "callback":
 				b.handleMemberCallback(
 					context.Background(),
-					&tgbotapi.CallbackQuery{ID: "callback", From: msg.From, Message: msg, Data: "vpn_disable:123"},
+					&telegramCallbackQuery{ID: "callback", From: msg.From, Message: msg, Data: "vpn_disable:123"},
 				)
 			}
 			if relayCalls != 0 || len(messages) != 1 {

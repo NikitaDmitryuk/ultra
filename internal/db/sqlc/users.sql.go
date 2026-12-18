@@ -78,7 +78,7 @@ const getUser = `-- name: GetUser :one
 SELECT uuid, name, kind, is_active, disabled_at,
   socks_username, socks_password, socks_port,
   leak_policy, leak_max_concurrent_ips, leak_max_unique_ips_24h,
-  preferred_exit_id, account_id
+  preferred_exit_id, account_id, enrollment_source
 FROM users WHERE uuid=$1
 `
 
@@ -96,6 +96,7 @@ type GetUserRow struct {
 	LeakMaxUniqueIps24h  pgtype.Int4        `json:"leak_max_unique_ips_24h"`
 	PreferredExitID      pgtype.UUID        `json:"preferred_exit_id"`
 	AccountID            pgtype.UUID        `json:"account_id"`
+	EnrollmentSource     pgtype.Text        `json:"enrollment_source"`
 }
 
 func (q *Queries) GetUser(ctx context.Context, uuid pgtype.UUID) (GetUserRow, error) {
@@ -115,8 +116,20 @@ func (q *Queries) GetUser(ctx context.Context, uuid pgtype.UUID) (GetUserRow, er
 		&i.LeakMaxUniqueIps24h,
 		&i.PreferredExitID,
 		&i.AccountID,
+		&i.EnrollmentSource,
 	)
 	return i, err
+}
+
+const getUserEnrollmentSource = `-- name: GetUserEnrollmentSource :one
+SELECT enrollment_source FROM users WHERE uuid=$1
+`
+
+func (q *Queries) GetUserEnrollmentSource(ctx context.Context, uuid pgtype.UUID) (pgtype.Text, error) {
+	row := q.db.QueryRow(ctx, getUserEnrollmentSource, uuid)
+	var enrollment_source pgtype.Text
+	err := row.Scan(&enrollment_source)
+	return enrollment_source, err
 }
 
 const insertVlessUser = `-- name: InsertVlessUser :exec
@@ -137,7 +150,7 @@ const listActiveUsers = `-- name: ListActiveUsers :many
 SELECT uuid, name, kind, is_active, disabled_at,
   socks_username, socks_password, socks_port,
   leak_policy, leak_max_concurrent_ips, leak_max_unique_ips_24h,
-  preferred_exit_id, account_id
+  preferred_exit_id, account_id, enrollment_source
 FROM users WHERE is_active=true ORDER BY created_at
 `
 
@@ -155,6 +168,7 @@ type ListActiveUsersRow struct {
 	LeakMaxUniqueIps24h  pgtype.Int4        `json:"leak_max_unique_ips_24h"`
 	PreferredExitID      pgtype.UUID        `json:"preferred_exit_id"`
 	AccountID            pgtype.UUID        `json:"account_id"`
+	EnrollmentSource     pgtype.Text        `json:"enrollment_source"`
 }
 
 func (q *Queries) ListActiveUsers(ctx context.Context) ([]ListActiveUsersRow, error) {
@@ -180,6 +194,7 @@ func (q *Queries) ListActiveUsers(ctx context.Context) ([]ListActiveUsersRow, er
 			&i.LeakMaxUniqueIps24h,
 			&i.PreferredExitID,
 			&i.AccountID,
+			&i.EnrollmentSource,
 		); err != nil {
 			return nil, err
 		}
@@ -195,7 +210,7 @@ const listAllUsers = `-- name: ListAllUsers :many
 SELECT uuid, name, kind, is_active, disabled_at,
   socks_username, socks_password, socks_port,
   leak_policy, leak_max_concurrent_ips, leak_max_unique_ips_24h,
-  preferred_exit_id, account_id
+  preferred_exit_id, account_id, enrollment_source
 FROM users ORDER BY created_at
 `
 
@@ -213,6 +228,7 @@ type ListAllUsersRow struct {
 	LeakMaxUniqueIps24h  pgtype.Int4        `json:"leak_max_unique_ips_24h"`
 	PreferredExitID      pgtype.UUID        `json:"preferred_exit_id"`
 	AccountID            pgtype.UUID        `json:"account_id"`
+	EnrollmentSource     pgtype.Text        `json:"enrollment_source"`
 }
 
 func (q *Queries) ListAllUsers(ctx context.Context) ([]ListAllUsersRow, error) {
@@ -238,6 +254,7 @@ func (q *Queries) ListAllUsers(ctx context.Context) ([]ListAllUsersRow, error) {
 			&i.LeakMaxUniqueIps24h,
 			&i.PreferredExitID,
 			&i.AccountID,
+			&i.EnrollmentSource,
 		); err != nil {
 			return nil, err
 		}
@@ -352,7 +369,7 @@ UPDATE users SET name=$1 WHERE uuid=$2
 RETURNING uuid, name, kind, is_active, disabled_at,
   socks_username, socks_password, socks_port,
   leak_policy, leak_max_concurrent_ips, leak_max_unique_ips_24h,
-  preferred_exit_id, account_id
+  preferred_exit_id, account_id, enrollment_source
 `
 
 type RenameUserParams struct {
@@ -374,6 +391,7 @@ type RenameUserRow struct {
 	LeakMaxUniqueIps24h  pgtype.Int4        `json:"leak_max_unique_ips_24h"`
 	PreferredExitID      pgtype.UUID        `json:"preferred_exit_id"`
 	AccountID            pgtype.UUID        `json:"account_id"`
+	EnrollmentSource     pgtype.Text        `json:"enrollment_source"`
 }
 
 func (q *Queries) RenameUser(ctx context.Context, arg RenameUserParams) (RenameUserRow, error) {
@@ -393,6 +411,7 @@ func (q *Queries) RenameUser(ctx context.Context, arg RenameUserParams) (RenameU
 		&i.LeakMaxUniqueIps24h,
 		&i.PreferredExitID,
 		&i.AccountID,
+		&i.EnrollmentSource,
 	)
 	return i, err
 }
@@ -402,7 +421,7 @@ UPDATE users SET preferred_exit_id=$2 WHERE uuid=$1 AND is_active=true
 RETURNING uuid, name, kind, is_active, disabled_at,
   socks_username, socks_password, socks_port,
   leak_policy, leak_max_concurrent_ips, leak_max_unique_ips_24h,
-  preferred_exit_id, account_id
+  preferred_exit_id, account_id, enrollment_source
 `
 
 type SetUserPreferredExitParams struct {
@@ -424,6 +443,7 @@ type SetUserPreferredExitRow struct {
 	LeakMaxUniqueIps24h  pgtype.Int4        `json:"leak_max_unique_ips_24h"`
 	PreferredExitID      pgtype.UUID        `json:"preferred_exit_id"`
 	AccountID            pgtype.UUID        `json:"account_id"`
+	EnrollmentSource     pgtype.Text        `json:"enrollment_source"`
 }
 
 func (q *Queries) SetUserPreferredExit(ctx context.Context, arg SetUserPreferredExitParams) (SetUserPreferredExitRow, error) {
@@ -443,6 +463,7 @@ func (q *Queries) SetUserPreferredExit(ctx context.Context, arg SetUserPreferred
 		&i.LeakMaxUniqueIps24h,
 		&i.PreferredExitID,
 		&i.AccountID,
+		&i.EnrollmentSource,
 	)
 	return i, err
 }

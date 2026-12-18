@@ -1,27 +1,20 @@
 package config
 
 import (
-	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"strings"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 )
 
-// SubscriptionBridge contains only public connection parameters, never server keys. Security defaults to REALITY for existing descriptors.
+// SubscriptionBridge contains only public XHTTP/TLS connection parameters.
 // This static publication list is also usable for client acceptance before clustering.
 type SubscriptionBridge struct {
-	ID          string `json:"id"`
-	Host        string `json:"host"`
-	Port        int    `json:"port"`
-	Transport   string `json:"transport,omitempty"`
-	Security    string `json:"security,omitempty"`
-	PublicKey   string `json:"public_key"`
-	ServerName  string `json:"server_name"`
-	ShortID     string `json:"short_id,omitempty"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	Path        string `json:"path,omitempty"`
+	ID         string `json:"id"`
+	Host       string `json:"host"`
+	Port       int    `json:"port"`
+	ServerName string `json:"server_name"`
+	Path       string `json:"path,omitempty"`
 }
 
 func validateSubscriptionBridges(bridges []SubscriptionBridge) error {
@@ -34,27 +27,8 @@ func validateSubscriptionBridges(bridges []SubscriptionBridge) error {
 			strings.ContainsAny(b.ServerName, "/@?# \t\r\n") {
 			return fmt.Errorf("invalid or duplicate subscription bridge %q", b.ID)
 		}
-		if b.Transport != "" && b.Transport != "tcp" && b.Transport != "xhttp" {
-			return fmt.Errorf("invalid subscription transport for %q", b.ID)
-		}
-		if b.Security == "tls" {
-			if b.Transport != "xhttp" || b.PublicKey != "" || b.ShortID != "" || b.Path == "" || !strings.HasPrefix(b.Path, "/") ||
-				strings.ContainsAny(b.Path, "?# \t\r\n") {
-				return fmt.Errorf("invalid TLS subscription endpoint %q", b.ID)
-			}
-			ids[b.ID] = true
-			continue
-		}
-		if b.Security != "" && b.Security != "reality" {
-			return fmt.Errorf("unknown subscription security for %q", b.ID)
-		}
-		key, err := base64.RawURLEncoding.DecodeString(b.PublicKey)
-		if err != nil || len(key) != 32 {
-			return fmt.Errorf("invalid subscription public key for %q", b.ID)
-		}
-		shortID, err := hex.DecodeString(b.ShortID)
-		if err != nil || len(shortID) > 8 {
-			return fmt.Errorf("invalid subscription short ID for %q", b.ID)
+		if b.Path == "" || !strings.HasPrefix(b.Path, "/") || strings.ContainsAny(b.Path, "?# \t\r\n") {
+			return fmt.Errorf("invalid TLS subscription endpoint %q", b.ID)
 		}
 		ids[b.ID] = true
 	}
@@ -72,9 +46,6 @@ func BuildHappProfile(spec *Spec, user auth.User, name string) (map[string]any, 
 	}
 	outbounds := []any{map[string]any{"tag": "block", "protocol": "blackhole"}}
 	add := func(s *Spec, tag string) error {
-		if !s.PrimaryXHTTPIsPublished() && !s.DevMode && len(s.Reality.ServerNames) == 0 {
-			return fmt.Errorf("subscription: REALITY server name is required")
-		}
 		export, err := BuildSubscriptionExport(s, user, "")
 		if err != nil {
 			return err
@@ -92,34 +63,15 @@ func BuildHappProfile(spec *Spec, user auth.User, name string) (map[string]any, 
 		child := *spec
 		child.PrimaryXHTTP = nil
 		child.PublicXHTTPTLS = nil
-		child.LegacyPublicEnabled = BoolPtr(true)
 		child.PublicEntries = nil
 		child.SubscriptionBridges = nil
 		child.PublicHost, child.VLESSPort = b.Host, b.Port
-		child.Reality = RealitySpec{
-			PublicKey:   b.PublicKey,
-			ServerNames: []string{b.ServerName},
-			ShortIDs:    []string{b.ShortID},
-			Fingerprint: b.Fingerprint,
-		}
 		child.AntiCensor = nil
 		child.SplithttpPath = b.Path
-		if b.Transport == "xhttp" {
-			child.AntiCensor = &AntiCensorSpec{PublicXHTTPPort: b.Port}
-		}
-		if b.Security == "tls" {
-			child.AntiCensor = nil
-			child.PrimaryXHTTP = &PrimaryXHTTPIngress{
-				Host:      b.Host,
-				Published: BoolPtr(true),
-				PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{
-					Port:        b.Port,
-					ServerName:  b.ServerName,
-					Path:        b.Path,
-					Fingerprint: b.Fingerprint,
-					Mode:        "stream-up",
-				},
-			}
+		child.PrimaryXHTTP = &PrimaryXHTTPIngress{
+			Host:               b.Host,
+			Published:          BoolPtr(true),
+			PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: b.Port, ServerName: b.ServerName, Path: b.Path},
 		}
 		if err := add(&child, "bridge-"+b.ID); err != nil {
 			return nil, err
@@ -173,18 +125,7 @@ func BuildHappFaultProfiles(spec *Spec, user auth.User) ([]map[string]any, error
 	if len(spec.SubscriptionBridges) != 2 {
 		return nil, fmt.Errorf("fault preview requires two endpoints")
 	}
-	primary, reserve := -1, -1
-	for i, b := range spec.SubscriptionBridges {
-		switch b.Security {
-		case "tls":
-			primary = i
-		case "reality", "":
-			reserve = i
-		}
-	}
-	if primary < 0 || reserve < 0 {
-		return nil, fmt.Errorf("fault preview requires TLS and REALITY")
-	}
+	primary, reserve := 0, 1
 	profiles := make([]map[string]any, 0, 4)
 	for _, test := range []struct {
 		name                     string

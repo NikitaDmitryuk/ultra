@@ -4,7 +4,7 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 )
 
-func resolveActiveExitTag(activeExitID string, w xrayWireResolved) string {
+func resolveActiveExitTag(activeExitID string, w xrayProfileSettings) string {
 	if activeExitID != "" {
 		return exits.OutboundTag(activeExitID)
 	}
@@ -14,7 +14,7 @@ func resolveActiveExitTag(activeExitID string, w xrayWireResolved) string {
 func buildBridgeExitOutbounds(
 	spec *Spec,
 	exitNodes []exits.Node,
-	w xrayWireResolved,
+	w xrayProfileSettings,
 	buildStream func(address, pinnedPeerCertSHA256 string) map[string]any,
 ) []any {
 	enabled := exits.FilterEnabled(exitNodes)
@@ -68,7 +68,7 @@ func bridgeExitVLESSOutbound(
 	tag, address string,
 	port int,
 	tunnelUUID string,
-	w xrayWireResolved,
+	w xrayProfileSettings,
 	outStream map[string]any,
 ) map[string]any {
 	return map[string]any{

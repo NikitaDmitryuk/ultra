@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/xtls/xray-core/core"
 )
 
@@ -19,8 +18,8 @@ func TestWARPDestinationBypassKeepsDefaultProxy(t *testing.T) {
 		ExitCertPaths: CertPaths{CertFile: cert, KeyFile: key},
 		AntiCensor:    &AntiCensorSpec{WARPProxy: true, WARPDirectDomains: []string{"control.example"}},
 	}
-	strat, _ := mimic.New("steamlike")
-	data, err := BuildExitXRayJSON(spec, strat, "none")
+
+	data, err := BuildExitXRayJSON(spec, "none")
 	if err != nil {
 		t.Fatal(err)
 	}

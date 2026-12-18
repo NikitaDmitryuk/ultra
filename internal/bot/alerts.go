@@ -7,8 +7,6 @@ import (
 	"log/slog"
 	"time"
 
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
-
 	"github.com/NikitaDmitryuk/ultra/internal/db"
 )
 
@@ -378,15 +376,10 @@ func (b *Bot) flushOutboxOnce(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			msg := tgbotapi.NewMessage(n.TelegramID, formatNotificationText(n))
-			var sendErr error
-			if sender, ok := b.msgSender.(*tgbotapi.BotAPI); ok && sender == b.api {
-				c, cancel := context.WithTimeout(ctx, 8*time.Second)
-				sendErr = b.telegramJSON(c, "sendMessage", map[string]any{"chat_id": n.TelegramID, "text": msg.Text}, nil)
-				cancel()
-			} else {
-				_, sendErr = b.msgSender.Send(msg)
-			}
+			msg := newTelegramMessage(n.TelegramID, formatNotificationText(n))
+			c, cancel := context.WithTimeout(ctx, 8*time.Second)
+			_, sendErr := b.sendMessage(c, msg)
+			cancel()
 			if sendErr != nil {
 				after, terminal := telegramFailure(sendErr)
 				if hasClaims {

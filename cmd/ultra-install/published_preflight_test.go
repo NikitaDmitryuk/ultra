@@ -33,7 +33,6 @@ func TestPublishedApplyPreflightProcess(t *testing.T) {
 		map[string]string{
 			"BRIDGE_IP":         "192.0.2.1",
 			"MAIN_EXIT_IP":      "192.0.2.2",
-			"REALITY_DEST":      "example.com:443",
 			"BRIDGE_SSH_KEY":    filepath.Join(dir, "identity"),
 			"MAIN_EXIT_SSH_KEY": filepath.Join(dir, "identity"),
 		},

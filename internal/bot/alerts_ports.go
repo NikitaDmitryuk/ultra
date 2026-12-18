@@ -3,8 +3,6 @@ package bot
 import (
 	"context"
 
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
-
 	"github.com/NikitaDmitryuk/ultra/internal/db"
 )
 
@@ -17,7 +15,7 @@ type alertsTeleRepo interface {
 	MarkNotificationSent(ctx context.Context, id int64) error
 }
 
-// messageSender is the subset of tgbotapi.BotAPI used for delivering queued alerts.
+// messageSender delivers application-owned Telegram messages with cancellation.
 type messageSender interface {
-	Send(c tgbotapi.Chattable) (tgbotapi.Message, error)
+	Send(context.Context, telegramSendMessage) (telegramMessage, error)
 }

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ func runManualUpdate(args []string, out io.Writer, apply bool) error {
 	flags.SetOutput(out)
 	config := flags.String("config", "install.config", "canonical operator configuration")
 	bundle := flags.String("bundle", "", "locally generated bundle directory")
+	migrateRetiredSpec := flags.Bool("migrate-retired-spec", false, "explicitly convert an already-XHTTP legacy spec while preserving rollback")
 	var confirmation string
 	if apply {
 		flags.StringVar(&confirmation, "confirm-revision", "", "exact release commit authorized for live activation")
@@ -60,6 +62,9 @@ func runManualUpdate(args []string, out io.Writer, apply bool) error {
 	if !plan.Database.Enabled || plan.Database.PrimaryHost == "" || !plan.Bot.Enabled ||
 		plan.Automation == nil || plan.Automation.KnownHostsFile == "" {
 		return errors.New("manual update requires a dedicated primary, an enabled bot and pinned SSH hosts")
+	}
+	if err = admitManualUpdateDirectSSH(plan, os.Executable, release.SSHDirectHelperSHA256); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
@@ -120,11 +125,10 @@ func runManualUpdate(args []string, out io.Writer, apply bool) error {
 			return fmt.Errorf("%s %d upload: %w", host.role, i+1, err)
 		}
 		path := "/var/lib/ultra-update/" + release.Commit
-		identity, err := json.Marshal(struct {
-			Role string `json:"role"`
-			UUID string `json:"uuid,omitempty"`
-			Port int    `json:"port,omitempty"`
-		}{role, host.route.TunnelUUID, host.route.Port})
+		identity, err := json.Marshal(manualUpdatePrepareIdentity{
+			Role: role, UUID: host.route.TunnelUUID, Port: host.route.Port,
+			MigrateRetiredSpec: *migrateRetiredSpec,
+		})
 		if err != nil {
 			return err
 		}
@@ -155,6 +159,13 @@ func runManualUpdate(args []string, out io.Writer, apply bool) error {
 		}
 	}
 	return nil
+}
+
+type manualUpdatePrepareIdentity struct {
+	Role               string `json:"role"`
+	UUID               string `json:"uuid,omitempty"`
+	Port               int    `json:"port,omitempty"`
+	MigrateRetiredSpec bool   `json:"migrate_retired_spec,omitempty"`
 }
 
 const manualUpdateDiskCheck = `import shutil,stat,sys

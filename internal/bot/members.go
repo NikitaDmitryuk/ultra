@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db"
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"golang.org/x/text/language"
 	"golang.org/x/text/language/display"
 )
@@ -73,33 +72,39 @@ func (b *Bot) telegramJSON(ctx context.Context, method string, input, output any
 	}
 	data, e := json.Marshal(input)
 	if e != nil {
-		return e
+		return errors.New("invalid telegram request")
+	}
+	if b.api == nil {
+		return errors.New("telegram unavailable")
 	}
 	req, e := http.NewRequestWithContext(ctx, "POST", "https://api.telegram.org/bot"+b.botToken+"/"+method, bytes.NewReader(data))
 	if e != nil {
 		return errors.New("telegram unavailable")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	response, e := b.api.Client.Do(req)
+	response, e := b.api.Do(req)
 	if e != nil {
 		return errors.New("telegram unavailable")
 	}
 	defer response.Body.Close() //nolint:errcheck
 	var envelope struct {
-		OK         bool                        `json:"ok"`
-		Code       int                         `json:"error_code"`
-		Parameters tgbotapi.ResponseParameters `json:"parameters"`
-		Result     json.RawMessage             `json:"result"`
+		OK         bool                       `json:"ok"`
+		Code       int                        `json:"error_code"`
+		Parameters telegramResponseParameters `json:"parameters"`
+		Result     json.RawMessage            `json:"result"`
 	}
-	if json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&envelope) != nil {
+	body, e := io.ReadAll(io.LimitReader(response.Body, (2<<20)+1))
+	if e != nil || len(body) > 2<<20 || json.Unmarshal(body, &envelope) != nil {
 		return errors.New("telegram unavailable")
 	}
 	if !envelope.OK {
-		return tgbotapi.Error{Code: envelope.Code, Message: "telegram request failed", ResponseParameters: envelope.Parameters}
+		return telegramAPIError{Code: envelope.Code, ResponseParameters: envelope.Parameters}
 	}
 	b.telegramLastSuccess.Store(time.Now().UnixNano())
 	if output != nil {
-		return json.Unmarshal(envelope.Result, output)
+		if json.Unmarshal(envelope.Result, output) != nil {
+			return errors.New("invalid telegram response")
+		}
 	}
 	return nil
 }
@@ -112,15 +117,15 @@ func allowedMember(status string, isMember bool) bool {
 	}
 	return false
 }
-func (b *Bot) handleMemberStart(ctx context.Context, msg *tgbotapi.Message, token string) {
+func (b *Bot) handleMemberStart(ctx context.Context, msg *telegramMessage, token string) {
 	if msg.Chat.Type != "private" || msg.From == nil {
 		return
 	}
 	if _, status, e := b.member(ctx, msg.From.ID); e == nil {
-		b.sendMemberButton(msg.Chat.ID)
+		b.sendMemberButton(ctx, msg.Chat.ID)
 		return
 	} else if status != 404 {
-		b.reply(msg.Chat.ID, "Сервис временно недоступен. Попробуйте ещё раз.")
+		b.reply(ctx, msg.Chat.ID, "Сервис временно недоступен. Попробуйте ещё раз.")
 		return
 	}
 	source := "invite"
@@ -131,7 +136,7 @@ func (b *Bot) handleMemberStart(ctx context.Context, msg *tgbotapi.Message, toke
 		proof = strings.TrimPrefix(token, "vpn_g_")
 		var group db.VPNGroup
 		if _, e := b.relayJSON(ctx, "GET", "/v1/enrollment/group", nil, &group); e != nil || !group.Enabled || group.Code != proof {
-			b.reply(msg.Chat.ID, "Регистрация по этой ссылке недоступна.")
+			b.reply(ctx, msg.Chat.ID, "Регистрация по этой ссылке недоступна.")
 			return
 		}
 		chatID = group.ChatID
@@ -142,11 +147,11 @@ func (b *Bot) handleMemberStart(ctx context.Context, msg *tgbotapi.Message, toke
 		c, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
 		if e := b.telegramJSON(c, "getChatMember", map[string]any{"chat_id": chatID, "user_id": msg.From.ID}, &member); e != nil {
-			b.reply(msg.Chat.ID, "Не удалось проверить участие в группе. Попробуйте ещё раз.")
+			b.reply(ctx, msg.Chat.ID, "Не удалось проверить участие в группе. Попробуйте ещё раз.")
 			return
 		}
 		if !allowedMember(member.Status, member.IsMember) {
-			b.reply(msg.Chat.ID, "Ссылка доступна только участникам разрешённой группы.")
+			b.reply(ctx, msg.Chat.ID, "Ссылка доступна только участникам разрешённой группы.")
 			return
 		}
 	}
@@ -159,26 +164,19 @@ func (b *Bot) handleMemberStart(ctx context.Context, msg *tgbotapi.Message, toke
 		&result,
 	)
 	if e != nil {
-		b.reply(msg.Chat.ID, "Приглашение недоступно или сервис временно не отвечает. Попробуйте ещё раз.")
+		b.reply(ctx, msg.Chat.ID, "Приглашение недоступно или сервис временно не отвечает. Попробуйте ещё раз.")
 		return
 	}
-	b.sendMemberButton(msg.Chat.ID)
+	b.sendMemberButton(ctx, msg.Chat.ID)
 }
-func (b *Bot) sendMemberButton(chatID int64) {
+func (b *Bot) sendMemberButton(ctx context.Context, chatID int64) {
 	if b.miniAppURL == "" {
-		b.reply(chatID, "Кабинет временно недоступен.")
+		b.reply(ctx, chatID, "Кабинет временно недоступен.")
 		return
 	}
-	msg := tgbotapi.NewMessage(chatID, "Ваш личный кабинет Ultra:")
+	msg := newTelegramMessage(chatID, "Ваш личный кабинет Ultra:")
 	msg.ReplyMarkup = webAppMarkup("Мой VPN", strings.TrimRight(b.miniAppURL, "/")+"/member")
-	sender := b.msgSender
-	if sender == nil && b.api != nil {
-		sender = b.api
-	}
-	if sender == nil {
-		return
-	}
-	if _, e := sender.Send(msg); e != nil {
+	if _, e := b.sendMessage(ctx, msg); e != nil {
 		b.log.Warn("member button delivery failed")
 	}
 }

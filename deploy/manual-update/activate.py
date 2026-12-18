@@ -2,6 +2,7 @@
 """Worker for a single prepared Ultra node, invoked by the deployment task."""
 
 import argparse
+import copy
 import fcntl
 import hashlib
 import json
@@ -144,6 +145,76 @@ def load_manifest(stage):
     return manifest
 
 
+def current_schema_candidate(installed):
+    """Explicitly retire old fields only for an unambiguous existing XHTTP fleet.
+
+    The installed document is left untouched; exact original bytes are saved by
+    prepare and restored together with the old binaries by the transaction.
+    """
+    if (not isinstance(installed, dict) or type(installed.get("schema_version")) is not int
+            or installed["schema_version"] != 1 or installed.get("role") not in ("bridge", "exit")):
+        raise UpdateError("spec conversion requires the known source schema")
+    if installed.get("tunnel_transport") not in ("splithttp", "xhttp"):
+        raise UpdateError("spec conversion requires an explicit existing XHTTP tunnel")
+    for key in ("splithttp_host", "splithttp_path"):
+        if not isinstance(installed.get(key), str) or not installed[key].strip():
+            raise UpdateError("spec conversion requires explicit tunnel endpoint identity")
+    tls = installed.get("splithttp_tls")
+    if not isinstance(tls, dict) or not isinstance(tls.get("server_name"), str) or not tls["server_name"].strip():
+        raise UpdateError("spec conversion requires explicit tunnel TLS identity")
+    if tls.get("omit_sni") or tls.get("sni_mode") not in (None, "", "send"):
+        raise UpdateError("spec conversion requires separately verified tunnel SNI policy")
+    if "alpn" in tls and (not isinstance(tls["alpn"], list) or "h2" not in tls["alpn"]):
+        raise UpdateError("spec conversion requires compatible tunnel ALPN")
+    if installed.get("xray_wire") or installed.get("tunnel_xmux"):
+        raise UpdateError("spec conversion requires separately verified wire overrides")
+    tunnel = installed.get("exit")
+    if not isinstance(tunnel, dict) or not tunnel.get("tunnel_uuid"):
+        raise UpdateError("spec conversion requires explicit tunnel identity")
+    if installed["role"] == "bridge":
+        primary = installed.get("primary_xhttp")
+        if (not isinstance(primary, dict) or primary.get("published", True) is not True
+                or not all(primary.get(key) for key in ("host", "path", "server_name", "port", "backend_port"))
+                or not all(tunnel.get(key) for key in ("address", "port"))):
+            raise UpdateError("spec conversion requires published XHTTP ingress")
+    else:
+        cert = installed.get("exit_cert")
+        if not isinstance(cert, dict) or not all(cert.get(key) for key in ("cert_file", "key_file")):
+            raise UpdateError("spec conversion requires explicit exit certificate identity")
+    spec = copy.deepcopy(installed)
+    anti = spec.get("anti_censor")
+    if isinstance(anti, dict):
+        if anti.get("public_xhttp_port"):
+            raise UpdateError("spec conversion cannot retire an active Reality public route")
+        for key in ("public_xhttp_port", "reality_fingerprints", "grpc_initial_window_size", "profile", "fragment",
+                    "splithttp_padding", "splithttp_max_chunk_kb"):
+            anti.pop(key, None)
+    entries = spec.get("public_entries") or []
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+        raise UpdateError("invalid public routes in spec conversion")
+    for entry in entries:
+        if entry.get("xhttp_reality_port"):
+            raise UpdateError("spec conversion cannot retire an active Reality public route")
+        entry.pop("xhttp_reality_port", None)
+    for key in ("subscription_bridges", "subscription_preview_bridges"):
+        entries = spec.get(key) or []
+        if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+            raise UpdateError("invalid subscriptions in spec conversion")
+        for entry in entries:
+            if entry.get("public_key") or entry.get("short_id"):
+                raise UpdateError("spec conversion cannot retire Reality subscription identity")
+            entry.pop("public_key", None)
+            entry.pop("short_id", None)
+    for key in ("reality", "mimic_preset", "legacy_public_enabled", "vless_flow", "tunnel_transport", "xray_wire", "tunnel_xmux"):
+        spec.pop(key, None)
+    for key in ("primary_xhttp", "public_xhttp_tls", "splithttp_tls"):
+        endpoint = spec.get(key)
+        if isinstance(endpoint, dict):
+            for field in ("mode", "alpn", "fingerprint", "xmux", "download", "sni_mode", "omit_sni"):
+                endpoint.pop(field, None)
+    return spec
+
+
 class Transaction:
     def __init__(self, stage, manifest):
         self.stage = stage
@@ -213,6 +284,9 @@ class Transaction:
     def prepare(self, identity):
         if not isinstance(identity, dict) or identity.get("role") != self.manifest["role"]:
             raise UpdateError("unverified node identity")
+        migrate = identity.get("migrate_retired_spec", False)
+        if type(migrate) is not bool:
+            raise UpdateError("invalid spec conversion acknowledgement")
         original = Path(SPEC).read_bytes()
         installed = json.loads(original)
         if identity["role"] == "exit":
@@ -220,6 +294,8 @@ class Transaction:
                     or not identity.get("port") or installed.get("vless_port") != identity["port"]):
                 raise UpdateError("exit spec does not match the live route identity")
         if self.state is not None:
+            if self.state.get("migrate_retired_spec", False) != migrate:
+                raise UpdateError("spec conversion acknowledgement differs from prepared transaction")
             if self.state["phase"] == "activated":
                 self.validate_running()
                 if digest(Path(SPEC)) != self.state["candidate_spec_sha256"]:
@@ -233,11 +309,11 @@ class Transaction:
             self.validate_originals()
             self.validate_running()
             return
+        spec = current_schema_candidate(installed) if migrate else copy.deepcopy(installed)
         self.validate_running()
         # Stage is root-private. systemd-run's service user must be able to
         # execute a check without weakening its directory permissions.
         self.relay_command(BIN / "ultra-relay", ["-check"])
-        spec = installed
         spec["exit_ping"] = True
         if self.manifest["role"] == "bridge":
             if not spec.get("happ_provider_id"):
@@ -273,7 +349,8 @@ class Transaction:
                 raise UpdateError("installed binary changed while saving previous version")
         self.state = {"manifest": self.manifest, "previous": hashes,
                       "spec_sha256": hashlib.sha256(original).hexdigest(),
-                      "candidate_spec_sha256": digest(next_spec), "phase": "prepared"}
+                      "candidate_spec_sha256": digest(next_spec), "phase": "prepared",
+                      "migrate_retired_spec": migrate}
         self.phase("prepared")
 
     def validate_originals(self):

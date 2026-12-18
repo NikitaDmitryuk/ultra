@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/quota"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type RouteTraffic struct {
@@ -151,14 +152,12 @@ func (r *MemberRepo) Traffic(ctx context.Context, id int64, now time.Time) (Memb
 	}
 	result.QuotaPools = []PoolQuota{}
 	if id != 0 {
-		var account string
-		var row struct{ AccountID string }
-		e = cloudLookupError(r.db.orm.WithContext(ctx).Table("users").Select("account_id").Where("telegram_id = ?", id).Take(&row).Error)
-		account = row.AccountID
+		accountID, lookupErr := r.db.Queries.GetMemberAccountByTelegram(ctx, pgtype.Int8{Int64: id, Valid: true})
+		e = lookupErr
 		if e != nil {
 			return result, e
 		}
-		q, err := NewRuntimeQuotaRepo(r.db, r.state).SubscriptionQuota(ctx, account, now)
+		q, err := NewRuntimeQuotaRepo(r.db, r.state).SubscriptionQuota(ctx, fromPGUUID(accountID), now)
 		if err != nil {
 			return result, err
 		}
@@ -190,34 +189,35 @@ func (r *MemberRepo) Limits(ctx context.Context, id int64, now time.Time) ([]Mem
 	if id == 0 {
 		return out, nil
 	}
-	var rows []struct {
-		ExitID   string
-		Name     string
-		Monthly  int64
-		Fallback bool
-		Used     *int64
-		Limit    *int64
-		Day      *time.Time
-		Blocked  *bool
-		Applied  *bool
-		Reason   string
-	}
-	e := r.db.orm.WithContext(ctx).
-		Table("exit_traffic_budgets AS b").
-		Select("b.exit_id, COALESCE(NULLIF(n.display_name, ''), NULLIF(n.city, ''), n.name) AS name, b.monthly_bytes AS monthly, b.is_fallback AS fallback, q.used_bytes AS used, q.limit_bytes AS limit, q.day, q.blocked, q.applied, COALESCE(q.reason, '') AS reason").
-		Joins("JOIN exit_nodes n ON n.id = b.exit_id").
-		Joins("JOIN users u ON u.telegram_id = ?", id).
-		Joins("LEFT JOIN user_exit_quotas q ON q.user_uuid = u.uuid AND q.exit_id = b.exit_id").
-		Where("n.enabled AND b.source <> ?", "vultr").
-		Order("n.priority, n.id").
-		Find(&rows).
-		Error
+	rows, e := r.db.Queries.GetMemberLimits(ctx, pgtype.Int8{Int64: id, Valid: true})
 	if e != nil {
 		return nil, e
 	}
 	for _, row := range rows {
-		l := MemberLimit{ExitID: row.ExitID, Name: row.Name, Monthly: row.Monthly, Fallback: row.Fallback, Reason: row.Reason}
-		used, limit, day, blocked, applied := row.Used, row.Limit, row.Day, row.Blocked, row.Applied
+		l := MemberLimit{ExitID: fromPGUUID(row.ExitID), Name: row.Name, Monthly: row.Monthly, Fallback: row.Fallback, Reason: row.Reason}
+		var used, limit *int64
+		if row.Used.Valid {
+			value := row.Used.Int64
+			used = &value
+		}
+		if row.Limit.Valid {
+			value := row.Limit.Int64
+			limit = &value
+		}
+		var day *time.Time
+		if row.Day.Valid {
+			value := row.Day.Time
+			day = &value
+		}
+		var blocked, applied *bool
+		if row.Blocked.Valid {
+			value := row.Blocked.Bool
+			blocked = &value
+		}
+		if row.Applied.Valid {
+			value := row.Applied.Bool
+			applied = &value
+		}
 		l.Period = "month"
 		if !l.Fallback {
 			l.PersonalLimit = quota.PersonalLimit(l.Monthly)

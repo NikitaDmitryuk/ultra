@@ -7,8 +7,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"time"
-
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
 func retryDelay(attempt, retryAfter int) time.Duration {
@@ -26,15 +24,15 @@ func retryDelay(attempt, retryAfter int) time.Duration {
 }
 
 func telegramFailure(err error) (retryAfter int, terminal bool) {
-	var apiErr tgbotapi.Error
+	var apiErr telegramAPIError
 	if !errors.As(err, &apiErr) {
-		var pointer *tgbotapi.Error
+		var pointer *telegramAPIError
 		if !errors.As(err, &pointer) || pointer == nil {
 			return 0, false
 		}
 		apiErr = *pointer
 	}
-	return apiErr.RetryAfter, apiErr.Code == 400 || apiErr.Code == 403
+	return apiErr.ResponseParameters.RetryAfter, apiErr.Code == 400 || apiErr.Code == 403
 }
 
 func waitTelegramRetry(ctx context.Context, delay time.Duration) bool {

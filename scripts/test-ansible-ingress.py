@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Ingress state regressions use generated private state, never live infrastructure."""
 import importlib.util
+import io
 import json
 from pathlib import Path
+import sys
 import tempfile
-import ansible.module_utils.basic as ansible_basic
-from ansible.module_utils.common.arg_spec import ModuleArgumentSpecValidator
+from contextlib import redirect_stdout
 import yaml
 
 source = Path(__file__).resolve().parents[1] / 'deploy/ansible/library/ultra_ingress_state.py'
@@ -32,21 +33,30 @@ finally:
     state.AnsibleModule = ansible_module
 plan_argument = captured_spec['plan']
 assert plan_argument.get('no_log') is not True
-def serialized_profile(argument):
-    if hasattr(ansible_basic, '_PARSED_MODULE_ARGS'):
-        ansible_basic._PARSED_MODULE_ARGS = {}
-    module = object.__new__(state.AnsibleModule)
-    module.params = {'plan': plan}
-    module.no_log_values = set()
-    validation = ModuleArgumentSpecValidator({'plan': argument}).validate(module.params)
-    module.no_log_values.update(validation._no_log_values)
-    output = {}
-    module.add_path_info = lambda result: None
-    module._record_module_result = lambda result: output.update(result)
-    module._return_formatted({'profile': {'server_name': plan['domain']}})
-    return output['profile']['server_name']
-assert serialized_profile(plan_argument) == plan['domain']
-assert serialized_profile({**plan_argument, 'no_log': True}) == 'VALUE_SPECIFIED_IN_NO_LOG_PARAMETER'
+def serialized_profile(argument, input_plan):
+    original_stdin = sys.stdin
+    sys.stdin = io.TextIOWrapper(io.BytesIO(json.dumps(
+        {'ANSIBLE_MODULE_ARGS': {'plan': input_plan}}).encode()))
+    output = io.StringIO()
+    try:
+        with redirect_stdout(output):
+            module = state.AnsibleModule({'plan': argument})
+            try:
+                module.exit_json(profile=module.params['plan'])
+            except SystemExit:
+                pass
+    finally:
+        sys.stdin = original_stdin
+    return json.loads(output.getvalue())
+
+# Module JSON carries the downstream profile plus secret-tracker metadata;
+# Ansible's task-level no_log guard controls whether the executor displays it.
+secret = 'synthetic-ingress-secret-7d9c'
+nested_plan = {'server_name': plan['domain'], 'credential': secret}
+masked_result = serialized_profile({**plan_argument, 'no_log': True}, nested_plan)
+assert masked_result['profile']['server_name'] == nested_plan['server_name']
+assert masked_result['profile']['credential'] == nested_plan['credential']
+assert {plan['domain'], secret} <= set(masked_result['_ansible_new_secrets'])
 main_tasks = yaml.safe_load((source.parents[1] / 'roles/ingress/tasks/main.yml').read_text())
 def flatten_tasks(tasks):
     for task in tasks:
@@ -91,7 +101,7 @@ with tempfile.TemporaryDirectory() as temporary:
         pass
 published = {'role': 'bridge', 'database': {'dsn': 'retained'},
              'primary_xhttp': {'host': 'old.example.com', 'server_name': 'old.example.com', 'port': 443,
-                               'path': '/connect', 'backend_port': 18080, 'fingerprint': 'firefox'}}
+                               'path': '/connect', 'backend_port': 18080}}
 try:
     state.candidate(published, plan, 'stage')
     raise AssertionError('published endpoint replaced by ordinary stage')
@@ -105,6 +115,8 @@ except ValueError:
 cutover = state.candidate(published, plan, 'cutover')
 assert cutover['database'] == published['database']
 assert cutover['primary_xhttp']['host'] == 'edge.example.com'
+assert not ({'mode', 'fingerprint', 'xmux', 'alpn', 'download', 'transport', 'security'}
+            & set(cutover['primary_xhttp']))
 assert published['primary_xhttp']['host'] == 'old.example.com'
 path_cutover = state.candidate(published, dict(plan, path='/next'), 'cutover')
 assert path_cutover['primary_xhttp']['path'] == '/next'
@@ -114,26 +126,49 @@ assert state.needs_domain_alias(b'server_name old.example.com;\n', 'edge.example
 recovered = state.recovery_candidate(cutover, published, 18080)
 assert recovered['primary_xhttp'] == published['primary_xhttp']
 assert recovered['database'] == cutover['database']
+# User supplied Xray wire and transport choices are rejected at both ingress
+# plan and saved endpoint boundaries; generated endpoint profiles stay fixed.
+for setting in ('fingerprint', 'mode', 'xmux', 'alpn', 'transport', 'security'):
+    try:
+        state.validate(dict(plan, **{setting: 'user-choice'}))
+        raise AssertionError('ingress plan accepted obsolete ' + setting)
+    except ValueError as error:
+        assert str(error) == 'xray_connection_settings_are_fixed'
+for setting in ('xray_wire', 'tunnel_transport', 'tunnel_xmux'):
+    try:
+        state.validate_connection_policy({setting: 'user-choice'})
+        raise AssertionError('endpoint accepted obsolete ' + setting)
+    except ValueError as error:
+        assert str(error) == 'xray_connection_settings_are_fixed'
+for setting in ('mode', 'fingerprint', 'alpn', 'xmux', 'download', 'sni_mode', 'omit_sni'):
+    try:
+        state.validate_connection_policy({'primary_xhttp': {setting: 'user-choice'}})
+        raise AssertionError('endpoint accepted obsolete ' + setting)
+    except ValueError as error:
+        assert str(error) == 'xray_connection_settings_are_fixed'
+for setting in ('profile', 'fragment', 'splithttp_padding', 'splithttp_max_chunk_kb'):
+    try:
+        state.validate_connection_policy({'anti_censor': {setting: 'user-choice'}})
+        raise AssertionError('endpoint accepted obsolete Xray tuning ' + setting)
+    except ValueError as error:
+        assert str(error) == 'xray_connection_settings_are_fixed'
 print('Ansible ingress stage, replay, drift, cutover and rollback regressions passed')
 
 # Adoption must retain every published/legacy/experimental runtime field. The
 # ordinary activate candidate reproduces the previous destructive transition.
 preserved = {'role': 'bridge', 'public_host': 'edge.example.com',
              'gateway_vless_port': 18081, 'experimental_profile_file': '/custom/experiment.json',
-             'legacy_public_enabled': True,
              'public_xhttp_tls': {'port': 5443, 'server_name': 'legacy.example.com',
                                   'path': '/legacy', 'certificate_file': '/cert', 'key_file': '/key'},
              'primary_xhttp': {'host': 'edge.example.com', 'server_name': 'edge.example.com',
-                               'port': 443, 'path': '/connect', 'backend_port': 18080,
-                               'mode': 'packet-up', 'fingerprint': 'firefox', 'published': True}}
+                               'port': 443, 'path': '/connect', 'backend_port': 18080, 'published': True}}
 activated = state.candidate(preserved, plan, 'activate')
 assert activated['experimental_profile_file'] == preserved['experimental_profile_file']
-assert activated['legacy_public_enabled'] is False
+assert 'legacy_public_enabled' not in activated
 assert 'public_xhttp_tls' not in activated
 assert state.candidate(preserved, plan, 'adopt') == preserved
 for key, value in [('domain', 'other.example.com'), ('public_host', 'other.example.com'),
-                   ('path', '/other'), ('backend_port', 18082), ('gateway_port', 18082),
-                   ('fingerprint', 'chrome')]:
+                   ('path', '/other'), ('backend_port', 18082), ('gateway_port', 18082)]:
     try:
         state.candidate(preserved, dict(plan, **{key: value}), 'adopt')
         raise AssertionError('adoption accepted mismatched ' + key)
@@ -450,7 +485,7 @@ complete_ingress = {'domain': 'edge.example.com', 'email': 'ops@example.com', 'p
     'forward_host': '', 'public_host': 'public.example.com', 'backend_port': 18080,
     'gateway_port': 18081, 'staging_port': 18443, 'status_port': 18082, 'experimental_port': 18444}
 metadata_ingress = finalizer.persisted_ingress(dict(complete_ingress, subscription_domain='sync.example.com',
-    fingerprint='firefox', retain_aliases=True))
+    retain_aliases=True))
 assert metadata_ingress == complete_ingress
 without_forward_host = dict(complete_ingress)
 del without_forward_host['forward_host']

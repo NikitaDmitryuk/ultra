@@ -15,10 +15,10 @@ import (
 
 func TestLoopbackProxies(t *testing.T) {
 	data := []byte(`{"outbounds":[{"protocol":"freedom"}]}`)
-	if _, err := render(data, "fast_tcp_reality", "0.0.0.0:10808", "127.0.0.1:10809"); err == nil {
+	if _, err := render(data, "primary_xhttp_tls", "0.0.0.0:10808", "127.0.0.1:10809", ""); err == nil {
 		t.Fatal("public proxy allowed")
 	}
-	got, err := render(data, "fast_tcp_reality", "127.0.0.1:10808", "127.0.0.1:10809")
+	got, err := render(data, "primary_xhttp_tls", "127.0.0.1:10808", "127.0.0.1:10809", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestBothLocalProxiesTransfer(t *testing.T) {
 		return a
 	}
 	socks, httpAddr := address(), address()
-	data, err := render([]byte(`{"outbounds":[{"protocol":"freedom"}]}`), "fast_tcp_reality", socks, httpAddr)
+	data, err := render([]byte(`{"outbounds":[{"protocol":"freedom"}]}`), "primary_xhttp_tls", socks, httpAddr, "")
 	if err != nil {
 		t.Fatal(err)
 	}

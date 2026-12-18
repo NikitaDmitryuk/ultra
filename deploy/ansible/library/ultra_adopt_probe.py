@@ -92,6 +92,7 @@ def main():
         'preserve_runtime': {'type': 'bool', 'default': False},
         'installed_manifest': {'type': 'dict', 'default': {}, 'no_log': True},
         'previous_unit_sha256': {'type': 'str', 'default': ''},
+        'compatible_unit_sha256s': {'type': 'list', 'elements': 'str', 'default': []},
         'verified_rollback_sha256': {'type': 'str', 'default': ''},
         'specification': {'type': 'dict', 'required': True, 'no_log': True},
         'environment': {'type': 'str', 'required': True, 'no_log': True},
@@ -113,7 +114,13 @@ def main():
                 raise ValueError('specification_unreadable')
         if environment(Path('/etc/ultra-relay/environment').read_text()) != environment(module.params['environment']):
             raise ValueError('environment_drift')
-        if hashlib.sha256(unit.read_bytes()).hexdigest() not in (module.params['unit_sha256'], module.params['previous_unit_sha256'] if module.params['preserve_runtime'] else ''):
+        accepted_units = [module.params['unit_sha256'], *module.params['compatible_unit_sha256s']]
+        previous_unit = module.params['previous_unit_sha256'] if module.params['preserve_runtime'] else ''
+        if previous_unit:
+            accepted_units.append(previous_unit)
+        if any(not re.fullmatch(r'[a-f0-9]{64}', value) for value in accepted_units):
+            raise ValueError('service_definition_drift')
+        if hashlib.sha256(unit.read_bytes()).hexdigest() not in accepted_units:
             raise ValueError('service_definition_drift')
         actual_sha = hashlib.sha256(binary.read_bytes()).hexdigest()
         permitted = [module.params['binary_sha256']]

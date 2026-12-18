@@ -7,8 +7,14 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 )
 
-func TestLocationProfilesPreserveLegacyAndDistinctCredentials(t *testing.T) {
+func TestLocationProfilesPreservePrimaryAndDistinctCredentials(t *testing.T) {
 	spec := bridgeSpecForAntiCensorTest()
+	spec.PrimaryXHTTP = &PrimaryXHTTPIngress{
+		Host:               "vpn.example.com",
+		BackendPort:        18080,
+		Published:          BoolPtr(true),
+		PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: 443, ServerName: "vpn.example.com", Path: "/connect"},
+	}
 	user := auth.User{UUID: "00000000-0000-0000-0000-000000000011", Kind: "vless"}
 	original, e := BuildClientProfiles(spec, user)
 	if e != nil {
@@ -27,11 +33,11 @@ func TestLocationProfilesPreserveLegacyAndDistinctCredentials(t *testing.T) {
 	}
 	for i := range original {
 		if profiles[i].ID != original[i].ID {
-			t.Fatal("legacy profile id changed")
+			t.Fatal("primary profile id changed")
 		}
 		uri, e := url.Parse(profiles[i].VLESSURI)
 		if e != nil || uri.User.Username() != user.UUID {
-			t.Fatal("legacy credential changed")
+			t.Fatal("primary credential changed")
 		}
 	}
 	uri, e := url.Parse(profiles[len(original)].VLESSURI)

@@ -1,0 +1,71 @@
+---
+- name: Read target age platform
+  ansible.builtin.setup:
+    gather_subset: ['!all', '!min', platform]
+- name: Require supported age release platform
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.system == 'Linux'
+      - ansible_facts.architecture in age_architectures
+    fail_msg: Pinned age supports Linux amd64 and arm64 only
+- name: Select pinned age archive
+  ansible.builtin.set_fact:
+    age_archive_architecture: "{{ age_architectures[ansible_facts.architecture] }}"
+- name: Ensure private pinned age cache
+  ansible.builtin.file:
+    path: "/var/cache/ultra-age/{{ age_version }}-{{ age_archive_architecture }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+- name: Copy bundled official age release
+  ansible.builtin.copy:
+    src: "age-{{ age_version }}-linux-{{ age_archive_architecture }}.tar.gz"
+    dest: "/var/cache/ultra-age/{{ age_version }}-{{ age_archive_architecture }}/age.tar.gz"
+    owner: root
+    group: root
+    mode: "0600"
+- name: Inspect bundled age archive checksum
+  ansible.builtin.stat:
+    path: "/var/cache/ultra-age/{{ age_version }}-{{ age_archive_architecture }}/age.tar.gz"
+    checksum_algorithm: sha256
+    follow: false
+  register: age_archive
+- name: Require exact official age archive before extraction
+  ansible.builtin.assert:
+    that:
+      - age_archive.stat.isreg | default(false)
+      - not (age_archive.stat.islnk | default(false))
+      - age_archive.stat.checksum == age_archive_sha256[age_archive_architecture]
+- name: Extract verified age tools
+  ansible.builtin.unarchive:
+    src: "/var/cache/ultra-age/{{ age_version }}-{{ age_archive_architecture }}/age.tar.gz"
+    dest: "/var/cache/ultra-age/{{ age_version }}-{{ age_archive_architecture }}"
+    remote_src: true
+    owner: root
+    group: root
+- name: Ensure local executable directory
+  ansible.builtin.file:
+    path: /usr/local/bin
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+- name: Install pinned age tools before distribution executables in PATH
+  ansible.builtin.copy:
+    src: "/var/cache/ultra-age/{{ age_version }}-{{ age_archive_architecture }}/age/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+  loop: [age, age-keygen]
+- name: Verify pinned age tools through the recovery PATH
+  ansible.builtin.command:
+    argv: ["{{ item }}", --version]
+  environment:
+    PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  loop: [age, age-keygen]
+  register: age_tool_version
+  changed_when: false
+  failed_when: age_tool_version.stdout | trim != age_version

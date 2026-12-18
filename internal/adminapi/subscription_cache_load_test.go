@@ -51,8 +51,10 @@ func TestSubscriptionCacheReadsSourceOncePerToken(t *testing.T) {
 						ExitPing:        happExitPing,
 						HappExitPing:    happExitPing,
 						HappProviderID:  "provider-123",
-						Reality:         config.RealitySpec{ServerNames: []string{"vpn.example"}},
-						PublicXHTTPTLS:  &config.PublicXHTTPTLSSpec{Port: 5443, ServerName: "vpn.example", Path: "/connect"},
+						PrimaryXHTTP: &config.PrimaryXHTTPIngress{
+							Host: "vpn.example", BackendPort: 18080, Published: config.BoolPtr(true),
+							PublicXHTTPTLSSpec: config.PublicXHTTPTLSSpec{Port: 5443, ServerName: "vpn.example", Path: "/connect"},
+						},
 					}
 					server, err := NewServer("127.0.0.1:0", "admin", users, nil, spec, nil, nil, nil, nil, nil)
 					if err != nil {

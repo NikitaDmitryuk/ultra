@@ -9,8 +9,6 @@ import (
 	"testing"
 	"time"
 
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
-
 	"github.com/NikitaDmitryuk/ultra/internal/db"
 )
 
@@ -102,11 +100,11 @@ type fakeMsgSender struct {
 	err   error
 }
 
-func (f *fakeMsgSender) Send(tgbotapi.Chattable) (tgbotapi.Message, error) {
+func (f *fakeMsgSender) Send(context.Context, telegramSendMessage) (telegramMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
-	return tgbotapi.Message{}, f.err
+	return telegramMessage{}, f.err
 }
 
 func TestEnqueueAdminAlertCreatesPerAdmin(t *testing.T) {

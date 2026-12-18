@@ -43,8 +43,8 @@ def validate(plan):
         raise ValueError('invalid_ingress_policy')
     if not re.fullmatch(r'/[a-zA-Z0-9_-]+', plan['path']):
         raise ValueError('invalid_http_path')
-    if plan.get('fingerprint', 'firefox') not in ('chrome', 'firefox'):
-        raise ValueError('invalid_fingerprint')
+    if any(key in plan for key in ('fingerprint', 'mode', 'xmux', 'alpn', 'transport', 'security')):
+        raise ValueError('xray_connection_settings_are_fixed')
     ports = []
     for key in ('backend_port', 'gateway_port', 'staging_port', 'status_port', 'experimental_port'):
         value = plan.get(key)
@@ -56,6 +56,8 @@ def validate(plan):
 
 
 def recovery_candidate(current, saved, backend_port):
+    validate_connection_policy(current)
+    validate_connection_policy(saved)
     result = dict(current)
     primary = saved.get('primary_xhttp')
     if primary and primary.get('published', True):
@@ -69,7 +71,6 @@ def recovery_candidate(current, saved, backend_port):
         result['public_xhttp_tls'] = tls
         result['primary_xhttp'] = {'host': result['public_host'], 'backend_port': backend_port, 'published': True,
                                   **{key: value for key, value in tls.items() if key not in ('certificate_file', 'key_file')}}
-    result['legacy_public_enabled'] = False
     return result
 
 
@@ -81,8 +82,25 @@ def needs_domain_alias(content, target_domain):
     return target_domain not in names
 
 
+def validate_connection_policy(spec):
+    if any(key in spec for key in ('xray_wire', 'tunnel_transport', 'tunnel_xmux')):
+        raise ValueError('xray_connection_settings_are_fixed')
+    for name in ('primary_xhttp', 'public_xhttp_tls', 'splithttp_tls'):
+        value = spec.get(name) or {}
+        if any(key in value for key in ('mode', 'fingerprint', 'alpn', 'xmux', 'download', 'sni_mode', 'omit_sni')):
+            raise ValueError('xray_connection_settings_are_fixed')
+    anti_censor = spec.get('anti_censor') or {}
+    if any(key in anti_censor for key in ('profile', 'fragment', 'splithttp_padding', 'splithttp_max_chunk_kb')):
+        raise ValueError('xray_connection_settings_are_fixed')
+    for name in ('subscription_bridges', 'subscription_preview_bridges'):
+        for endpoint in spec.get(name, []):
+            if any(key in endpoint for key in ('transport', 'security', 'fingerprint')):
+                raise ValueError('xray_connection_settings_are_fixed')
+
+
 def candidate(before, plan, action):
     validate(plan)
+    validate_connection_policy(before)
     if before.get('role') != 'bridge':
         raise ValueError('bridge_spec_required')
     prior = before.get('primary_xhttp') or {}
@@ -95,8 +113,6 @@ def candidate(before, plan, action):
             raise ValueError('adoption_publication_plan_mismatch')
         if before.get('gateway_vless_port') != plan['gateway_port']:
             raise ValueError('adoption_gateway_plan_mismatch')
-        if plan.get('fingerprint') and prior.get('fingerprint', 'firefox') != plan['fingerprint']:
-            raise ValueError('adoption_fingerprint_plan_mismatch')
         return json.loads(json.dumps(before))
     if action == 'cutover':
         if not prior or not prior.get('published', True) or prior.get('port') != 443:
@@ -109,8 +125,6 @@ def candidate(before, plan, action):
         result['primary_xhttp']['server_name'] = plan['domain']
         result['primary_xhttp']['path'] = plan['path']
         for descriptor in result.get('subscription_bridges', []):
-            if descriptor.get('security') != 'tls':
-                continue
             fields = ('host', 'server_name', 'port', 'path')
             if any(descriptor.get(field) != prior.get(field) for field in fields):
                 raise ValueError('cutover_unknown_tls_publication')
@@ -122,9 +136,7 @@ def candidate(before, plan, action):
         raise ValueError('published_ingress_requires_explicit_cutover')
     port = int(plan['staging_port']) if action == 'stage' else 443
     profile = {'host': plan.get('public_host') or plan['domain'], 'port': port,
-               'server_name': plan['domain'], 'path': plan['path'], 'mode': 'stream-up',
-               'fingerprint': plan.get('fingerprint') or prior.get('fingerprint', 'firefox'),
-               'xmux': prior.get('xmux', {'maxConnections': '2', 'hMaxRequestTimes': '600-900', 'hMaxReusableSecs': '1800-3000'}),
+               'server_name': plan['domain'], 'path': plan['path'],
                'backend_port': int(plan['backend_port']), 'published': action != 'stage'}
     if prior and prior.get('published', True) and action == 'activate':
         for field in ('host', 'port', 'server_name', 'path', 'backend_port'):
@@ -135,7 +147,6 @@ def candidate(before, plan, action):
     result['primary_xhttp'] = profile
     result['gateway_vless_port'] = int(plan['gateway_port'])
     if action != 'stage':
-        result['legacy_public_enabled'] = False
         result.pop('public_xhttp_tls', None)
     return result
 

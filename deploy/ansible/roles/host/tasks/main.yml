@@ -34,10 +34,13 @@
   block:
     - name: Install bootstrap dependencies
       ansible.builtin.apt:
-        name: [locales, curl, python3, age, openssh-client]
+        name: [locales, curl, python3, openssh-client]
         state: present
         update_cache: true
         cache_valid_time: 3600
+    - name: Install supported recovery encryption tools
+      ansible.builtin.include_role:
+        name: age
     - name: Set UTC system timezone
       ansible.builtin.file:
         src: /usr/share/zoneinfo/UTC

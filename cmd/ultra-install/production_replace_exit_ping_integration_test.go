@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/config"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 )
 
@@ -55,7 +54,7 @@ func TestReplacementPingIsolatedXrayCoverage(t *testing.T) {
 	if err = os.WriteFile(keyfile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: private}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, transport := range []config.TunnelTransport{config.TunnelTransportSplitHTTP, config.TunnelTransportGRPC} {
+	for _, transport := range []string{"splithttp"} {
 		t.Run(string(transport), func(t *testing.T) {
 			var hits atomic.Int32
 			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +82,6 @@ func TestReplacementPingIsolatedXrayCoverage(t *testing.T) {
 				RoutingMode:        config.RoutingModeRUDirect,
 				GeoipDirectTags:    []string{},
 				RuDirectTLDRegex:   config.BoolPtr(false),
-				TunnelTransport:    transport,
 				TunnelTLSProvision: config.TunnelTLSSelfSigned,
 				SplithttpPath:      "/fixture",
 				SplithttpHost:      "example.com",
@@ -101,11 +99,7 @@ func TestReplacementPingIsolatedXrayCoverage(t *testing.T) {
 			exit.Role = config.RoleExit
 			exit.Exit = config.ExitTunnelSpec{TunnelUUID: node.TunnelUUID}
 			exit.ExitCertPaths = config.CertPaths{CertFile: cert, KeyFile: keyfile}
-			strategy, e := mimic.New("apijson")
-			if e != nil {
-				t.Fatal(e)
-			}
-			data, e := config.BuildExitXRayJSONWithPingPort(&exit, strategy, "none", target.Listener.Addr().(*net.TCPAddr).Port)
+			data, e := config.BuildExitXRayJSONWithPingPort(&exit, "none", target.Listener.Addr().(*net.TCPAddr).Port)
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -114,7 +108,6 @@ func TestReplacementPingIsolatedXrayCoverage(t *testing.T) {
 				t.Fatal(e)
 			}
 			defer func() { _ = relay.Close() }()
-			spec.MimicPreset = "apijson"
 			if e = probeReplacementPing(context.Background(), spec, node); e != nil {
 				t.Fatal(e)
 			}

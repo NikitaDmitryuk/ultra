@@ -71,9 +71,10 @@ result=job/'result.json';result.write_text(json.dumps({'verified':True}));result
 			}
 			t.Setenv("ULTRA_INSTALL_SSH_KNOWN_HOSTS", pins)
 			p := &installplan.InstallPlan{
-				Bridge: installplan.BridgeConfig{SSHHost: "192.0.2.1", RemoteDir: "/etc/ultra-relay"},
-				SSH:    installplan.SSHConfig{Identity: filepath.Join(root, "identity")},
-				Bot:    installplan.BotConfig{Enabled: true},
+				Automation: bootstrapAgeReleaseFixture(t, root).Automation,
+				Bridge:     installplan.BridgeConfig{SSHHost: "192.0.2.1", RemoteDir: "/etc/ultra-relay"},
+				SSH:        installplan.SSHConfig{Identity: filepath.Join(root, "identity")},
+				Bot:        installplan.BotConfig{Enabled: true},
 			}
 			if _, _, err = inspectBootstrap(ctx, p, filepath.Join(directory, "post-gate"), python, stub, root); err != nil {
 				t.Fatal(err)
@@ -146,6 +147,10 @@ result=job/'result.json';result.write_text(json.dumps({'verified':True}));result
 			if string(frozenRaw) != `{"all":{}}` {
 				t.Fatal("new baseline captured")
 			}
+			// The fresh legacy-schema setup had authenticated release inputs.
+			// Its resumed legacy continuation keeps only the immutable request;
+			// it must not enter full-automation retention during finalization.
+			p.Automation = nil
 			if err = applyReservedBootstrap(ctx, context.Background(), p, inventory, nil, directory, root, root, python, stub, "human", release); err != nil {
 				t.Fatal(err)
 			}

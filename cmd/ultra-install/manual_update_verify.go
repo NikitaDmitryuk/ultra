@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/user"
 	"strconv"
 	"strings"
 	"time"
@@ -77,6 +78,56 @@ func manualUpdateBaselineVerifierWithCall(
 	return nil
 }
 
+// manualUpdateAlternativeVerifier proves that at least one other exit is
+// currently carrying payload before a node is stopped. It intentionally uses
+// the existing baseline payload probe: old releases may lack Happ exit ping.
+func manualUpdateAlternativeVerifier(
+	plan *installplan.InstallPlan,
+	bridge manualUpdateHost,
+	routes []replacementPingRoute,
+	stagedInstaller string,
+) func(context.Context, manualUpdateTarget) error {
+	return manualUpdateAlternativeVerifierWithCall(routes, stagedInstaller,
+		func(ctx context.Context, command []string) ([]byte, error) {
+			return bridge.call(ctx, plan, command, nil, false)
+		})
+}
+
+func manualUpdateAlternativeVerifierWithCall(
+	routes []replacementPingRoute,
+	stagedInstaller string,
+	call func(context.Context, []string) ([]byte, error),
+) func(context.Context, manualUpdateTarget) error {
+	// Keep the gate bound to the prepared inventory even if a caller reuses
+	// or mutates its routes slice after constructing the verifier.
+	routes = append([]replacementPingRoute(nil), routes...)
+	return func(ctx context.Context, target manualUpdateTarget) error {
+		known := false
+		for _, route := range routes {
+			known = known || route.ID == target.ID
+		}
+		if target.Role != "exit" || !known {
+			return errors.New("manual update alternative target invalid")
+		}
+		var failures error
+		for _, route := range routes {
+			if route.ID == target.ID {
+				continue
+			}
+			err := manualUpdateBaselineVerifierWithCall(ctx, []replacementPingRoute{route}, stagedInstaller,
+				func(command []string) ([]byte, error) { return call(ctx, command) })
+			if err == nil {
+				return nil
+			}
+			failures = errors.Join(failures, err)
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		return errors.Join(errors.New("no healthy alternative exit"), failures)
+	}
+}
+
 func manualUpdateTrafficVerifierWithCall(
 	routes []replacementPingRoute,
 	call func(context.Context, []string, []byte) ([]byte, error),
@@ -133,7 +184,7 @@ func manualUpdateTrafficVerifierWithCall(
 			}
 			probeArgs := []string{stagedInstaller, "manual-update-happ-probe"}
 			if target.Role == "exit" {
-				probeArgs = append(probeArgs, "--allow-unpublished")
+				probeArgs = append(probeArgs, "--allow-unpublished", "--prepared-spec")
 			}
 			if _, err = call(ctx, probeArgs, payload); err != nil {
 				return fmt.Errorf("happ exit ping probe failed for %s: %w", route.ID, err)
@@ -156,8 +207,28 @@ func validManualUpdateStagedInstaller(path string) bool {
 // bridge after activation. Route credentials arrive on stdin, never argv.
 func runManualUpdateHappProbe(args []string) error {
 	allowUnpublished := len(args) == 1 && args[0] == "--allow-unpublished"
-	if os.Geteuid() != 0 || (len(args) != 0 && !allowUnpublished) {
+	preparedSpec := len(args) == 2 && args[0] == "--allow-unpublished" && args[1] == "--prepared-spec"
+	if os.Geteuid() != 0 || (len(args) != 0 && !allowUnpublished && !preparedSpec) {
 		return errors.New("manual_update_happ_probe_invalid")
+	}
+	if preparedSpec {
+		executable, err := os.Executable()
+		if err != nil {
+			return errors.New("manual_update_happ_prepared_spec_unavailable")
+		}
+		service, err := user.Lookup("ultra-relay")
+		if err != nil {
+			return errors.New("manual_update_happ_prepared_spec_unavailable")
+		}
+		serviceUID, err := strconv.ParseUint(service.Uid, 10, 32)
+		if err != nil || serviceUID == 0 {
+			return errors.New("manual_update_happ_prepared_spec_unavailable")
+		}
+		return runManualUpdateHappProbeForSpecWithMode(os.Stdin, os.Stdout, func(path string) (*config.Spec, error) {
+			return loadPreparedManualUpdateProbeSpec(
+				executable, path, "/usr/local/bin/ultra-relay", "/var/lib/ultra-update", 0, uint32(serviceUID),
+			)
+		}, true)
 	}
 	return runManualUpdateHappProbeForSpecWithMode(os.Stdin, os.Stdout, config.LoadSpec, allowUnpublished)
 }

@@ -17,7 +17,6 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/deployansible"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	"github.com/google/uuid"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -104,10 +103,6 @@ func probeReplacementPing(ctx context.Context, spec *config.Spec, node replaceme
 	if net.ParseIP(node.Address) == nil || node.Port < 1 || node.Port > 65535 || uuid.Validate(node.TunnelUUID) != nil {
 		return errors.New("invalid_probe_binding")
 	}
-	strategy, err := mimic.New(spec.MimicPreset)
-	if err != nil {
-		return err
-	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
@@ -134,7 +129,6 @@ func probeReplacementPing(ctx context.Context, spec *config.Spec, node replaceme
 			},
 		},
 		node.ID,
-		strategy,
 		"none",
 	)
 	if err != nil {

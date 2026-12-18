@@ -20,6 +20,9 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/postgresql/16/ultra-replica /run/ultra-postgres-replica
+# The standby shares a small bridge node with ultra-relay; an explicit cap
+# keeps the pair inside the host's 1-2 GB.
+MemoryMax={{ postgres_replica_memory_max | default('512M') }}
 
 [Install]
 WantedBy=multi-user.target

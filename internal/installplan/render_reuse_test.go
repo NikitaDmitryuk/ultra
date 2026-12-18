@@ -8,7 +8,6 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 )
 
 func adoptionRenderFixture() (*InstallPlan, RenderOptions) {
@@ -22,46 +21,37 @@ func adoptionRenderFixture() (*InstallPlan, RenderOptions) {
 	bridge := &config.Spec{
 		SchemaVersion: config.CurrentSpecSchemaVersion,
 		Role:          config.RoleBridge,
-		MimicPreset:   "steamlike",
 		VLESSPort:     7443,
 		PublicHost:    "vpn.example.com",
-		GeoAssetsDir:  "/srv/ultra/geo",
-		Reality: config.RealitySpec{
-			PrivateKey:  "fixture-private",
-			PublicKey:   "fixture-public",
-			Dest:        "example.com:443",
-			ServerNames: []string{"example.com"},
+		PrimaryXHTTP: &config.PrimaryXHTTPIngress{
+			Host: "vpn.example.com", BackendPort: 18080,
+			PublicXHTTPTLSSpec: config.PublicXHTTPTLSSpec{Port: 443, ServerName: "vpn.example.com", Path: "/connect"},
 		},
+		GeoAssetsDir: "/srv/ultra/geo",
 		Exit: config.ExitTunnelSpec{
 			Address:              "exit.example.com",
 			Port:                 9443,
 			TunnelUUID:           identity,
 			PinnedPeerCertSHA256: "fixture-pin",
 		},
-		SplithttpPath:   "/installed",
-		SplithttpHost:   "example.com",
-		TunnelTransport: config.TunnelTransportGRPC,
+		SplithttpPath: "/installed",
+		SplithttpHost: "example.com",
 		AntiCensor: &config.AntiCensorSpec{
-			Profile:             "stealth",
-			SplitHTTPPadding:    "100-1000",
-			SplitHTTPMaxChunkKB: 64,
-			DisableDOH:          true,
+			DisableDOH: true,
 		},
 		BotTelegramProxy: &config.BotTelegramProxySpec{Enabled: true, Port: 10819},
 		ExitCertPaths:    config.CertPaths{CertFile: "/srv/ultra/bridge.pem", KeyFile: "/srv/ultra/bridge.key"},
 		Database:         &config.DatabaseSpec{DSN: "postgres://fixture:fixture@127.0.0.1:5432/fixture?sslmode=disable"},
 	}
 	exit := &config.Spec{
-		SchemaVersion:   config.CurrentSpecSchemaVersion,
-		Role:            config.RoleExit,
-		MimicPreset:     "steamlike",
-		VLESSPort:       9443,
-		Exit:            config.ExitTunnelSpec{TunnelUUID: identity},
-		SplithttpPath:   "/installed",
-		SplithttpHost:   "example.com",
-		TunnelTransport: config.TunnelTransportGRPC,
-		ExitCertPaths:   config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
-		AntiCensor:      &config.AntiCensorSpec{Profile: "stealth", WARPProxy: true, WARPProxyPort: 40123},
+		SchemaVersion: config.CurrentSpecSchemaVersion,
+		Role:          config.RoleExit,
+		VLESSPort:     9443,
+		Exit:          config.ExitTunnelSpec{TunnelUUID: identity},
+		SplithttpPath: "/installed",
+		SplithttpHost: "example.com",
+		ExitCertPaths: config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
+		AntiCensor:    &config.AntiCensorSpec{WARPProxy: true, WARPProxyPort: 40123},
 	}
 	bridgeJSON, _ := json.Marshal(bridge)
 	exitJSON, _ := json.Marshal(exit)
@@ -117,7 +107,7 @@ func TestRenderAdoptionPreservesReviewedRuntime(t *testing.T) {
 	if !reflect.DeepEqual(&decoded, opts.ExistingBridge) {
 		t.Fatal("serialized bridge differs from reviewed runtime")
 	}
-	ds.BridgeSpecObject.Reality.ServerNames[0] = "changed.example.net"
+	ds.BridgeSpecObject.GeositeExitTags = append(ds.BridgeSpecObject.GeositeExitTags, "changed")
 	ds.ExitSpecObjects["primary"].AntiCensor.WARPProxyPort = 49999
 	*ds.Bootstrap[0].Enabled = true
 	bridgeAfter, _ := json.Marshal(opts.ExistingBridge)
@@ -134,7 +124,7 @@ func TestRenderAdoptionRejectsUnprovedTopology(t *testing.T) {
 	}{
 		{"not reuse", func(p *InstallPlan, _ *RenderOptions) {
 			p.Bridge.ReuseSpec = false
-			p.Bridge.RealityDest = "example.com:443"
+
 		}},
 		{"missing bridge", func(_ *InstallPlan, o *RenderOptions) { o.ExistingBridge = nil }},
 		{"wrong bridge role", func(_ *InstallPlan, o *RenderOptions) { o.ExistingBridge.Role = config.RoleExit }},
@@ -214,12 +204,12 @@ func TestRenderAdoptionOptInRetainsNormalRenderSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ds.BridgeSpecObject.VLESSPort != 443 || ds.ExitSpecObjects["primary"].TunnelTransport != config.TunnelTransportSplitHTTP ||
+	if ds.BridgeSpecObject.VLESSPort != 443 ||
 		ds.BridgeEnv == "" {
 		t.Fatal("ordinary reuse no longer renders plan defaults")
 	}
 	p.Bridge.ReuseSpec = false
-	p.Bridge.RealityDest = "example.com:443"
+
 	p.Bot.Enabled = true
 	p.Bot.Domain = "sync.example.com"
 	p.Database.Enabled = true
@@ -229,7 +219,7 @@ func TestRenderAdoptionOptInRetainsNormalRenderSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ds.AdminToken == "" || ds.TunnelUUIDs["primary"] == "" || ds.BridgeSpecObject.Reality.PrivateKey == "fixture-private" {
+	if ds.AdminToken == "" || ds.TunnelUUIDs["primary"] == "" {
 		t.Fatal("new installation no longer generates fresh identities")
 	}
 }
@@ -257,11 +247,7 @@ func TestRenderAdoptionPreservesOriginalJSONRouting(t *testing.T) {
 	if err = json.Unmarshal(opts.ExistingBridgeJSON, &opts.ExistingBridge); err != nil {
 		t.Fatal(err)
 	}
-	strat, err := mimic.New(opts.ExistingBridge.MimicPreset)
-	if err != nil {
-		t.Fatal(err)
-	}
-	before, err := config.BuildBridgeXRayJSON(opts.ExistingBridge, nil, nil, "", strat, "warning")
+	before, err := config.BuildBridgeXRayJSON(opts.ExistingBridge, nil, nil, "", "warning")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +272,7 @@ func TestRenderAdoptionPreservesOriginalJSONRouting(t *testing.T) {
 	if afterSpec.RuDirectTLDRegex == nil || *afterSpec.RuDirectTLDRegex {
 		t.Fatal("adoption lost explicit false options")
 	}
-	after, err := config.BuildBridgeXRayJSON(&afterSpec, nil, nil, "", strat, "warning")
+	after, err := config.BuildBridgeXRayJSON(&afterSpec, nil, nil, "", "warning")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,5 +311,16 @@ func TestRenderAdoptionRequiresMatchingSupportedRawJSON(t *testing.T) {
 				t.Fatal("adoption accepted missing, mismatched or unsupported original JSON")
 			}
 		})
+	}
+}
+
+func TestOrdinaryReuseRejectsLegacyReality(t *testing.T) {
+	p, opts := adoptionRenderFixture()
+	opts.PreserveRuntime = false
+	raw, _ := runtimeDocument(opts.ExistingBridgeJSON)
+	runtimeSet(raw, "reality", map[string]any{"private_key": "fixture-private-sentinel"})
+	opts.ExistingBridgeJSON, _ = json.Marshal(raw)
+	if got, err := RenderDesiredStateWithOptions(p, opts); err == nil || got != nil {
+		t.Fatal("ordinary reuse accepted legacy raw spec")
 	}
 }

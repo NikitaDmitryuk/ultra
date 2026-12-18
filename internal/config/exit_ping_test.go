@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/xtls/xray-core/core"
 )
 
@@ -46,14 +45,14 @@ func TestExitPingValidation(t *testing.T) {
 }
 
 func TestExitPingRoutesRespectRestrictions(t *testing.T) {
-	strategy, _ := mimic.New("apijson")
+
 	s := &Spec{Role: RoleBridge, DevMode: true, VLESSPort: 443, PublicHost: "198.51.100.7", ExitPing: true, SplitRouting: BoolPtr(false)}
 	users := []auth.User{
 		{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", EffectiveExitID: auth.BlockedExit},
 		{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ef", EffectiveExitID: "alternate"},
 		{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653f0", ServiceTargets: []string{"https://example.com/"}},
 	}
-	data, err := BuildBridgeXRayJSON(s, users, nil, "", strategy, "error")
+	data, err := BuildBridgeXRayJSON(s, users, nil, "", "error")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +81,7 @@ func TestExitPingRoutesRespectRestrictions(t *testing.T) {
 		s.ExitCertPaths.CertFile, s.ExitCertPaths.KeyFile = testCertificate(t)
 		s.AntiCensor = &AntiCensorSpec{WARPProxy: warp}
 		for _, port := range []int{0, 19123} {
-			data, err = BuildExitXRayJSONWithPingPort(s, strategy, "error", port)
+			data, err = BuildExitXRayJSONWithPingPort(s, "error", port)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -57,7 +57,7 @@ result=pathlib.Path(variables['ultra_result_file']);result.write_text(json.dumps
 		t.Fatal(err)
 	}
 	defer release()
-	p := &installplan.InstallPlan{Bridge: installplan.BridgeConfig{SSHHost: "192.0.2.1"}}
+	p := &installplan.InstallPlan{Bridge: installplan.BridgeConfig{SSHHost: "192.0.2.1"}, Automation: bootstrapAgeReleaseFixture(t, root).Automation}
 	inventory := map[string]any{"all": map[string]any{}}
 	err = applyReservedBootstrap(ctx, context.Background(), p, inventory, nil, directory, root, root, python, stub, "human", release)
 	if err == nil {

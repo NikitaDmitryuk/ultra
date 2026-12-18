@@ -104,16 +104,66 @@ def unit_environment(unit, root=Path('/')):
 
 def relocate_spec(spec, old_address, new_public_host):
     """Change owned published endpoints while retaining users, SNI and exits."""
+    validate_recovery_spec(spec)
     old_hosts = {old_address, spec.get('public_host')}
     spec['public_host'] = new_public_host
-    primary = spec.get('primary_xhttp')
-    if primary and primary.get('host') in old_hosts:
+    primary = spec['primary_xhttp']
+    if primary.get('host') in old_hosts:
         primary['host'] = new_public_host
     for key in ('subscription_bridges', 'subscription_preview_bridges', 'public_entries'):
         for entry in spec.get(key, []):
             if entry.get('host') in old_hosts:
                 entry['host'] = new_public_host
     return spec
+
+
+def validate_recovery_spec(spec):
+    """Reject legacy relay transports before restoring or relocating the spec."""
+    if not isinstance(spec, dict):
+        raise ValueError('unsupported_legacy_relay_spec')
+    primary = spec.get('primary_xhttp')
+    if (not isinstance(primary, dict) or type(primary.get('port')) is not int
+            or primary['port'] != 443 or not isinstance(primary.get('host'), str)
+            or not isinstance(primary.get('server_name'), str)
+            or not isinstance(primary.get('path'), str)
+            or type(primary.get('backend_port')) is not int):
+        raise ValueError('unsupported_legacy_relay_spec')
+    obsolete = {
+        'reality', 'mimic_preset', 'apijson', 'plusgaming', 'steamlike',
+        'legacy_public_enabled', 'vless_flow', 'public_xhttp_port',
+        'xhttp_reality_port', 'reality_fingerprints', 'grpc', 'grpc_tls',
+        'grpc_settings', 'grpcsettings', 'grpc_initial_window_size',
+        'public_key', 'short_id', 'xray_wire', 'tunnel_transport', 'tunnel_xmux',
+        'anti_censor_profile', 'profile', 'fragment', 'fragment_disable',
+        'splithttp_padding', 'splithttp_max_chunk_kb',
+    }
+    def contains_legacy(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                normalized = str(key).lower().replace('-', '_')
+                if normalized in obsolete:
+                    return True
+                if normalized in ('security', 'transport', 'network') and isinstance(item, str):
+                    if item.lower() in ('reality', 'grpc', 'grpc_tls') or (normalized == 'transport' and item.lower() == 'tcp'):
+                        return True
+                if contains_legacy(item):
+                    return True
+        elif isinstance(value, list):
+            return any(contains_legacy(item) for item in value)
+        return False
+    for name in ('primary_xhttp', 'public_xhttp_tls', 'splithttp_tls'):
+        value = spec.get(name)
+        if isinstance(value, dict) and any(str(key).lower() in ('mode', 'alpn', 'fingerprint', 'xmux', 'download', 'sni_mode', 'omit_sni') for key in value):
+            raise ValueError('unsupported_legacy_relay_spec')
+    for field in ('subscription_bridges', 'subscription_preview_bridges'):
+        bridges = spec.get(field, [])
+        if not isinstance(bridges, list):
+            raise ValueError('unsupported_legacy_relay_spec')
+        for bridge in bridges:
+            if not isinstance(bridge, dict) or any(str(key).lower() in ('security', 'transport', 'fingerprint') for key in bridge):
+                raise ValueError('unsupported_legacy_relay_spec')
+    if contains_legacy(spec):
+        raise ValueError('unsupported_legacy_relay_spec')
 
 
 def certificate_files(value):
@@ -377,6 +427,10 @@ class Host:
     def install(self):
         state, artifacts = self.unpack()
         self.status['snapshot_at'] = state['snapshot_at']
+        staged_spec = self.stage / 'state/etc/ultra-relay/spec.json'
+        if not staged_spec.is_file():
+            raise ValueError('unsupported_legacy_relay_spec')
+        validate_recovery_spec(json.loads(staged_spec.read_text()))
         install_files(self.stage, state, artifacts)
         spec_path = Path('/etc/ultra-relay/spec.json')
         spec = json.loads(spec_path.read_text())

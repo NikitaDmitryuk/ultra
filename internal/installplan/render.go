@@ -16,8 +16,6 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 	"github.com/NikitaDmitryuk/ultra/internal/install"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
-	"github.com/NikitaDmitryuk/ultra/internal/realitykey"
 )
 
 type DesiredState struct {
@@ -68,21 +66,26 @@ func RenderDesiredStateWithOptions(p *InstallPlan, opts RenderOptions) (*Desired
 	if p.Bridge.ReuseSpec && opts.ExistingBridge.Role != config.RoleBridge {
 		return nil, fmt.Errorf("reuse bridge spec: existing spec role is not bridge")
 	}
-	preset := p.Features.Preset
-	if p.Bridge.ReuseSpec && strings.TrimSpace(opts.ExistingBridge.MimicPreset) != "" {
-		preset = opts.ExistingBridge.MimicPreset
-	}
-	strat, err := mimic.New(preset)
-	if err != nil {
-		return nil, err
-	}
-	mimicHost := strings.TrimSpace(p.Features.SplitHTTPHost)
-	if mimicHost == "" {
-		if p.Bridge.ReuseSpec {
-			mimicHost = strings.TrimSpace(opts.ExistingBridge.SplithttpHost)
+	if p.Bridge.ReuseSpec {
+		checked := *opts.ExistingBridge
+		if err := checked.Validate(); err != nil {
+			return nil, fmt.Errorf("reuse bridge spec: %w", err)
 		}
-		if mimicHost == "" {
-			mimicHost = strat.Host()
+		if len(opts.ExistingBridgeJSON) != 0 {
+			var decoded config.Spec
+			if err := json.Unmarshal(opts.ExistingBridgeJSON, &decoded); err != nil {
+				return nil, fmt.Errorf("reuse bridge spec JSON: %w", err)
+			}
+		}
+	}
+
+	splitHTTPHost := strings.TrimSpace(p.Features.SplitHTTPHost)
+	if splitHTTPHost == "" {
+		if p.Bridge.ReuseSpec {
+			splitHTTPHost = strings.TrimSpace(opts.ExistingBridge.SplithttpHost)
+		}
+		if splitHTTPHost == "" {
+			splitHTTPHost = config.DefaultTunnelHost
 		}
 	}
 	splitPath := strings.TrimSpace(p.Features.SplitHTTPPath)
@@ -91,7 +94,7 @@ func RenderDesiredStateWithOptions(p *InstallPlan, opts RenderOptions) (*Desired
 			splitPath = strings.TrimSpace(opts.ExistingBridge.SplithttpPath)
 		}
 		if splitPath == "" {
-			splitPath = strat.NextPath()
+			splitPath = "/xhttp"
 		}
 	}
 	adminToken := strings.TrimSpace(opts.ExistingAdminToken)
@@ -109,49 +112,15 @@ func RenderDesiredStateWithOptions(p *InstallPlan, opts RenderOptions) (*Desired
 	if p.Features.MainExitDomain != "" {
 		tlsProv = config.TunnelTLSACME
 	}
-	var realitySpec config.RealitySpec
-	if p.Bridge.ReuseSpec {
-		realitySpec = opts.ExistingBridge.Reality
-		if realitySpec.PrivateKey == "" || realitySpec.PublicKey == "" {
-			return nil, fmt.Errorf("reuse bridge spec: existing spec missing reality key material")
-		}
-		if opts.ExistingBridge.TunnelTLSProvision != "" {
-			tlsProv = opts.ExistingBridge.TunnelTLSProvision
-		}
-	} else {
-		rk, err := realitykey.Generate()
-		if err != nil {
-			return nil, fmt.Errorf("reality keys: %w", err)
-		}
-		realitySNI := strings.TrimSpace(p.Bridge.RealitySNI)
-		if realitySNI == "" {
-			host, _, err := net.SplitHostPort(p.Bridge.RealityDest)
-			if err != nil {
-				host = p.Bridge.RealityDest
-			}
-			realitySNI = host
-		}
-		realitySpec = config.RealitySpec{
-			Dest:        p.Bridge.RealityDest,
-			ServerNames: []string{realitySNI},
-			PrivateKey:  rk.PrivateKey,
-			ShortIDs:    []string{""},
-			PublicKey:   rk.PublicKey,
-			SpiderX:     "/",
-		}
+	if p.Bridge.ReuseSpec && opts.ExistingBridge.TunnelTLSProvision != "" {
+		tlsProv = opts.ExistingBridge.TunnelTLSProvision
 	}
 	splitTLS := config.SplitHTTPTLSSpec{}
 	if p.Bridge.ReuseSpec {
 		splitTLS = opts.ExistingBridge.SplitHTTPTLS
 	}
 	if splitTLS.ServerName == "" {
-		splitTLS.ServerName = mimicHost
-	}
-	if len(splitTLS.Alpn) == 0 {
-		splitTLS.Alpn = []string{"h2"}
-	}
-	if splitTLS.Fingerprint == "" {
-		splitTLS.Fingerprint = "chrome"
+		splitTLS.ServerName = splitHTTPHost
 	}
 	tunnelIDs := make(map[string]string, len(p.Exits))
 	for _, ex := range p.Exits {
@@ -162,14 +131,12 @@ func RenderDesiredStateWithOptions(p *InstallPlan, opts RenderOptions) (*Desired
 	bridgeSpec := &config.Spec{
 		SchemaVersion:      config.CurrentSpecSchemaVersion,
 		Role:               config.RoleBridge,
-		MimicPreset:        strat.Name(),
-		SplithttpHost:      mimicHost,
+		SplithttpHost:      splitHTTPHost,
 		TunnelTLSProvision: tlsProv,
 		ListenAddress:      "0.0.0.0",
 		VLESSPort:          p.Bridge.VLESSPort,
 		AdminListen:        p.Bridge.AdminListen,
 		PublicHost:         p.Bridge.PublicHost,
-		Reality:            realitySpec,
 		Exit: config.ExitTunnelSpec{
 			Address:    firstExit.DialAddr,
 			Port:       firstExit.Port,
@@ -177,13 +144,22 @@ func RenderDesiredStateWithOptions(p *InstallPlan, opts RenderOptions) (*Desired
 		},
 		SplithttpPath:   splitPath,
 		SplitHTTPTLS:    splitTLS,
-		TunnelTransport: config.TunnelTransport(p.Features.Transport),
 		GeoAssetsDir:    path.Join(p.Bridge.RemoteDir, "geo"),
 		GeositeExitTags: []string{"ru-blocked-all"},
 	}
 	if p.Bridge.ReuseSpec {
 		if err := applyBridgeOverlay(bridgeSpec, opts.ExistingBridge); err != nil {
 			return nil, err
+		}
+	}
+	if !p.Bridge.ReuseSpec && p.Automation != nil && p.Automation.Ingress != nil {
+		ingress := p.Automation.Ingress
+		bridgeSpec.PrimaryXHTTP = &config.PrimaryXHTTPIngress{
+			Host:        ingress.PublicHost,
+			BackendPort: ingress.BackendPort,
+			PublicXHTTPTLSSpec: config.PublicXHTTPTLSSpec{
+				Port: 443, ServerName: ingress.Domain, Path: ingress.Path,
+			},
 		}
 	}
 	applyExitPingFeatures(bridgeSpec, p.Features)
@@ -199,11 +175,6 @@ func RenderDesiredStateWithOptions(p *InstallPlan, opts RenderOptions) (*Desired
 	}
 	if p.Bot.Enabled || p.Features.BotTelegramProxy {
 		bridgeSpec.BotTelegramProxy = &config.BotTelegramProxySpec{Enabled: true}
-	}
-	if p.Features.DisableVLESSFlow {
-		bridgeSpec.VLESSFlow = "none"
-	} else {
-		bridgeSpec.VLESSFlow = p.Features.VLESSFlow
 	}
 	var credentialDSN string
 	if p.Database.Enabled && p.Secrets.DatabaseCredentialsFile != "" {
@@ -287,7 +258,7 @@ func RenderDesiredStateWithOptions(p *InstallPlan, opts RenderOptions) (*Desired
 		AdminToken:       adminToken,
 		TunnelUUIDs:      make(map[string]string, len(p.Exits)),
 		SplitHTTPPath:    splitPath,
-		SplitHTTPHost:    mimicHost,
+		SplitHTTPHost:    splitHTTPHost,
 		DBDSN:            dbDSN,
 		PostgresConfig:   pgCfg,
 		BridgeSpecObject: bridgeSpec,
@@ -304,17 +275,15 @@ func RenderDesiredStateWithOptions(p *InstallPlan, opts RenderOptions) (*Desired
 			SchemaVersion:      config.CurrentSpecSchemaVersion,
 			Role:               config.RoleExit,
 			ExitPing:           bridgeSpec.ExitPing,
-			MimicPreset:        strat.Name(),
-			SplithttpHost:      mimicHost,
+			SplithttpHost:      splitHTTPHost,
 			TunnelTLSProvision: tlsProv,
 			ListenAddress:      "0.0.0.0",
 			VLESSPort:          ex.Port,
 			Exit: config.ExitTunnelSpec{
 				TunnelUUID: tid,
 			},
-			SplithttpPath:   splitPath,
-			SplitHTTPTLS:    splitTLS,
-			TunnelTransport: config.TunnelTransport(p.Features.Transport),
+			SplithttpPath: splitPath,
+			SplitHTTPTLS:  splitTLS,
 			ExitCertPaths: config.CertPaths{
 				CertFile: path.Join(p.Bridge.RemoteDir, "fullchain.pem"),
 				KeyFile:  path.Join(p.Bridge.RemoteDir, "privkey.pem"),
@@ -487,7 +456,6 @@ func applyBridgeOverlay(dst *config.Spec, src *config.Spec) error {
 	dst.Stats = src.Stats
 	dst.SubscriptionBridges = append([]config.SubscriptionBridge(nil), src.SubscriptionBridges...)
 	dst.PrimaryXHTTP = src.PrimaryXHTTP
-	dst.LegacyPublicEnabled = src.LegacyPublicEnabled
 	dst.ExperimentalProfileFile = src.ExperimentalProfileFile
 	dst.GatewayVLESSPort = src.GatewayVLESSPort
 	dst.PublicXHTTPTLS = src.PublicXHTTPTLS
@@ -512,13 +480,6 @@ func applyBridgeOverlay(dst *config.Spec, src *config.Spec) error {
 	if src.SplitRouting != nil {
 		v := *src.SplitRouting
 		dst.SplitRouting = &v
-	}
-	if src.XrayWire != nil {
-		cpy := *src.XrayWire
-		if len(src.XrayWire.SniffingDestOverride) > 0 {
-			cpy.SniffingDestOverride = append([]string(nil), src.XrayWire.SniffingDestOverride...)
-		}
-		dst.XrayWire = &cpy
 	}
 
 	if src.BotTelegramProxy != nil {
@@ -551,19 +512,7 @@ func randomHex(n int) (string, error) {
 
 func buildAntiCensor(p *InstallPlan, exit bool) *config.AntiCensorSpec {
 	a := &config.AntiCensorSpec{
-		Profile:             p.Features.AntiCensorProfile,
-		DisableDOH:          p.Features.DisableDOH,
-		SplitHTTPPadding:    p.Features.SplitHTTPPadding,
-		SplitHTTPMaxChunkKB: p.Features.SplitHTTPMaxChunkKB,
-	}
-	if !exit {
-		a.PublicXHTTPPort = p.Features.PublicXHTTPPort
-		if p.Features.DisableFragment {
-			a.Fragment = &config.FragmentSpec{Packets: ""}
-		}
-		if p.Features.RealityFingerprintsCSV != "" {
-			a.RealityFingerprints = splitComma(p.Features.RealityFingerprintsCSV)
-		}
+		DisableDOH: p.Features.DisableDOH,
 	}
 	if exit && p.Features.WARP {
 		a.WARPProxy = true

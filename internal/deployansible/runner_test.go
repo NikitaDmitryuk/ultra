@@ -37,7 +37,6 @@ func fixture(t *testing.T) (string, ExitRequest) {
 		Spec: config.Spec{
 			ExitCertPaths: config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
 			Role:          config.RoleExit,
-			MimicPreset:   "steamlike",
 			ListenAddress: "0.0.0.0",
 			VLESSPort:     8443,
 			Exit:          config.ExitTunnelSpec{TunnelUUID: "11111111-2222-3333-4444-555555555555"},

@@ -2,6 +2,17 @@
 - name: Validate the relay deployment contract
   ansible.builtin.assert:
     that:
+      - ultra_spec.xray_wire is not defined
+      - ultra_spec.tunnel_transport is not defined
+      - ultra_spec.tunnel_xmux is not defined
+      - ultra_spec.splithttp_tls.alpn is not defined
+      - ultra_spec.splithttp_tls.fingerprint is not defined
+      - "'sni_mode' not in (ultra_spec.splithttp_tls | default({}))"
+      - "'omit_sni' not in (ultra_spec.splithttp_tls | default({}))"
+      - "'profile' not in (ultra_spec.anti_censor | default({}))"
+      - "'fragment' not in (ultra_spec.anti_censor | default({}))"
+      - "'splithttp_padding' not in (ultra_spec.anti_censor | default({}))"
+      - "'splithttp_max_chunk_kb' not in (ultra_spec.anti_censor | default({}))"
       - ultra_spec.role in ['exit', 'bridge']
       - ultra_spec.role != 'exit' or ultra_bridge_ipv4 is ansible.builtin.match('^[0-9.]+$')
       - ultra_spec.vless_port | int > 0
@@ -24,7 +35,8 @@
         not relay_unit_current.stat.exists or
         ((ultra_preserve_primary | default(false) | bool) and relay_unit_current.stat.islnk and relay_unit_current.stat.lnk_source == '/dev/null') or
         relay_unit_current.stat.checksum == (lookup('template', 'ultra-relay.service.j2') | hash('sha256')) or
-        relay_unit_current.stat.checksum == (ultra_previous_relay_unit_sha256 | default(''))
+        relay_unit_current.stat.checksum == (ultra_previous_relay_unit_sha256 | default('')) or
+        relay_unit_current.stat.checksum == '22814726911fc15d6bf437a92adcd92fe6268acf2a6a00a3623562416a86d815'
     fail_msg: relay_service_definition_requires_explicit_adoption
 - name: Validate canonical exit certificate paths
   ansible.builtin.assert:

@@ -37,7 +37,7 @@ tmp="${manifest}.tmp"
   printf '  "source_commit": "%s",\n' "$SOURCE_COMMIT"
   printf '  "capabilities": ["service-access-v1", "provider-pool-quota-v1", "lifecycle-gate-v1", "ansible-deploy-v1", "supervised-deploy-v1", "bridge-preflight-closure-v1", "recovery-preparation-v1"],\n'
   printf '  "database_schema_min": 24,\n'
-  printf '  "database_schema_max": 26,\n'
+  printf '  "database_schema_max": 28,\n'
   printf '  "assets": [\n'
   first=1
   for file in \
@@ -54,6 +54,7 @@ tmp="${manifest}.tmp"
     ultra-ansible-runtime-linux-amd64.tar.gz \
     ultra-ansible-runtime-linux-arm64.tar.gz \
     mobile-bootstrap.sh \
+    ssh-direct-socket.py \
     checksums.txt; do
     path="${DIST_DIR}/${file}"
     [[ -f "$path" && -s "$path" ]] || { echo "release manifest: missing or empty asset: $file" >&2; rm -f "$tmp"; exit 1; }

@@ -285,14 +285,11 @@ func TestSubscriptionDefaultAndRestrictedPreview(t *testing.T) {
 	spec := &config.Spec{Role: config.RoleBridge, DevMode: true, PublicHost: "localhost", VLESSPort: 443, HappDefaultJSON: true,
 		SubscriptionPreviewBridges: []config.SubscriptionBridge{
 			{
-				ID:          "test",
-				Host:        "test.example",
-				Port:        443,
-				Security:    "tls",
-				Transport:   "xhttp",
-				ServerName:  "test.example",
-				Path:        "/vpn",
-				Fingerprint: "firefox",
+				ID:         "test",
+				Host:       "test.example",
+				Port:       443,
+				ServerName: "test.example",
+				Path:       "/vpn",
 			},
 		}}
 	server, err := NewServer("127.0.0.1:0", "secret", newFakeUserManager(), nil, spec, nil, nil, nil, nil, nil)
@@ -333,14 +330,11 @@ func TestSubscriptionDefaultAndRestrictedPreview(t *testing.T) {
 	spec.SubscriptionPreviewBridges = append(
 		spec.SubscriptionPreviewBridges,
 		config.SubscriptionBridge{
-			ID:          "reserve",
-			Host:        "reserve.example",
-			Port:        24443,
-			Security:    "reality",
-			Transport:   "tcp",
-			PublicKey:   strings.Repeat("A", 43),
-			ServerName:  "example.com",
-			Fingerprint: "firefox",
+			ID:         "reserve",
+			Host:       "reserve.example",
+			Port:       24443,
+			ServerName: "reserve.example",
+			Path:       "/reserve",
 		},
 	)
 	if w := request("format=happ&preview=reserve-test", "Happ/3"); w.Code != 200 {

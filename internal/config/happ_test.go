@@ -7,25 +7,17 @@ import (
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
-	"github.com/NikitaDmitryuk/ultra/internal/realitykey"
 	"github.com/xtls/xray-core/core"
 )
 
 func TestHappProfilePublicBridges(t *testing.T) {
-	keys, err := realitykey.Generate()
-	if err != nil {
-		t.Fatal(err)
-	}
 	spec := &Spec{SubscriptionBridges: []SubscriptionBridge{
-		{ID: "ekb", Host: "ekb.example.com", Port: 443, PublicKey: keys.PublicKey, ServerName: "example.com", ShortID: "ab12"},
+		{ID: "ekb", Host: "ekb.example.com", Port: 443, ServerName: "ekb.example.com", Path: "/vpn"},
 		{
 			ID:         "kzn",
 			Host:       "kzn.example.com",
 			Port:       8443,
-			PublicKey:  keys.PublicKey,
-			ServerName: "example.com",
-			ShortID:    "0123456789abcdef",
-			Transport:  "xhttp",
+			ServerName: "kzn.example.com",
 			Path:       "/vpn",
 		},
 	}}
@@ -71,13 +63,6 @@ func TestHappProfilePublicBridges(t *testing.T) {
 		func(b *SubscriptionBridge) { b.ID = "ekb" },
 		func(b *SubscriptionBridge) { b.Port = 0 },
 		func(b *SubscriptionBridge) { b.Host = "host/path" },
-		func(b *SubscriptionBridge) { b.Transport = "unknown" },
-		func(b *SubscriptionBridge) { b.PublicKey = "" },
-		func(b *SubscriptionBridge) { b.PublicKey = "not-a-key" },
-		func(b *SubscriptionBridge) { b.PublicKey = keys.PublicKey + "=" },
-		func(b *SubscriptionBridge) { b.ShortID = "zz" },
-		func(b *SubscriptionBridge) { b.ShortID = "abc" },
-		func(b *SubscriptionBridge) { b.ShortID = "0123456789abcdef00" },
 	} {
 		copySpec := *spec
 		copySpec.SubscriptionBridges = append([]SubscriptionBridge(nil), spec.SubscriptionBridges...)
@@ -88,11 +73,7 @@ func TestHappProfilePublicBridges(t *testing.T) {
 	}
 }
 
-func TestHappMixedTLSRealityEndpoints(t *testing.T) {
-	keys, err := realitykey.Generate()
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestHappTLSOnlyEndpoints(t *testing.T) {
 	spec := &Spec{
 		PrimaryXHTTP: &PrimaryXHTTPIngress{
 			Host:               "primary.example",
@@ -105,19 +86,15 @@ func TestHappMixedTLSRealityEndpoints(t *testing.T) {
 				ID:         "https",
 				Host:       "primary.example",
 				Port:       443,
-				Security:   "tls",
-				Transport:  "xhttp",
 				ServerName: "primary.example",
 				Path:       "/vpn",
 			},
 			{
-				ID:         "reality",
-				Host:       "192.0.2.1",
+				ID:         "reserve",
+				Host:       "reserve.example",
 				Port:       24443,
-				Transport:  "tcp",
-				PublicKey:  keys.PublicKey,
-				ServerName: "example.com",
-				ShortID:    "ab12",
+				ServerName: "reserve.example",
+				Path:       "/reserve",
 			},
 		},
 	}
@@ -131,10 +108,10 @@ func TestHappMixedTLSRealityEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := profile["outbounds"].([]any)
-	for i, security := range []string{"tls", "reality"} {
+	for i := 0; i < 2; i++ {
 		endpoint := out[i+1].(map[string]any)
 		stream := endpoint["streamSettings"].(map[string]any)
-		if stream["security"] != security {
+		if stream["security"] != "tls" {
 			t.Fatal("wrong transport", stream)
 		}
 		next := endpoint["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)
@@ -142,7 +119,7 @@ func TestHappMixedTLSRealityEndpoints(t *testing.T) {
 			t.Fatal("credentials changed between transports")
 		}
 	}
-	for _, mutate := range []func(*SubscriptionBridge){func(b *SubscriptionBridge) { b.Security = "unknown" }, func(b *SubscriptionBridge) { b.Transport = "tcp" }, func(b *SubscriptionBridge) { b.PublicKey = keys.PublicKey }, func(b *SubscriptionBridge) { b.Path = "" }} {
+	for _, mutate := range []func(*SubscriptionBridge){func(b *SubscriptionBridge) { b.Path = "" }} {
 		candidate := *spec
 		candidate.SubscriptionBridges = append([]SubscriptionBridge(nil), spec.SubscriptionBridges...)
 		mutate(&candidate.SubscriptionBridges[0])
@@ -153,31 +130,20 @@ func TestHappMixedTLSRealityEndpoints(t *testing.T) {
 }
 
 func TestHappFaultPreviewPreservesBalancerAndIsolation(t *testing.T) {
-	keys, err := realitykey.Generate()
-	if err != nil {
-		t.Fatal(err)
-	}
 	spec := &Spec{SubscriptionBridges: []SubscriptionBridge{
 		{
-			ID:          "primary",
-			Host:        "primary.example",
-			Port:        443,
-			Security:    "tls",
-			Transport:   "xhttp",
-			ServerName:  "primary.example",
-			Path:        "/vpn",
-			Fingerprint: "firefox",
+			ID:         "primary",
+			Host:       "primary.example",
+			Port:       443,
+			ServerName: "primary.example",
+			Path:       "/vpn",
 		},
 		{
-			ID:          "reserve",
-			Host:        "reserve.example",
-			Port:        24443,
-			Security:    "reality",
-			Transport:   "tcp",
-			PublicKey:   keys.PublicKey,
-			ServerName:  "example.com",
-			ShortID:     "ab12",
-			Fingerprint: "firefox",
+			ID:         "reserve",
+			Host:       "reserve.example",
+			Port:       24443,
+			ServerName: "reserve.example",
+			Path:       "/reserve",
 		},
 	}}
 	profiles, err := BuildHappFaultProfiles(spec, auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee"})

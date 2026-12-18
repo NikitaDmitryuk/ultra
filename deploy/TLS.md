@@ -1,16 +1,15 @@
-# TLS между узлами bridge и exit (splithttp)
+# TLS между узлами bridge и exit (XHTTP)
 
 Сегмент **bridge** → **exit** использует VLESS/XHTTP/TLS. Для новой установки
 задайте `MAIN_EXIT_DOMAIN=tunnel.example.com`: DNS A этого имени указывает на
 `MAIN_EXIT_IP`, bridge подключается к явному IP exit, передавая это имя в TLS SNI
 и HTTP Host. Используется проверка публичного CA и имени, без `allowInsecure`
-и без pin leaf-сертификата. Публичные варианты Happ VLESS/XHTTP/TLS и
-VLESS/TCP/REALITY на bridge от этой настройки не меняются.
+и без pin leaf-сертификата. Клиентский ingress использует XHTTP/TLS.
 
-Канонический `install.config` больше не принимает `PRESET`. В управляемом
-режиме не добавляются придуманные Steam/API заголовки; XHTTP использует
-детерминированный путь `/ultra-xhttp` или явно заданный `SPLITHTTP_PATH`.
-Padding и остальные настройки XHTTP сохраняются.
+Канонический `install.config` не содержит отдельного блока Xray connection
+settings. Транспорт, режим, ALPN, TLS fingerprint и XMUX фиксирует renderer;
+оператор задаёт только инфраструктуру и необходимые endpoint identity. В
+управляемом режиме не добавляются придуманные Steam/API заголовки.
 
 ## Управляемый сертификат отдельного exit
 
@@ -108,8 +107,11 @@ host-local состояние операция останавливается; b
 
 ## Согласование SNI, сертификата и Host
 
-- В сгенерированной конфигурации ядра для splithttp задаются **`serverName` / uTLS fingerprint** и HTTP **`host`** (из пресета mimic).
-- Сторона front проверяет сертификат сервера в соответствии с `splithttp_tls.server_name` (если пусто — подставляется host пресета).
+- Renderer задаёт фиксированные Xray transport options; generated role spec
+  сохраняет только endpoint Host/SNI/path/certificate identity. Поле
+  `splithttp` в Xray JSON — внутренний network enum pinned core, не пользовательский
+  selector. `mimic_preset` удалён и decoder его отклоняет.
+- Сторона front проверяет сертификат сервера в соответствии с `splithttp_tls.server_name`.
 - **Рекомендация:** имя в сертификате back (SAN/CN) и `splithttp_tls.server_name` должны быть согласованы: либо **свой домен** на back с валидным публичным сертификатом, либо режим `self_signed` с пониманием ограничений.
 
 ## ACME и только IP
@@ -124,8 +126,8 @@ CN/SNI должны совпасть с тем, что ожидает front (о�
 openssl req -x509 -newkey rsa:2048 \
   -keyout /etc/ultra-relay/privkey.pem \
   -out /etc/ultra-relay/fullchain.pem \
-  -days 3650 -nodes -subj "/CN=splithttp.invalid" \
-  -addext "subjectAltName=DNS:splithttp.invalid"
+  -days 3650 -nodes -subj "/CN=tunnel.example.invalid" \
+  -addext "subjectAltName=DNS:tunnel.example.invalid"
 ```
 
 Нужен **SAN** (не только CN): иначе при проверке имени хоста Go 1.23+ выдаёт `certificate relies on legacy Common Name field, use SANs instead`.

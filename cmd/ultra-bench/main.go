@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -33,6 +32,34 @@ type sample struct {
 	FirstMS   int64  `json:"first_byte_ms"`
 	TotalMS   int64  `json:"total_ms"`
 	Error     string `json:"error,omitempty"`
+}
+
+func summarize(target string, entries []sample) map[string]any {
+	first, connect := []int64{}, []int64{}
+	throughput := []float64{}
+	errors := 0
+	for _, s := range entries {
+		if s.Error != "" {
+			errors++
+			continue
+		}
+		first = append(first, s.FirstMS)
+		connect = append(connect, s.ConnectMS)
+		if s.TotalMS > 0 {
+			throughput = append(throughput, float64(s.Bytes)*8/float64(s.TotalMS)/1000)
+		}
+	}
+	return map[string]any{
+		"summary":             target,
+		"requests":            len(entries),
+		"error_fraction":      float64(errors) / float64(len(entries)),
+		"ttfb_median_ms":      percentile(first, .5),
+		"ttfb_p95_ms":         percentile(first, .95),
+		"connect_median_ms":   percentile(connect, .5),
+		"connect_p95_ms":      percentile(connect, .95),
+		"throughput_p50_mbps": percentileFloat(throughput, .5),
+		"throughput_p95_mbps": percentileFloat(throughput, .95),
+	}
 }
 
 func measure(ctx context.Context, c *http.Client, target string, total *atomic.Int64) sample {
@@ -88,6 +115,8 @@ func run() error {
 		"comma-separated HTTPS GET targets",
 	)
 	proxyURL := flag.String("proxy", "", "explicit http:// or socks5h:// proxy, empty means direct")
+	outboundInterface := flag.String("interface", "", "Linux interface for non-loopback outbound sockets")
+	dnsServer := flag.String("dns-server", "", "explicit DNS IP:port used with -interface instead of the OS resolver addresses")
 	repeats := flag.Int("repeat", 5, "repetitions")
 	streams := flag.Int("streams", 1, "parallel streams (1 or 4)")
 	duration := flag.Duration("duration", 0, "repeat for at least this duration, e.g. 5m")
@@ -102,9 +131,13 @@ func run() error {
 			return fmt.Errorf("targets must be HTTPS URLs without credentials")
 		}
 	}
+	dialer, err := interfaceDialer(*outboundInterface, *dnsServer)
+	if err != nil {
+		return err
+	}
 	tr := &http.Transport{
 		Proxy:               nil,
-		DialContext:         (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+		DialContext:         dialer.DialContext,
 		TLSHandshakeTimeout: 5 * time.Second,
 		DisableKeepAlives:   true,
 	}
@@ -170,34 +203,25 @@ func run() error {
 		}
 	}
 	for target, entries := range samples {
-		first, connect := []int64{}, []int64{}
-		errors := 0
-		for _, s := range entries {
-			if s.Error != "" {
-				errors++
-				continue
-			}
-			first = append(first, s.FirstMS)
-			connect = append(connect, s.ConnectMS)
-		}
-		emit(
-			map[string]any{
-				"summary":           target,
-				"requests":          len(entries),
-				"error_fraction":    float64(errors) / float64(len(entries)),
-				"ttfb_median_ms":    percentile(first, .5),
-				"ttfb_p95_ms":       percentile(first, .95),
-				"connect_median_ms": percentile(connect, .5),
-				"connect_p95_ms":    percentile(connect, .95),
-			},
-		)
+		emit(summarize(target, entries))
 	}
 	if failures.Load() > 0 {
+		if *outboundInterface != "" {
+			return fmt.Errorf("%d unsuccessful transfers with interface binding; a loopback DNS stub may require -dns-server IP:port", failures.Load())
+		}
 		return fmt.Errorf("%d unsuccessful transfers", failures.Load())
 	}
 	return nil
 }
 func percentile(values []int64, p float64) any {
+	if len(values) == 0 {
+		return nil
+	}
+	slices.Sort(values)
+	return values[int(math.Ceil(float64(len(values))*p))-1]
+}
+
+func percentileFloat(values []float64, p float64) any {
 	if len(values) == 0 {
 		return nil
 	}

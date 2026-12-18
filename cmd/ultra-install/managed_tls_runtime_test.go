@@ -25,13 +25,11 @@ func managedTLSRuntimeFixture(t *testing.T) (runtimeHostStore, runtimeHostReques
 	r.Features.MainExitDomain = "tunnel.example.com"
 	r.Features.SplitHTTPHost = r.Features.MainExitDomain
 	r.Features.SplitHTTPPath = "/ultra-xhttp"
-	r.Features.Preset, r.Features.Transport = "standard", "splithttp"
+
 	spec := config.Spec{
 		SchemaVersion:      config.CurrentSpecSchemaVersion,
 		Role:               config.RoleExit,
 		VLESSPort:          9443,
-		MimicPreset:        "standard",
-		TunnelTransport:    config.TunnelTransportSplitHTTP,
 		TunnelTLSProvision: config.TunnelTLSACME,
 		SplithttpHost:      r.Features.MainExitDomain,
 		SplithttpPath:      r.Features.SplitHTTPPath,
@@ -39,7 +37,6 @@ func managedTLSRuntimeFixture(t *testing.T) (runtimeHostStore, runtimeHostReques
 		ExitCertPaths:      config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
 	}
 	spec.SplitHTTPTLS.ServerName = r.Features.MainExitDomain
-	spec.SplitHTTPTLS.SNIMode = "send"
 	raw, _ := json.Marshal(spec)
 	if err := os.WriteFile(s.path(runtimeHostFiles[0]), raw, 0640); err != nil {
 		t.Fatal(err)
@@ -53,7 +50,7 @@ func managedTLSRuntimeFixture(t *testing.T) (runtimeHostStore, runtimeHostReques
 		TunnelIdentityDigest: fmt.Sprintf("%x", sum),
 	}
 	installed, _ := runtimeHostInstalledIdentity(raw)
-	baseline, _ := json.Marshal(runtimeHostAttestation{desired, installed})
+	baseline, _ := json.Marshal(runtimeHostAttestation{DesiredIdentity: desired, RuntimeIdentity: installed})
 	if err := os.WriteFile(s.path(runtimeHostIdentityFile), baseline, 0600); err != nil {
 		t.Fatal(err)
 	}

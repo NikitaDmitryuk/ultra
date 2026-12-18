@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -811,28 +812,15 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	checks := map[string]diagnosticCheck{}
-	publicAddr := fmt.Sprintf("%s:%d", strings.TrimSpace(s.spec.PublicHost), s.spec.VLESSPort)
-	if strings.TrimSpace(s.spec.PublicHost) == "" {
-		checks["public_tcp_reality"] = diagnosticCheck{OK: false, Message: "public_host is empty"}
-	} else if rtt, err := probe.DialTCP(ctx, publicAddr); err == nil {
-		checks["public_tcp_reality"] = diagnosticCheck{OK: true, Message: publicAddr, LatencyMS: rtt.Milliseconds()}
-	} else {
-		checks["public_tcp_reality"] = diagnosticCheck{OK: false, Message: err.Error()}
-	}
-
-	xhttpPort := 0
-	if s.spec.AntiCensor != nil {
-		xhttpPort = s.spec.AntiCensor.PublicXHTTPPort
-	}
-	if xhttpPort > 0 {
-		addr := fmt.Sprintf("%s:%d", strings.TrimSpace(s.spec.PublicHost), xhttpPort)
+	if s.spec.PrimaryXHTTPIsPublished() {
+		addr := net.JoinHostPort(strings.TrimSpace(s.spec.PrimaryXHTTP.Host), strconv.Itoa(s.spec.PrimaryXHTTP.Port))
 		if rtt, err := probe.DialTCP(ctx, addr); err == nil {
-			checks["public_xhttp_reality"] = diagnosticCheck{OK: true, Message: addr, LatencyMS: rtt.Milliseconds()}
+			checks["public_xhttp_tls"] = diagnosticCheck{OK: true, Message: addr, LatencyMS: rtt.Milliseconds()}
 		} else {
-			checks["public_xhttp_reality"] = diagnosticCheck{OK: false, Message: err.Error()}
+			checks["public_xhttp_tls"] = diagnosticCheck{OK: false, Message: err.Error()}
 		}
 	} else {
-		checks["public_xhttp_reality"] = diagnosticCheck{OK: false, Message: "anti_censor.public_xhttp_port is not enabled"}
+		checks["public_xhttp_tls"] = diagnosticCheck{OK: false, Message: "published XHTTP/TLS ingress is not configured"}
 	}
 
 	dohEnabled := !s.spec.DevMode && (s.spec.AntiCensor == nil || !s.spec.AntiCensor.DisableDOH)
@@ -885,12 +873,9 @@ func (s *Server) handleHardening(w http.ResponseWriter, r *http.Request) {
 	}
 	dohEnabled := !s.spec.DevMode && (s.spec.AntiCensor == nil || !s.spec.AntiCensor.DisableDOH)
 	checks["doh"] = diagnosticCheck{OK: dohEnabled}
-	checks["public_xhttp_inbound"] = diagnosticCheck{OK: s.spec.AntiCensor != nil && s.spec.AntiCensor.PublicXHTTPPort > 0}
-	if !checks["public_xhttp_inbound"].OK {
-		checks["public_xhttp_inbound"] = diagnosticCheck{
-			OK:      false,
-			Message: "fallback profile exported, but no extra public XHTTP inbound is enabled",
-		}
+	checks["public_xhttp_tls"] = diagnosticCheck{OK: s.spec.PrimaryXHTTPIsPublished() || s.spec.PublicXHTTPTLS != nil}
+	if !checks["public_xhttp_tls"].OK {
+		checks["public_xhttp_tls"] = diagnosticCheck{OK: false, Message: "published XHTTP/TLS ingress is not configured"}
 	}
 	warpEnabled := s.spec.AntiCensor != nil && s.spec.AntiCensor.WARPProxy
 	checks["warp_udp_warning"] = diagnosticCheck{OK: !warpEnabled, Message: "WARP disabled"}

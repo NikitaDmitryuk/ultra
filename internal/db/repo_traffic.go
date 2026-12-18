@@ -157,18 +157,15 @@ func (r *TrafficRepo) RecordSamples(ctx context.Context, samples []TrafficSample
 
 // GetMonthlyAll returns monthly totals for every user in the given year/month.
 func (r *TrafficRepo) GetMonthlyAll(ctx context.Context, year, month int) ([]MonthlyTotal, error) {
-	out := []MonthlyTotal{}
-	err := r.db.orm.WithContext(ctx).
-		Table("monthly_traffic").
-		Where("year = ? AND month = ?", int32(year), int32(month)).
-		Order("user_uuid").
-		Find(&out).
-		Error
+	rows, err := r.db.Queries.GetMonthlyAll(ctx, sqlc.GetMonthlyAllParams{Year: int32(year), Month: int32(month)})
 	if err != nil {
 		return nil, err
 	}
-	for i := range out {
-		out[i].TotalBytes = out[i].UplinkBytes + out[i].DownlinkBytes
+	out := make([]MonthlyTotal, 0, len(rows))
+	for _, row := range rows {
+		total := MonthlyTotal{UserUUID: fromPGUUID(row.UserUuid), Year: int(row.Year), Month: int(row.Month), UplinkBytes: row.UplinkBytes, DownlinkBytes: row.DownlinkBytes}
+		total.TotalBytes = total.UplinkBytes + total.DownlinkBytes
+		out = append(out, total)
 	}
 	return out, nil
 }
@@ -181,18 +178,17 @@ func (r *TrafficRepo) GetMonthlyUser(ctx context.Context, userUUID string, year,
 		return MonthlyTotal{UserUUID: userUUID, Year: year, Month: month}, err
 	}
 	t := MonthlyTotal{UserUUID: userUUID, Year: year, Month: month}
-	err = cloudLookupError(
-		r.db.orm.WithContext(ctx).
-			Table("monthly_traffic").
-			Where("user_uuid = ? AND year = ? AND month = ?", fromPGUUID(pgUUID), int32(year), int32(month)).
-			Take(&t).
-			Error,
-	)
+	row, err := r.db.Queries.GetMonthlyUser(ctx, sqlc.GetMonthlyUserParams{UserUuid: pgUUID, Year: int32(year), Month: int32(month)})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return MonthlyTotal{UserUUID: userUUID, Year: year, Month: month}, nil
 	}
+	if err != nil {
+		return t, err
+	}
+	t.UplinkBytes = row.UplinkBytes
+	t.DownlinkBytes = row.DownlinkBytes
 	t.TotalBytes = t.UplinkBytes + t.DownlinkBytes
-	return t, err
+	return t, nil
 }
 
 // GetMonthlyHistory returns total traffic across all users for the last N calendar months,

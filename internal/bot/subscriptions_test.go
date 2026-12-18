@@ -7,8 +7,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
 func TestPublicSubscriptionProxy(t *testing.T) {
@@ -24,7 +22,7 @@ func TestPublicSubscriptionProxy(t *testing.T) {
 	}))
 	defer upstream.Close()
 	b := &Bot{adminAPIURL: upstream.URL, adminAPIToken: "admin-secret"}
-	b.self.Store(&tgbotapi.User{UserName: "ultra_test_bot"})
+	b.self.Store(&telegramUser{UserName: "ultra_test_bot"})
 	mux := http.NewServeMux()
 	b.registerMiniAppRoutes(mux)
 	for _, part := range []string{"invalid", token} {

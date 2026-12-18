@@ -5,21 +5,23 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
+	"github.com/NikitaDmitryuk/ultra/internal/db/sqlc"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/xtls/xray-core/common/uuid"
-	"gorm.io/gorm"
 )
 
 var ErrEnrollmentDenied = errors.New("enrollment unavailable")
 
 type Member struct {
-	SubscriptionReissue *MemberReissue `json:"subscription_reissue,omitempty" gorm:"serializer:json"`
+	SubscriptionReissue *MemberReissue `json:"subscription_reissue,omitempty"`
 	LastTrafficAt       *time.Time     `json:"last_traffic_at"`
 	UUID                string         `json:"uuid"`
 	TelegramID          int64          `json:"telegram_id"`
@@ -63,31 +65,55 @@ func NewOpaqueToken() (string, error) {
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
-func (r *MemberRepo) memberQuery(ctx context.Context) *gorm.DB {
-	return r.db.orm.WithContext(ctx).
-		Table("users").
-		Select("uuid, telegram_id, name, is_active AS active, enrollment_source AS source, enrolled_at, member_pending AS pending, preferred_exit_id, "+memberReissueProjection+" AS subscription_reissue, (?) AS last_traffic_at", r.db.orm.Table("monthly_traffic AS t").Select("MAX(t.updated_at)").Where("t.user_uuid = users.uuid AND t.uplink_bytes + t.downlink_bytes > 0")).
-		Where("enrollment_source IS NOT NULL")
+func membershipFromRow(row sqlc.ListMembershipRowsRow) (Member, error) {
+	m := Member{UUID: fromPGUUID(row.Uuid), TelegramID: row.TelegramID, Name: row.Name,
+		Active: row.IsActive, Source: row.Source, EnrolledAt: timeFromPG(row.EnrolledAt), Pending: row.MemberPending}
+	if row.PreferredExitID.Valid {
+		value := fromPGUUID(row.PreferredExitID)
+		m.PreferredExitID = &value
+	}
+	if row.LastTrafficAt.Valid {
+		value := row.LastTrafficAt.Time
+		m.LastTrafficAt = &value
+	}
+	if row.SubscriptionReissue != "" {
+		if err := json.Unmarshal([]byte(row.SubscriptionReissue), &m.SubscriptionReissue); err != nil {
+			return Member{}, err
+		}
+	}
+	return m, nil
 }
 func (r *MemberRepo) Get(ctx context.Context, id int64) (Member, error) {
-	var m Member
-	e := cloudLookupError(r.memberQuery(ctx).Where("telegram_id = ?", id).Take(&m).Error)
-	return m, e
+	rows, err := r.db.Queries.ListMembershipRows(ctx, pgtype.Int8{Int64: id, Valid: true})
+	if err != nil {
+		return Member{}, err
+	}
+	if len(rows) == 0 {
+		return Member{}, pgx.ErrNoRows
+	}
+	return membershipFromRow(rows[0])
 }
 func (r *MemberRepo) List(ctx context.Context) ([]Member, error) {
-	out := []Member{}
-	e := r.memberQuery(ctx).Order("enrolled_at").Find(&out).Error
-	return out, e
+	rows, err := r.db.Queries.ListMembershipRows(ctx, pgtype.Int8{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Member, 0, len(rows))
+	for _, row := range rows {
+		m, err := membershipFromRow(row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, nil
 }
 func (r *MemberRepo) Group(ctx context.Context) (VPNGroup, error) {
-	var g VPNGroup
-	e := cloudLookupError(
-		r.db.orm.WithContext(ctx).Table("vpn_group").Select("chat_id", "title", "code", "enabled").Where("singleton").Take(&g).Error,
-	)
-	if errors.Is(e, pgx.ErrNoRows) {
-		e = nil
+	row, err := r.db.Queries.GetVPNGroup(ctx)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return VPNGroup{}, nil
 	}
-	return g, e
+	return VPNGroup{ChatID: row.ChatID, Title: row.Title, Code: row.Code, Enabled: row.Enabled}, err
 }
 func (r *MemberRepo) PutGroup(ctx context.Context, g VPNGroup, actor int64) (VPNGroup, error) {
 	if g.ChatID >= 0 || actor <= 0 {
@@ -164,16 +190,24 @@ func (r *MemberRepo) Invite(ctx context.Context, target, actor int64, recipientN
 	return token, tx.Commit(ctx)
 }
 func (r *MemberRepo) Invites(ctx context.Context) ([]VPNInvite, error) {
-	out := []VPNInvite{}
-	e := r.db.orm.WithContext(ctx).
-		Table("vpn_invites AS i").
-		Select("i.id, i.recipient, i.created_by, i.created_at, i.expires_at, i.used_at, i.cancelled_at, COALESCE(NULLIF(u.name, ''), i.recipient_name) AS recipient_name").
-		Joins("LEFT JOIN users u ON u.telegram_id = i.recipient").
-		Order("i.id DESC").
-		Limit(200).
-		Find(&out).
-		Error
-	return out, e
+	rows, err := r.db.Queries.ListMembershipInvites(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]VPNInvite, 0, len(rows))
+	for _, row := range rows {
+		v := VPNInvite{ID: row.ID, Recipient: row.Recipient, CreatedBy: row.CreatedBy, CreatedAt: timeFromPG(row.CreatedAt), ExpiresAt: timeFromPG(row.ExpiresAt), RecipientName: row.RecipientName}
+		if row.UsedAt.Valid {
+			value := row.UsedAt.Time
+			v.UsedAt = &value
+		}
+		if row.CancelledAt.Valid {
+			value := row.CancelledAt.Time
+			v.CancelledAt = &value
+		}
+		out = append(out, v)
+	}
+	return out, nil
 }
 func (r *MemberRepo) CancelInvite(ctx context.Context, id, actor int64) error {
 	tx, e := r.db.Pool.Begin(ctx)
@@ -266,41 +300,34 @@ func (r *MemberRepo) Enroll(ctx context.Context, id int64, name, source, token s
 }
 
 func (r *MemberRepo) Audit(ctx context.Context, actor, id int64, action string) error {
-	return r.db.orm.WithContext(ctx).
-		Table("vpn_member_audit").
-		Create(map[string]any{"actor": actor, "member_id": id, "action": action}).
-		Error
+	return r.db.Queries.InsertMemberAudit(ctx, sqlc.InsertMemberAuditParams{Actor: actor, MemberID: pgtype.Int8{Int64: id, Valid: true}, Action: action})
 }
 
 // Snapshot identifies exactly which desired versions a successful application acknowledges.
 func (r *MemberRepo) Snapshot(ctx context.Context) (map[string]int64, error) {
-	var rows []struct {
-		UUID           string
-		MemberRevision int64
-	}
-	if err := r.db.orm.WithContext(ctx).Table("users").Select("uuid", "member_revision").Where("member_pending").Find(&rows).Error; err != nil {
+	rows, err := r.db.Queries.GetPendingMemberRevisions(ctx)
+	if err != nil {
 		return nil, err
 	}
 	out := map[string]int64{}
 	for _, row := range rows {
-		out[row.UUID] = row.MemberRevision
+		out[fromPGUUID(row.Uuid)] = row.MemberRevision
 	}
 	return out, nil
 }
 
 // Acknowledge clears only revisions present in the committed runtime input.
 func (r *MemberRepo) Acknowledge(ctx context.Context, snapshot map[string]int64, applied []auth.User) error {
-	if len(snapshot) == 0 {
-		return nil
-	}
 	for _, user := range applied {
 		revision, pending := snapshot[user.UUID]
 		if !pending {
 			continue
 		}
-		if err := r.db.orm.WithContext(ctx).Table("users").
-			Where("uuid = ? AND member_revision = ? AND is_active = ?", user.UUID, revision, user.IsActive).
-			Update("member_pending", false).Error; err != nil {
+		id, err := toPGUUID(user.UUID)
+		if err != nil {
+			return err
+		}
+		if err = r.db.Queries.AcknowledgeMemberRevision(ctx, sqlc.AcknowledgeMemberRevisionParams{Uuid: id, MemberRevision: revision, IsActive: user.IsActive}); err != nil {
 			return err
 		}
 	}

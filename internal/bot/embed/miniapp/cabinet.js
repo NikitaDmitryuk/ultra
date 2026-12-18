@@ -486,8 +486,9 @@ function person(m) {
   currentPerson = m.telegram_id;
   clearTimeout(refreshTimer);
   const reissuePending = m.subscription_reissue?.status === "pending";
-  app.innerHTML = `<button class="back-link" id="back-people">← Люди</button><div class="person-heading"><h1>${esc(m.name)}</h1><small>ID ${m.telegram_id} · ${esc(groupLabel(m).split(" · проверка")[0])}</small></div><div class="row wrap person-status">${status(m)}<small>${esc(usage(m))}</small></div>${reissuePending ? '<p class="muted" role="status" aria-live="polite">Запрос принят. Подписка перевыпускается. Не запускайте операцию повторно.</p>' : m.subscription_reissue?.status === "failed" ? '<p class="bad" role="status">Перевыпуск не завершился. Проверьте состояние подписки перед повтором.</p>' : m.subscription_reissue?.status === "succeeded" ? '<p class="muted" role="status">Перевыпуск завершён. Пользователю доступна новая подписка.</p>' : ""}<section id="person-traffic" aria-live="polite">Загружаем статистику…</section><div class="card person-controls"><h2>Управление доступом</h2><button class="btn ${m.active ? "danger" : ""}" id="toggle-access" ${m.pending || reissuePending ? "disabled" : ""}>${m.active ? "Отключить" : "Включить"} доступ</button><button class="btn secondary" id="reset-access" ${m.pending || reissuePending || !m.active ? "disabled" : ""}>${reissuePending ? "Перевыпуск выполняется…" : "Аварийно перевыпустить подписку"}</button></div>`;
+  app.innerHTML = `<button class="back-link" id="back-people">← Люди</button><div class="person-heading"><h1>${esc(m.name)}</h1><small>ID ${m.telegram_id} · ${esc(groupLabel(m).split(" · проверка")[0])}</small></div><div class="row wrap person-status">${status(m)}<small>${esc(usage(m))}</small></div>${reissuePending ? '<p class="muted" role="status" aria-live="polite">Запрос принят. Подписка перевыпускается. Не запускайте операцию повторно.</p>' : m.subscription_reissue?.status === "failed" ? '<p class="bad" role="status">Перевыпуск не завершился. Проверьте состояние подписки перед повтором.</p>' : m.subscription_reissue?.status === "succeeded" ? '<p class="muted" role="status">Перевыпуск завершён. Пользователю доступна новая подписка.</p>' : ""}<section id="person-traffic" aria-live="polite">Загружаем статистику владельца…</section><p class="muted">Статистика выше относится к Telegram-аккаунту. Следующая карточка показывает активность VPN-доступа.</p><section id="person-activity" aria-live="polite">Загружаем активность VPN-доступа…</section><div class="card person-controls"><h2>Управление доступом</h2><button class="btn ${m.active ? "danger" : ""}" id="toggle-access" ${m.pending || reissuePending ? "disabled" : ""}>${m.active ? "Отключить" : "Включить"} доступ</button><button class="btn secondary" id="reset-access" ${m.pending || reissuePending || !m.active ? "disabled" : ""}>${reissuePending ? "Перевыпуск выполняется…" : "Аварийно перевыпустить подписку"}</button></div>`;
   loadPersonTraffic(m.telegram_id);
+  loadPersonActivity(m.uuid, viewVersion);
   button("back-people", people);
   async function act(action) {
     const version = viewVersion;
@@ -548,6 +549,22 @@ function person(m) {
         refreshTimer = setTimeout(poll, 5000);
     };
     refreshTimer = setTimeout(poll, 5000);
+  }
+}
+async function loadPersonActivity(uuid, version) {
+  const target = document.querySelector("#person-activity");
+  if (!uuid) {
+    target.innerHTML = '<div class="card empty-state"><h2>Активность VPN-доступа</h2><p>Для участника не найден идентификатор доступа.</p></div>';
+    return;
+  }
+  try {
+    const data = await api(`/api/users/${encodeURIComponent(uuid)}/leak`);
+    if (version !== viewVersion || currentPerson === null) return;
+    target.innerHTML = renderActivityCard(data);
+  } catch {
+    if (version !== viewVersion || currentPerson === null) return;
+    target.innerHTML = panelError("Активность VPN-доступа", "retry-person-activity");
+    button("retry-person-activity", () => loadPersonActivity(uuid, version));
   }
 }
 async function invites() {

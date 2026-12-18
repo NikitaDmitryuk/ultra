@@ -21,7 +21,6 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/deployansible"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 	"github.com/NikitaDmitryuk/ultra/internal/install"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 )
 
@@ -156,25 +155,19 @@ func (p *Provisioner) node(ctx context.Context, op *cloud.Operation, instance cl
 func (p *Provisioner) exitSpec(node exits.Node) config.Spec {
 	spec := config.Spec{
 		SchemaVersion: config.CurrentSpecSchemaVersion, Role: config.RoleExit,
-		ExitPing:    p.Bridge.ExitPing,
-		MimicPreset: p.Bridge.MimicPreset, ListenAddress: "0.0.0.0", VLESSPort: node.Port,
+		ExitPing:      p.Bridge.ExitPing,
+		ListenAddress: "0.0.0.0", VLESSPort: node.Port,
 		SplithttpHost: p.Bridge.SplithttpHost, SplithttpPath: p.Bridge.SplithttpPath,
-		SplitHTTPTLS: p.Bridge.SplitHTTPTLS, TunnelTransport: p.Bridge.TunnelTransport,
-		// The cloud worker provisions an IP exit with a pinned certificate;
+		SplitHTTPTLS: p.Bridge.SplitHTTPTLS, // The cloud worker provisions an IP exit with a pinned certificate;
 		// the bridge's static ACME domain is not owned by this instance.
 		TunnelTLSProvision: config.TunnelTLSSelfSigned,
 		Exit:               config.ExitTunnelSpec{TunnelUUID: node.TunnelUUID},
 		ExitCertPaths:      config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
 	}
-	if p.Bridge.XrayWire != nil {
-		wire := *p.Bridge.XrayWire
-		wire.SniffingDestOverride = append([]string(nil), wire.SniffingDestOverride...)
-		spec.XrayWire = &wire
-	}
+
 	if p.Bridge.AntiCensor != nil {
 		anti := *p.Bridge.AntiCensor
 		anti.WARPProxy = false
-		anti.PublicXHTTPPort = 0
 		spec.AntiCensor = &anti
 	}
 	return spec
@@ -564,11 +557,7 @@ func (p *Provisioner) Verify(ctx context.Context, op *cloud.Operation, instance 
 	node.Enabled = true
 	spec := *p.Bridge
 	spec.Stats = nil
-	strategy, e := mimic.New(spec.MimicPreset)
-	if e != nil {
-		return e
-	}
-	data, e := config.BuildBridgeXRayJSON(&spec, nil, []exits.Node{node}, node.ID, strategy, "none")
+	data, e := config.BuildBridgeXRayJSON(&spec, nil, []exits.Node{node}, node.ID, "none")
 	if e != nil {
 		return e
 	}

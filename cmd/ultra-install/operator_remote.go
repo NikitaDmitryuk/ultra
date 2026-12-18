@@ -38,6 +38,8 @@ func retainedSSH(p *installplan.InstallPlan, address, key string, proxy, destina
 	args = append(args, "-o", "UserKnownHostsFile="+p.Automation.KnownHostsFile, "-i", key)
 	if proxy {
 		args = append(args, "-o", "ProxyCommand="+retainedProxyCommand(p, profile))
+	} else if p.SSH.ManualUpdateDirectHelper != "" {
+		args = append(args, "-o", "ProxyCommand="+manualUpdateDirectProxyCommand(p, address, profile))
 	}
 	if destination {
 		args = append(args, "root@"+address)
@@ -51,6 +53,11 @@ func retainedProxyCommand(p *installplan.InstallPlan, profiles ...string) string
 		profile = "mutate"
 	}
 	jump := retainedSSH(p, p.Bridge.SSHHost, p.BridgeSSHIdentity(), false, false, profile)
+	if p.SSH.ManualUpdateDirectHelper != "" {
+		for i := range jump {
+			jump[i] = strings.ReplaceAll(jump[i], "%", "%%")
+		}
+	}
 	jump = append(jump, "-W", "%h:%p", "root@"+p.Bridge.SSHHost)
 	return strings.Join(quoteRetainedArgs(jump), " ")
 }

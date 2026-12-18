@@ -2,6 +2,7 @@
 """Verify the actual release publication against generated manifest/checksums."""
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -12,6 +13,11 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+_bundle_spec = importlib.util.spec_from_file_location('ansible_bundle', ROOT / 'scripts/build-ansible-bundle.py')
+ansible_bundle = importlib.util.module_from_spec(_bundle_spec)
+_bundle_spec.loader.exec_module(ansible_bundle)
 
 
 def release_inventory(makefile):
@@ -69,15 +75,25 @@ def archive_files(path):
         return result
 
 
+def highest_migration_version():
+    versions = [
+        int(match[1])
+        for path in (ROOT / 'internal/db/migrations').glob('*.sql')
+        if (match := re.match(r'(\d+)_', path.name))
+    ]
+    assert versions, 'database migrations not found'
+    return max(versions)
+
+
 def validate_bundle(directory, workflow):
     """Inspect actual build output without executing downloaded binaries or wheels."""
     manifest = json.loads((directory / 'release-manifest.json').read_text())
     checksums = (directory / 'checksums.txt').read_text()
     expected = set(release_inventory((ROOT / 'Makefile').read_text())) | {'checksums.txt'}
     rows = manifest['assets']
-    assert len(expected) == 14 and len(rows) == 14 and {row['name'] for row in rows} == expected, 'complete 14-asset manifest required'
+    assert len(expected) == 15 and len(rows) == 15 and {row['name'] for row in rows} == expected, 'complete 15-asset manifest required'
     assert manifest['schema_version'] == 1 and re.fullmatch('[0-9a-f]{40}', manifest['source_commit']), 'invalid manifest provenance'
-    assert manifest['database_schema_min'] == 24 and manifest['database_schema_max'] == 26, 'unexpected database range'
+    assert manifest['database_schema_min'] == 24 and manifest['database_schema_max'] == highest_migration_version(), 'unexpected database range'
     assert {'service-access-v1', 'provider-pool-quota-v1', 'lifecycle-gate-v1', 'ansible-deploy-v1'} <= set(manifest['capabilities']), 'missing required capabilities'
     assert_publication(workflow, manifest, checksums)
     checksum_rows = {}
@@ -118,8 +134,12 @@ def validate_bundle(directory, workflow):
     ansible = archive_files(directory / 'ultra-ansible.tar.gz')
     assert {'ansible.cfg', 'requirements.txt', 'controller.py', 'playbooks/bootstrap.yml', 'playbooks/bootstrap-automation.yml'} <= ansible.keys(), 'incomplete Ansible sources'
     expected_ansible = {path.relative_to(ROOT / 'deploy/ansible').as_posix() for path in (ROOT / 'deploy/ansible').rglob('*') if path.is_file() and '__pycache__' not in path.parts and path.suffix != '.pyc' and (path.relative_to(ROOT / 'deploy/ansible').parts[0] in ['playbooks', 'roles', 'library', 'callback_plugins', 'module_utils'] or path.name in ['ansible.cfg', 'requirements.txt', 'controller.py'])}
-    assert set(ansible) == expected_ansible, 'incomplete Ansible source inventory'
+    age_assets = ansible_bundle.bundled_age()
+    assert set(ansible) == expected_ansible | age_assets.keys(), 'incomplete Ansible source inventory'
     for name, raw in ansible.items():
+        if name in age_assets:
+            assert hashlib.sha256(raw).hexdigest() == age_assets[name], 'bundled age archive checksum mismatch: ' + name
+            continue
         source = ROOT / 'deploy/ansible' / name
         assert source.is_file() and source.read_bytes() == raw, 'Ansible archive differs from source: ' + name
     recovery = archive_files(directory / 'ultra-recovery.tar.gz')
@@ -132,6 +152,7 @@ def validate_bundle(directory, workflow):
     for name, raw in recovery.items():
         assert (ROOT / 'deploy/recovery' / name).read_bytes() == raw, 'recovery archive differs from source: ' + name
     assert (directory / 'mobile-bootstrap.sh').read_bytes() == (ROOT / 'deploy/mobile-bootstrap.sh').read_bytes(), 'mobile bootstrap differs from source'
+    assert (directory / 'ssh-direct-socket.py').read_bytes() == (ROOT / 'scripts/ssh-direct-socket.py').read_bytes(), 'direct SSH helper differs from source'
 
 
 class ReleaseAssets(unittest.TestCase):

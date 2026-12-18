@@ -70,10 +70,10 @@ func TestLegacyValuesToPlanMapsExitPair(t *testing.T) {
 		"MAIN_EXIT_IP":   "203.0.113.11",
 		"SSH_USER":       "root",
 		"BRIDGE_SSH_KEY": "/tmp/key",
-		"REALITY_DEST":   "www.microsoft.com:443",
-		"DATABASE_IP":    "192.0.2.40",
-		"BOT_ENABLE":     "y",
-		"BOT_DOMAIN":     "admin.example.com",
+
+		"DATABASE_IP": "192.0.2.40",
+		"BOT_ENABLE":  "y",
+		"BOT_DOMAIN":  "admin.example.com",
 	})
 	completePlanFixture(p)
 	if err := ValidatePlan(p); err != nil {
@@ -101,9 +101,9 @@ func TestConfigSeparatesBridgeAddressFromSSHTarget(t *testing.T) {
 		"BRIDGE_IP": "192.0.2.10",
 
 		"MAIN_EXIT_IP": "192.0.2.20",
-		"REALITY_DEST": "origin.example.net:443",
-		"BOT_ENABLE":   "yes",
-		"BOT_DOMAIN":   "sync.example.com",
+
+		"BOT_ENABLE": "yes",
+		"BOT_DOMAIN": "sync.example.com",
 	})
 	completePlanFixture(p)
 	if err := ValidatePlan(p); err != nil {
@@ -184,12 +184,12 @@ func TestRenderDesiredStateSupportsManyExits(t *testing.T) {
 		SchemaVersion: CurrentSchemaVersion,
 		SSH:           SSHConfig{User: "root"},
 		Bridge: BridgeConfig{
-			SSHHost:     "203.0.113.10",
-			PublicHost:  "203.0.113.10",
-			VLESSPort:   443,
-			TunnelPort:  8443,
-			RealityDest: "www.microsoft.com:443",
-			RemoteDir:   "/etc/ultra-relay",
+			SSHHost:    "203.0.113.10",
+			PublicHost: "203.0.113.10",
+			VLESSPort:  443,
+			TunnelPort: 8443,
+
+			RemoteDir: "/etc/ultra-relay",
 		},
 		Exits: []ExitNode{
 			{Name: "primary", SSHHost: "203.0.113.11", DialAddr: "exit1.example.com", Priority: 100},
@@ -197,8 +197,7 @@ func TestRenderDesiredStateSupportsManyExits(t *testing.T) {
 			{Name: "third", SSHHost: "203.0.113.13", Priority: 300},
 		},
 		Features: FeatureConfig{
-			Preset:          "apijson",
-			Transport:       "splithttp",
+
 			LogLevel:        "info",
 			GenerateExitTLS: true,
 		},
@@ -230,17 +229,16 @@ func TestRenderDesiredStateGeneratesDatabaseDSN(t *testing.T) {
 		SchemaVersion: CurrentSchemaVersion,
 		SSH:           SSHConfig{User: "root"},
 		Bridge: BridgeConfig{
-			SSHHost:     "203.0.113.10",
-			PublicHost:  "203.0.113.10",
-			VLESSPort:   443,
-			TunnelPort:  8443,
-			RealityDest: "www.microsoft.com:443",
-			RemoteDir:   "/etc/ultra-relay",
+			SSHHost:    "203.0.113.10",
+			PublicHost: "203.0.113.10",
+			VLESSPort:  443,
+			TunnelPort: 8443,
+
+			RemoteDir: "/etc/ultra-relay",
 		},
 		Exits: []ExitNode{{Name: "primary", SSHHost: "203.0.113.11", Priority: 100}},
 		Features: FeatureConfig{
-			Preset:          "apijson",
-			Transport:       "splithttp",
+
 			LogLevel:        "info",
 			GenerateExitTLS: true,
 		},
@@ -276,8 +274,7 @@ func TestRenderDesiredStateReusePreservesBridgeMaterial(t *testing.T) {
 		},
 		Exits: []ExitNode{{Name: "primary", SSHHost: "203.0.113.11", DialAddr: "exit.example.com", Priority: 100}},
 		Features: FeatureConfig{
-			Preset:          "apijson",
-			Transport:       "splithttp",
+
 			LogLevel:        "info",
 			GenerateExitTLS: true,
 		},
@@ -285,38 +282,17 @@ func TestRenderDesiredStateReusePreservesBridgeMaterial(t *testing.T) {
 	existing := &config.Spec{
 		SchemaVersion: config.CurrentSpecSchemaVersion,
 		Role:          config.RoleBridge,
-		MimicPreset:   "steamlike",
 		ListenAddress: "0.0.0.0",
 		VLESSPort:     443,
 		AdminListen:   "127.0.0.1:8443",
 		PublicHost:    "203.0.113.10",
-		SubscriptionBridges: []config.SubscriptionBridge{
-			{
-				ID:         "primary",
-				Host:       "primary.example.com",
-				Port:       443,
-				PublicKey:  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-				ServerName: "example.com",
-				ShortID:    "ab12",
-			},
-			{
-				ID:         "backup",
-				Host:       "backup.example.com",
-				Port:       8443,
-				PublicKey:  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-				ServerName: "example.com",
-				Transport:  "xhttp",
-				Path:       "/vpn",
-			},
+		PrimaryXHTTP: &config.PrimaryXHTTPIngress{
+			Host: "primary.example.com", BackendPort: 18080,
+			PublicXHTTPTLSSpec: config.PublicXHTTPTLSSpec{Port: 443, ServerName: "primary.example.com", Path: "/connect"},
 		},
-		Reality: config.RealitySpec{
-			Dest:        "www.microsoft.com:443",
-			ServerNames: []string{"www.microsoft.com"},
-			PrivateKey:  "private",
-			PublicKey:   "public",
-			ShortIDs:    []string{""},
-			SpiderX:     "/",
-		},
+		SubscriptionBridges: []config.SubscriptionBridge{{
+			ID: "primary", Host: "primary.example.com", Port: 443, ServerName: "primary.example.com", Path: "/connect",
+		}},
 		Exit: config.ExitTunnelSpec{
 			Address:    "exit.example.com",
 			Port:       8443,
@@ -325,11 +301,8 @@ func TestRenderDesiredStateReusePreservesBridgeMaterial(t *testing.T) {
 		SplithttpHost: "reuse.example.com",
 		SplithttpPath: "/reused",
 		SplitHTTPTLS: config.SplitHTTPTLSSpec{
-			ServerName:  "reuse.example.com",
-			Alpn:        []string{"h2"},
-			Fingerprint: "chrome",
+			ServerName: "reuse.example.com",
 		},
-		TunnelTransport: config.TunnelTransportSplitHTTP,
 		GeoAssetsDir:    "/etc/ultra-relay/geo",
 		GeositeExitTags: []string{"ru-blocked-all"},
 	}
@@ -368,9 +341,6 @@ func TestRenderDesiredStateReusePreservesBridgeMaterial(t *testing.T) {
 	}
 	if withoutProvisioning.DBDSN != existing.Database.DSN {
 		t.Fatal("disabling primary provisioning removed existing database access")
-	}
-	if ds.BridgeSpecObject.Reality.PrivateKey != "private" {
-		t.Fatalf("reality private key not reused: %#v", ds.BridgeSpecObject.Reality)
 	}
 	if !reflect.DeepEqual(ds.BridgeSpecObject.SubscriptionBridges, existing.SubscriptionBridges) {
 		t.Fatal("reuse render dropped or changed subscription bridges")
@@ -423,13 +393,11 @@ func TestDoctorReportsMissingBotTokenWithoutNetwork(t *testing.T) {
 		SchemaVersion: CurrentSchemaVersion,
 		SSH:           SSHConfig{User: "root"},
 		Bridge: BridgeConfig{
-			SSHHost:     "203.0.113.10",
-			RealityDest: "www.microsoft.com:443",
+			SSHHost: "203.0.113.10",
 		},
 		Exits: []ExitNode{{Name: "primary", SSHHost: "203.0.113.11"}},
 		Features: FeatureConfig{
-			Preset:          "apijson",
-			Transport:       "splithttp",
+
 			LogLevel:        "info",
 			GenerateExitTLS: true,
 		},
@@ -457,7 +425,6 @@ func TestDoctorReportsMissingBotTokenWithoutNetwork(t *testing.T) {
 func TestReusePreservesManagedIngress(t *testing.T) {
 	src := &config.Spec{
 		PrimaryXHTTP:            &config.PrimaryXHTTPIngress{Host: "vpn.example", BackendPort: 18080},
-		LegacyPublicEnabled:     config.BoolPtr(false),
 		ExperimentalProfileFile: "/etc/ultra-relay/experimental-profile.json",
 		GatewayVLESSPort:        18081,
 	}
@@ -465,7 +432,7 @@ func TestReusePreservesManagedIngress(t *testing.T) {
 	if err := applyBridgeOverlay(dst, src); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(dst.PrimaryXHTTP, src.PrimaryXHTTP) || dst.LegacyPublicEnabled == nil || *dst.LegacyPublicEnabled ||
+	if !reflect.DeepEqual(dst.PrimaryXHTTP, src.PrimaryXHTTP) ||
 		dst.ExperimentalProfileFile != src.ExperimentalProfileFile ||
 		dst.GatewayVLESSPort != 18081 {
 		t.Fatal("managed ingress lost during reuse")
@@ -496,7 +463,6 @@ func TestDedicatedDatabaseUsesTunnelAndExplicitSSHIdentity(t *testing.T) {
 			"DATABASE_SSH_KEY":  "/keys/db",
 			"BRIDGE_SSH_KEY":    "/keys/vpn",
 			"REUSE_BRIDGE_SPEC": "false",
-			"REALITY_DEST":      "example.com:443",
 		},
 	)
 	completePlanFixture(p)
@@ -541,5 +507,36 @@ func TestPublishedDedicatedInstallPlanExampleValidates(t *testing.T) {
 	if p.Database.PrimaryHost == p.Bridge.Address || p.Database.SSHIdentity == "" || p.Bridge.SSHIdentity == "" ||
 		p.Exits[0].SSHIdentity == "" {
 		t.Fatal("example must declare dedicated roles and their SSH keys")
+	}
+}
+
+func TestInstallPlanJSONRejectsRetiredRelaySettings(t *testing.T) {
+	for _, input := range []string{
+		`{"bridge":{"reality_dest":"example.com"}}`,
+		`{"features":{"preset":"apijson"}}`,
+		`{"features":{"transport":"grpc"}}`,
+		`{"features":{"transport":"splithttp"}}`,
+		`{"features":{"transport":null}}`,
+		`{"features":{"splithttp_host":"tunnel.example"}}`,
+		`{"features":{"splithttp_path":"/override"}}`,
+		`{"xray_wire":{}}`,
+		`{"tunnel_transport":"splithttp"}`,
+		`{"tunnel_xmux":{"max_connections":2}}`,
+		`{"automation":{"tunnel_transport":"grpc"}}`,
+		`{"bridge":{"security":"reality"}}`,
+	} {
+		t.Run(input, func(t *testing.T) {
+			var plan InstallPlan
+			if err := json.Unmarshal([]byte(input), &plan); err == nil {
+				t.Fatalf("retired relay setting was silently accepted: %s", input)
+			}
+		})
+	}
+}
+
+func TestInstallPlanJSONPreservesUnrelatedExtensionValues(t *testing.T) {
+	var plan InstallPlan
+	if err := json.Unmarshal([]byte(`{"extensions":{"transport":"tcp","network":"tcp"}}`), &plan); err != nil {
+		t.Fatalf("unrelated extension values must remain forward-compatible: %v", err)
 	}
 }

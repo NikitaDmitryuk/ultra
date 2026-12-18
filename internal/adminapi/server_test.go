@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
@@ -261,22 +260,23 @@ func TestHealthEndpointRespondsJSON(t *testing.T) {
 	}
 }
 
-func TestGetClientIncludesLegacyFieldsAndProfiles(t *testing.T) {
+func TestGetClientIncludesCurrentFieldsAndXHTTPProfiles(t *testing.T) {
 	mgr := newFakeUserManager()
 	spec := &config.Spec{
 		Role:       config.RoleBridge,
 		VLESSPort:  443,
 		PublicHost: "edge.example.com",
-		Reality: config.RealitySpec{
-			Dest:        "www.example.com:443",
-			ServerNames: []string{"www.example.com"},
-			PrivateKey:  "priv",
-			PublicKey:   "pub",
-			ShortIDs:    []string{"abcd"},
+		PrimaryXHTTP: &config.PrimaryXHTTPIngress{
+			Host:        "edge.example.com",
+			BackendPort: 18080,
+			Published:   config.BoolPtr(true),
+			PublicXHTTPTLSSpec: config.PublicXHTTPTLSSpec{
+				Port: 443, ServerName: "edge.example.com", Path: "/connect",
+			},
 		},
-		AntiCensor: &config.AntiCensorSpec{
-			PublicXHTTPPort:     8443,
-			RealityFingerprints: []string{"firefox"},
+		// A second retired TLS endpoint must not be published as a fallback.
+		PublicXHTTPTLS: &config.PublicXHTTPTLSSpec{
+			Port: 8443, ServerName: "old.example.com", Path: "/old",
 		},
 		Exit: config.ExitTunnelSpec{Address: "127.0.0.1", Port: 65535, TunnelUUID: "tun"},
 	}
@@ -295,19 +295,12 @@ func TestGetClientIncludesLegacyFieldsAndProfiles(t *testing.T) {
 		t.Fatalf("legacy client fields missing: %#v", out)
 	}
 	profiles, ok := out["profiles"].([]any)
-	if !ok || len(profiles) != 2 {
-		t.Fatalf("profiles = %#v, want 2 entries", out["profiles"])
+	if !ok || len(profiles) != 1 {
+		t.Fatalf("profiles = %#v, want only the primary XHTTP/TLS entry", out["profiles"])
 	}
 	first := profiles[0].(map[string]any)
-	if first["id"] != config.ClientProfileFastTCPReality {
+	if first["id"] != "primary_xhttp_tls" {
 		t.Fatalf("first profile = %#v", first)
-	}
-	second := profiles[1].(map[string]any)
-	if second["id"] != config.ClientProfileFallbackXHTTPReality {
-		t.Fatalf("second profile = %#v", second)
-	}
-	if !strings.Contains(second["vless_uri"].(string), "type=xhttp") {
-		t.Fatalf("fallback profile URI = %s", second["vless_uri"])
 	}
 }
 

@@ -500,12 +500,9 @@ func prepareBootstrapVariables(
 	if err != nil {
 		return err
 	}
-	ports := []int{ds.BridgeSpecObject.VLESSPort}
+	ports := []int{}
 	if p.Bot.Enabled {
 		ports = append(ports, 80, 443, p.Bot.Port)
-	}
-	if ds.BridgeSpecObject.AntiCensor != nil && ds.BridgeSpecObject.AntiCensor.PublicXHTTPPort > 0 {
-		ports = append(ports, ds.BridgeSpecObject.AntiCensor.PublicXHTTPPort)
 	}
 	bridge["ultra_bridge_ports"] = ports
 	bridge["ultra_relay_source"] = src

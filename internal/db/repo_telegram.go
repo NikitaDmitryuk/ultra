@@ -9,8 +9,6 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/db/sqlc"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // Notification is a queued message to deliver via Telegram.
@@ -89,10 +87,11 @@ func (r *TelegramRepo) EnqueueNotification(ctx context.Context, n Notification) 
 	if err != nil {
 		return err
 	}
-	return r.db.orm.WithContext(ctx).
-		Select("user_uuid", "telegram_id", "type", "payload", "sent_at").
-		Create(&notificationRow{UserUUID: ptrFromPGUUID(userUUID), TelegramID: n.TelegramID, Type: n.Type, Payload: payloadRaw, SentAt: n.SentAt}).
-		Error
+	var sentAt pgtype.Timestamptz
+	if n.SentAt != nil {
+		sentAt = toPGTime(*n.SentAt)
+	}
+	return r.db.Queries.EnqueueNotification(ctx, sqlc.EnqueueNotificationParams{UserUuid: userUUID, TelegramID: n.TelegramID, Type: n.Type, Payload: payloadRaw, SentAt: sentAt})
 }
 
 // PendingNotifications returns up to limit unsent notifications ordered by creation time.
@@ -100,20 +99,20 @@ func (r *TelegramRepo) PendingNotifications(ctx context.Context, limit int) ([]N
 	if limit < 0 {
 		return nil, errors.New("limit must not be negative")
 	}
-	rows := []notificationRow{}
-	if err := r.db.orm.WithContext(ctx).Where("sent_at IS NULL").Order("created_at").Limit(limit).Find(&rows).Error; err != nil {
+	rows, err := r.db.Queries.PendingNotifications(ctx, int32(limit))
+	if err != nil {
 		return nil, err
 	}
 	out := make([]Notification, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, row.notification())
+		out = append(out, notificationFromSQLC(row))
 	}
 	return out, nil
 }
 
 // MarkNotificationSent stamps sent_at=NOW() on a delivered notification.
 func (r *TelegramRepo) MarkNotificationSent(ctx context.Context, id int64) error {
-	return r.db.orm.WithContext(ctx).Table("notifications").Where("id = ?", id).Update("sent_at", gorm.Expr("NOW()")).Error
+	return r.db.Queries.MarkNotificationSent(ctx, id)
 }
 
 // RecentNotifications returns last notifications regardless of sent status.
@@ -121,13 +120,13 @@ func (r *TelegramRepo) RecentNotifications(ctx context.Context, limit int) ([]No
 	if limit < 0 {
 		return nil, errors.New("limit must not be negative")
 	}
-	rows := []notificationRow{}
-	if err := r.db.orm.WithContext(ctx).Order("created_at DESC").Limit(limit).Find(&rows).Error; err != nil {
+	rows, err := r.db.Queries.RecentNotifications(ctx, int32(limit))
+	if err != nil {
 		return nil, err
 	}
 	out := make([]Notification, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, row.notification())
+		out = append(out, notificationFromSQLC(row))
 	}
 	return out, nil
 }
@@ -149,15 +148,24 @@ func (r *TelegramRepo) RecentDistinctNotifications(ctx context.Context, limit in
 }
 
 func (r *TelegramRepo) GetAlertState(ctx context.Context, dedupeKey string) (AlertState, bool, error) {
-	var row alertStateRow
-	err := cloudLookupError(r.db.orm.WithContext(ctx).Where("dedupe_key = ?", dedupeKey).Take(&row).Error)
+	row, err := r.db.Queries.GetAlertState(ctx, dedupeKey)
+	err = cloudLookupError(err)
 	if err != nil {
 		if err == pgx.ErrNoRows {
 			return AlertState{}, false, nil
 		}
 		return AlertState{}, false, err
 	}
-	return row.state(), true, nil
+	var lastSent *time.Time
+	if row.LastSentAt.Valid {
+		value := row.LastSentAt.Time
+		lastSent = &value
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(row.LastPayload, &payload); err != nil {
+		return AlertState{}, false, err
+	}
+	return AlertState{DedupeKey: row.DedupeKey, Type: row.Type, Severity: row.Severity, Channel: row.Channel, Status: row.Status, ConsecutiveFailures: int(row.ConsecutiveFailures), ConsecutiveSuccesses: int(row.ConsecutiveSuccesses), LastSeenAt: row.LastSeenAt.Time, LastSentAt: lastSent, LastPayload: payload, UpdatedAt: row.UpdatedAt.Time}, true, nil
 }
 
 func (r *TelegramRepo) UpsertAlertState(ctx context.Context, s AlertState) error {
@@ -165,24 +173,11 @@ func (r *TelegramRepo) UpsertAlertState(ctx context.Context, s AlertState) error
 	if err != nil {
 		return err
 	}
-	row := map[string]any{
-		"dedupe_key":            s.DedupeKey,
-		"type":                  s.Type,
-		"severity":              s.Severity,
-		"channel":               s.Channel,
-		"status":                s.Status,
-		"consecutive_failures":  int32(s.ConsecutiveFailures),
-		"consecutive_successes": int32(s.ConsecutiveSuccesses),
-		"last_seen_at":          gorm.Expr("NOW()"),
-		"last_sent_at":          s.LastSentAt,
-		"last_payload":          payloadRaw,
-		"updated_at":            gorm.Expr("NOW()"),
+	var lastSent pgtype.Timestamptz
+	if s.LastSentAt != nil {
+		lastSent = toPGTime(*s.LastSentAt)
 	}
-	return r.db.orm.WithContext(ctx).
-		Table("alert_state").
-		Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "dedupe_key"}}, DoUpdates: clause.AssignmentColumns([]string{"type", "severity", "channel", "status", "consecutive_failures", "consecutive_successes", "last_seen_at", "last_sent_at", "last_payload", "updated_at"})}).
-		Create(row).
-		Error
+	return r.db.Queries.UpsertAlertState(ctx, sqlc.UpsertAlertStateParams{DedupeKey: s.DedupeKey, Type: s.Type, Severity: s.Severity, Channel: s.Channel, Status: s.Status, ConsecutiveFailures: int32(s.ConsecutiveFailures), ConsecutiveSuccesses: int32(s.ConsecutiveSuccesses), LastSentAt: lastSent, LastPayload: payloadRaw})
 }
 
 // PruneMonitoringRetention deletes old monitoring rows to keep the DB small on VPS.
@@ -246,11 +241,7 @@ func (r *TelegramRepo) ClaimMemberNotifications(ctx context.Context) ([]MemberNo
 	return out, rows.Err()
 }
 func (r *TelegramRepo) MemberNotificationSent(ctx context.Context, member, admin int64) error {
-	return r.db.orm.WithContext(ctx).
-		Table("vpn_member_notifications").
-		Where("member_id = ? AND admin_id = ?", member, admin).
-		Update("sent_at", gorm.Expr("NOW()")).
-		Error
+	return r.db.Queries.MarkMemberNotificationSent(ctx, sqlc.MarkMemberNotificationSentParams{MemberID: member, AdminID: admin})
 }
 
 func (r *TelegramRepo) ClaimNotifications(ctx context.Context, limit int, lease time.Duration) ([]Notification, error) {

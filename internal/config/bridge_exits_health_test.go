@@ -6,11 +6,10 @@ import (
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 )
 
 func TestActiveHealthSwapChangesOnlyRouting(t *testing.T) {
-	strategy, _ := mimic.New("apijson")
+
 	spec := &Spec{
 		Role:          RoleBridge,
 		DevMode:       true,
@@ -25,7 +24,7 @@ func TestActiveHealthSwapChangesOnlyRouting(t *testing.T) {
 		{ID: "reserve", Address: "192.0.2.2", Port: 443, TunnelUUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ef", Priority: 2, Enabled: true},
 	}
 	build := func(active string) map[string]any {
-		data, err := BuildBridgeXRayJSON(spec, nil, nodes, active, strategy, "error")
+		data, err := BuildBridgeXRayJSON(spec, nil, nodes, active, "error")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -40,16 +39,14 @@ func TestActiveHealthSwapChangesOnlyRouting(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			if mode == "primary-xhttp-tls" {
 				spec.DevMode = false
-				spec.LegacyPublicEnabled = BoolPtr(false)
 				spec.PrimaryXHTTP = &PrimaryXHTTPIngress{
 					Host: "example.com", BackendPort: 18443,
-					PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: 443, ServerName: "example.com", Path: "/tunnel", Mode: "stream-up"},
+					PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: 443, ServerName: "example.com", Path: "/tunnel"},
 				}
 				spec.PublicXHTTPTLS = &PublicXHTTPTLSSpec{
 					Port:            8443,
 					ServerName:      "example.com",
 					Path:            "/fallback",
-					Mode:            "stream-up",
 					CertificateFile: cert,
 					KeyFile:         key,
 				}

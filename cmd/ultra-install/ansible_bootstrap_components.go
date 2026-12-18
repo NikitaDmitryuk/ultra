@@ -195,7 +195,7 @@ func bootstrapComponentCAName(inventory map[string]any, alias string) (string, e
 	var spec config.Spec
 	if err != nil || json.Unmarshal(raw, &spec) != nil || spec.Role != config.RoleExit ||
 		spec.TunnelTLSProvision != config.TunnelTLSACME || spec.SplithttpHost != domain ||
-		spec.SplitHTTPTLS.ServerName != domain || spec.SplitHTTPTLS.OmitSNI || spec.SplitHTTPTLS.SNIMode == "omit" {
+		spec.SplitHTTPTLS.ServerName != domain || spec.SplitHTTPTLS.OmitSNI {
 		return "", errors.New("bootstrap_component_ca_policy_invalid")
 	}
 	return domain, nil

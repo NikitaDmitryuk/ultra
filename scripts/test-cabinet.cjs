@@ -395,6 +395,52 @@ test("member access control opens confirmation on the first click", async () => 
     expected_uuid: "member-key",
   });
 });
+test("member activity uses VPN UUID, distinguishes owner traffic, and retries unavailable telemetry", async () => {
+  const activityPath = "/api/users/member-key/leak";
+  const p = page(false, {
+    "/api/me": { is_admin: true },
+    "/api/members/42/traffic": { months: [] },
+    [activityPath]: {
+      concurrent_ips: 2,
+      concurrent_threshold: 5,
+      unique_ips_24h: 4,
+      unique_ips_24h_threshold: 10,
+      suspicious: false,
+      signals: [{ Kind: "concurrent_ips", Score: 3, CreatedAt: "2026-12-18T10:00:00Z" }],
+    },
+  });
+  await flush();
+  p.context.member = {
+    telegram_id: 42, uuid: "member-key", active: true, pending: false, name: "Member",
+  };
+  vm.runInContext("person(member)", p.context);
+  await flush();
+  assert.ok(p.calls.some((call) => call.path === activityPath));
+  assert.match(p.el("#person-activity").innerHTML, /Разные IP за 1 минуту/);
+  assert.match(p.el("#person-activity").innerHTML, /Разные IP за 24 часа/);
+  assert.match(p.el("#person-activity").innerHTML, /Порог активности не превышен/);
+  assert.match(p.el("#app").innerHTML, /относится к Telegram-аккаунту/);
+
+  p.responses[activityPath] = new Error("telemetry unavailable");
+  vm.runInContext("person(member)", p.context);
+  await flush();
+  assert.match(p.el("#person-activity").innerHTML, /Данные временно недоступны/);
+  p.responses[activityPath] = {
+    concurrent_ips: 0, concurrent_threshold: 5,
+    unique_ips_24h: 0, unique_ips_24h_threshold: 10,
+    suspicious: false, signals: [],
+  };
+  await p.el("#retry-person-activity").click();
+  await flush();
+  assert.match(p.el("#person-activity").innerHTML, />0</);
+
+  const missing = { telegram_id: 43, name: "No UUID", active: true };
+  p.context.missing = missing;
+  vm.runInContext("person(missing)", p.context);
+  await flush();
+  assert.match(p.el("#person-activity").innerHTML, /не найден идентификатор доступа/);
+  assert.equal(p.calls.some((call) => call.path === "/api/users/undefined/leak"), false);
+});
 test("accepted subscription reissue displays progress and blocks duplicate requests", async () => {
   const p = page(false, {
     "/api/me": { is_admin: true },

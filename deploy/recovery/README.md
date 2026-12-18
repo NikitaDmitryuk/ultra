@@ -472,7 +472,8 @@ TCP 22 от конкретного peer IPv4 `/32`. Перенаправлени
 ## Свежий дамп primary на компьютер оператора
 
 Из корня репозитория запустите `python3 scripts/operator-db-dump.py`.
-Нужны локальные `ssh`, `ssh-keygen`, `age`, `age-keygen` и совместимый с сервером
+Нужны локальные `ssh`, `ssh-keygen`, `age` и `age-keygen` версии 1.4.0 или новее,
+а также совместимый с сервером
 `pg_restore`. Утилита читает `DATABASE_IP`, `DATABASE_SSH_KEY`, `DB_NAME` из
 канонического `install.config` (`DB_NAME` по умолчанию `ultra_db`, если отсутствует,
 пуст или содержит только пробелы) и напрямую подключается к DB primary как root

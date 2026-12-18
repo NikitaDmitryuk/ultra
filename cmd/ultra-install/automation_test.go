@@ -36,6 +36,7 @@ func TestProductionCandidateReleaseBindsManifestCommitAndExecutable(t *testing.T
 		"ultra-ansible-runtime-linux-amd64.tar.gz",
 		"ultra-ansible-runtime-linux-arm64.tar.gz",
 		"mobile-bootstrap.sh",
+		"ssh-direct-socket.py",
 		"checksums.txt",
 	}
 	assets := make([]map[string]any, 0, len(names))
@@ -98,7 +99,7 @@ func TestProductionCandidateReleaseBindsManifestCommitAndExecutable(t *testing.T
 func TestAutomationReleasePreflightRejectsIncompleteAndModified(t *testing.T) {
 	dir := t.TempDir()
 	p := installplan.LegacyValuesToPlan(
-		map[string]string{"BRIDGE_IP": "192.0.2.1", "MAIN_EXIT_IP": "192.0.2.2", "REALITY_DEST": "example.com:443"},
+		map[string]string{"BRIDGE_IP": "192.0.2.1", "MAIN_EXIT_IP": "192.0.2.2"},
 	)
 	p.Bridge.ReuseSpec = true
 	p.Automation = &installplan.AutomationConfig{

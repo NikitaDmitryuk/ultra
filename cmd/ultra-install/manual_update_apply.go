@@ -95,6 +95,7 @@ func applyManualUpdate(
 			}
 			return releaseFence, nil
 		},
+		VerifyAlternative: manualUpdateAlternativeVerifier(plan, bridge, routes, probePath),
 		Activate: func(ctx context.Context, target manualUpdateTarget) error {
 			phase, err := read(ctx, target)
 			if err != nil {
@@ -118,7 +119,7 @@ func applyManualUpdate(
 			for wait.Err() == nil {
 				state, err := read(wait, target)
 				if err == nil && state == manualUpdateStateRolledBack {
-					return baseline(wait)
+					return nil
 				}
 				_ = replacementPingPollPause(wait)
 			}

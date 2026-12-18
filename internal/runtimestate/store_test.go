@@ -104,6 +104,159 @@ func TestSnapshotDeadlineDoesNotRenewOnRestartOrLimits(t *testing.T) {
 		t.Fatalf("stale snapshot accepted %v", e)
 	}
 }
+
+func TestSnapshotLeaseMetadataCacheTracksOpenSaveRestoreAndDelete(t *testing.T) {
+	s, path, now, limits := fixture(t, 1_000_000)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	s.now = func() time.Time { return *now }
+
+	*now = now.Add(SnapshotTTL)
+	if _, err := s.Remaining("account", "exit"); !errors.Is(err, ErrExpired) {
+		t.Fatalf("reopened store accepted expired snapshot: %v", err)
+	}
+	if err := s.SaveSnapshot(Snapshot{ConfirmedAt: *now, Payload: []byte(`{"fresh":true}`)}, limits); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Remaining("account", "exit"); err != nil {
+		t.Fatalf("committed refresh did not renew lease metadata: %v", err)
+	}
+	old := Snapshot{ConfirmedAt: now.Add(-SnapshotTTL), Payload: []byte(`{}`)}
+	if err := s.RestoreSnapshot(&old, limits); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Remaining("account", "exit"); !errors.Is(err, ErrExpired) {
+		t.Fatalf("rollback did not restore old lease metadata: %v", err)
+	}
+	if err := s.RestoreSnapshot(nil, limits); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Remaining("account", "exit"); !errors.Is(err, ErrNoSnapshot) {
+		t.Fatalf("snapshot deletion was not reflected in lease metadata: %v", err)
+	}
+}
+
+func TestValidateAuthorizationIndexTracksCommittedLimitChanges(t *testing.T) {
+	s, path, now, limits := fixture(t, 1_000_000)
+	old, err := s.LoadSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ValidateAuthorization("account"); err != nil {
+		t.Fatalf("initial account authorization: %v", err)
+	}
+	globalOnly := []QuotaLimit{limits[1]}
+	if err := s.SetQuotaLimits(globalOnly); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ValidateAuthorization("account"); !errors.Is(err, ErrExpired) {
+		t.Fatalf("removed account remained authorized: %v", err)
+	}
+	if err := s.SaveSnapshot(Snapshot{ConfirmedAt: *now, Payload: []byte(`{"changed":true}`)}, limits); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ValidateAuthorization("account"); err != nil {
+		t.Fatalf("committed account allowance not indexed: %v", err)
+	}
+	if err := s.RestoreSnapshot(&old, globalOnly); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ValidateAuthorization("account"); !errors.Is(err, ErrExpired) {
+		t.Fatalf("rollback did not restore authorization index: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	reopened.now = func() time.Time { return *now }
+	if err := reopened.ValidateAuthorization("account"); !errors.Is(err, ErrExpired) {
+		t.Fatalf("reopen rebuilt stale authorization index: %v", err)
+	}
+}
+
+func TestFailedSnapshotAndLimitWritesLeaveAuthorizationCachesUntouched(t *testing.T) {
+	s, _, now, _ := fixture(t, 1_000_000)
+	confirmedAt := s.snapshotConfirmedAt
+	quotaExits := make(map[quotaAuthorizationKey][]string, len(s.quotaExits))
+	for key, exits := range s.quotaExits {
+		quotaExits[key] = append([]string(nil), exits...)
+	}
+	invalidLimits := func(account string) []QuotaLimit {
+		return []QuotaLimit{
+			{AccountID: account, ExitID: "candidate-exit-" + account, Period: now.Format("2006-01"), LimitBytes: 100,
+				ExpiresAt: now.Add(24 * time.Hour)},
+			{AccountID: "invalid", Period: now.Format("2006-01"), LimitBytes: 100},
+		}
+	}
+	assertUnchanged := func(operation string) {
+		t.Helper()
+		if !s.snapshotConfirmedAt.Equal(confirmedAt) || s.snapshotErr != nil || s.quotaIndexErr != nil || !reflect.DeepEqual(s.quotaExits, quotaExits) {
+			t.Fatalf("failed %s transaction changed cached state: confirmed=%s snapshotErr=%v quotaIndexErr=%v quotaExits=%v",
+				operation, s.snapshotConfirmedAt, s.snapshotErr, s.quotaIndexErr, s.quotaExits)
+		}
+	}
+
+	candidateSnapshot := Snapshot{ConfirmedAt: now.Add(30 * time.Second), Payload: []byte(`{"candidate":true}`)}
+	if err := s.SaveSnapshot(candidateSnapshot, invalidLimits("save-candidate")); err == nil {
+		t.Fatal("SaveSnapshot accepted a transaction with an invalid quota")
+	}
+	assertUnchanged("SaveSnapshot")
+	if err := s.SetQuotaLimits(invalidLimits("limits-candidate")); err == nil {
+		t.Fatal("SetQuotaLimits accepted a transaction with an invalid quota")
+	}
+	assertUnchanged("SetQuotaLimits")
+	if err := s.RestoreSnapshot(&candidateSnapshot, invalidLimits("restore-candidate")); err == nil {
+		t.Fatal("RestoreSnapshot accepted a transaction with an invalid quota")
+	}
+	assertUnchanged("RestoreSnapshot")
+	_ = s.Close()
+}
+
+func TestValidateAuthorizationIndexHandlesDecemberJanuaryRolloverAndReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 31, 23, 59, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	limits := []QuotaLimit{
+		{AccountID: "account", ExitID: "exit", Period: "2026-12", LimitBytes: 1000, ExpiresAt: now.Add(time.Hour)},
+		{ExitID: "exit", Period: "2026-12", LimitBytes: 1000, ExpiresAt: now.Add(time.Hour)},
+		{AccountID: "account", ExitID: "exit", Period: "2027-01", LimitBytes: 1000, ExpiresAt: now.Add(32 * 24 * time.Hour)},
+		{ExitID: "exit", Period: "2027-01", LimitBytes: 1000, ExpiresAt: now.Add(32 * 24 * time.Hour)},
+	}
+	if err := s.SaveSnapshot(Snapshot{ConfirmedAt: now, Payload: []byte(`{}`)}, limits); err != nil {
+		t.Fatal(err)
+	}
+	now = time.Date(2027, 1, 1, 0, 1, 0, 0, time.UTC)
+	if err := s.ValidateAuthorization("account"); err != nil {
+		t.Fatalf("January allowance missing at rollover: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	s.now = func() time.Time { return now }
+	if err := s.ValidateAuthorization("account"); err != nil {
+		t.Fatalf("January allowance missing after reopen: %v", err)
+	}
+}
+
 func TestEmergencyAllowanceCannotReset(t *testing.T) {
 	s, path, now, q := fixture(t, ReservationChunk*10)
 	q[1].EmergencyAfter = *now
@@ -204,9 +357,15 @@ func TestFailedObservationCandidateDoesNotRenewEmergencyAllowance(t *testing.T) 
 func TestJournalFullStopsNewReservations(t *testing.T) {
 	s, _, _, _ := fixture(t, ReservationChunk)
 	defer func() { _ = s.Close() }()
+	if _, e := s.Reserve("account", "exit", 1); e != nil {
+		t.Fatal(e)
+	}
 	if e := s.db.Update(func(tx *bolt.Tx) error { return putJournalBytes(tx, MaxPendingBytes) }); e != nil {
 		t.Fatal(e)
 	}
+	// This test changes bbolt behind Store's normal writer path; mirror the
+	// committed value as AppendBatch/AckBatch do in production.
+	s.journalSize = MaxPendingBytes
 	if _, e := s.Reserve("account", "exit", 1); !errors.Is(e, ErrJournalFull) {
 		t.Fatalf("full journal permits transfer %v", e)
 	}
@@ -220,6 +379,7 @@ func TestPrepaidBuffersDoNotCommitAgain(t *testing.T) {
 	}
 	beforeStats := s.db.Stats()
 	before := beforeStats.TxStats.GetWrite()
+	beforeReadTx := beforeStats.TxN
 	for range 100 {
 		if n, e := s.Reserve("account", "exit", 1024); e != nil || n != 1024 {
 			t.Fatalf("grant %d %v", n, e)
@@ -230,6 +390,9 @@ func TestPrepaidBuffersDoNotCommitAgain(t *testing.T) {
 	if before != after {
 		t.Fatalf("prepaid buffer wrote disk: %d -> %d", before, after)
 	}
+	if afterReadTx := afterStats.TxN; beforeReadTx != afterReadTx {
+		t.Fatalf("prepaid buffer opened bbolt read transactions: %d -> %d", beforeReadTx, afterReadTx)
+	}
 	// Revoke relative to the store clock, not the wall clock: this fixture is frozen.
 	q[0].ExpiresAt = now.Add(-48 * time.Hour)
 	if e := s.SetQuotaLimits(q); e != nil {
@@ -237,6 +400,51 @@ func TestPrepaidBuffersDoNotCommitAgain(t *testing.T) {
 	}
 	if n, e := s.Reserve("account", "exit", 1); !errors.Is(e, ErrExpired) || n != 0 {
 		t.Fatalf("prepaid credit bypassed revoked lease: grant=%d error=%v", n, e)
+	}
+}
+
+func TestPrepaidCreditSurvivesNumericLimitReduction(t *testing.T) {
+	s, _, _, limits := fixture(t, ReservationChunk*2)
+	defer func() { _ = s.Close() }()
+	if n, err := s.Reserve("account", "exit", 1); err != nil || n != 1 {
+		t.Fatalf("initial reserve: %d %v", n, err)
+	}
+	// The durable reservation has already charged a full chunk. Lowering both
+	// numeric limits cannot revoke the still-valid prepaid balance.
+	limits[0].LimitBytes = 1
+	limits[1].LimitBytes = 1
+	if err := s.SetQuotaLimits(limits); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.Reserve("account", "exit", 1024); err != nil || n != 1024 {
+		t.Fatalf("numeric reduction revoked prepaid credit: %d %v", n, err)
+	}
+}
+
+func TestRestoreWithoutSnapshotRevokesPrepaidFastPath(t *testing.T) {
+	s, _, _, limits := fixture(t, ReservationChunk*2)
+	defer func() { _ = s.Close() }()
+	if _, err := s.Reserve("account", "exit", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RestoreSnapshot(nil, limits); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.Reserve("account", "exit", 1); !errors.Is(err, ErrNoSnapshot) || n != 0 {
+		t.Fatalf("prepaid credit bypassed snapshot deletion: %d %v", n, err)
+	}
+}
+
+func TestClosedStoreCannotUsePrepaidFastPath(t *testing.T) {
+	s, _, _, _ := fixture(t, ReservationChunk*2)
+	if n, err := s.Reserve("account", "exit", 1); err != nil || n != 1 {
+		t.Fatalf("initial reserve: %d %v", n, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.Reserve("account", "exit", 1); !errors.Is(err, boltErrors.ErrDatabaseNotOpen) || n != 0 {
+		t.Fatalf("closed store authorized prepaid bytes: %d %v", n, err)
 	}
 }
 
@@ -263,11 +471,17 @@ func TestJournalCounterAppendDuplicateAckAndReopen(t *testing.T) {
 	if before == 0 {
 		t.Fatal("journal not counted")
 	}
+	if s.journalSize != before {
+		t.Fatalf("append cache differs from durable journal: %d != %d", s.journalSize, before)
+	}
 	if e := s.AppendBatch(batch); e != nil {
 		t.Fatal(e)
 	}
 	if read() != before {
 		t.Fatal("duplicate inflated counter")
+	}
+	if s.journalSize != before {
+		t.Fatal("duplicate append changed cached journal size")
 	}
 	if e := s.Close(); e != nil {
 		t.Fatal(e)
@@ -281,17 +495,26 @@ func TestJournalCounterAppendDuplicateAckAndReopen(t *testing.T) {
 	if read() != before {
 		t.Fatal("counter lost on reopen")
 	}
+	if s.journalSize != before {
+		t.Fatal("journal cache lost on reopen")
+	}
 	if e = s.AckBatch(batch.BatchID); e != nil {
 		t.Fatal(e)
 	}
 	if read() != 0 {
 		t.Fatal("ack did not subtract size")
 	}
+	if s.journalSize != 0 {
+		t.Fatal("ack cache differs from durable journal")
+	}
 	if e = s.AckBatch(batch.BatchID); e != nil {
 		t.Fatal(e)
 	}
 	if read() != 0 {
 		t.Fatal("duplicate ack underflowed size")
+	}
+	if s.journalSize != 0 {
+		t.Fatal("duplicate ack changed cached journal size")
 	}
 	if e = s.db.Update(func(tx *bolt.Tx) error { return putJournalBytes(tx, MaxPendingBytes) }); e != nil {
 		t.Fatal(e)
@@ -302,6 +525,28 @@ func TestJournalCounterAppendDuplicateAckAndReopen(t *testing.T) {
 	}
 	if read() != MaxPendingBytes {
 		t.Fatal("failed append changed counter")
+	}
+}
+
+func TestFailedAppendDoesNotPublishJournalSize(t *testing.T) {
+	s, _, now, _ := fixture(t, ReservationChunk)
+	defer func() { _ = s.Close() }()
+	priorSize := int64(MaxPendingBytes - 1)
+	if err := s.db.Update(func(tx *bolt.Tx) error { return putJournalBytes(tx, priorSize) }); err != nil {
+		t.Fatal(err)
+	}
+	s.journalSize = priorSize
+	batch := TrafficBatch{
+		NodeID:      s.NodeID(),
+		BatchID:     uuid.NewString(),
+		CollectedAt: *now,
+		Samples:     []Sample{{AccountID: "account", ExitID: "exit", UplinkBytes: 1}},
+	}
+	if err := s.AppendBatch(batch); !errors.Is(err, ErrJournalFull) {
+		t.Fatalf("oversized append error = %v", err)
+	}
+	if s.journalSize != priorSize {
+		t.Fatalf("failed append changed cached size: %d != %d", s.journalSize, priorSize)
 	}
 }
 
@@ -367,6 +612,15 @@ func TestReadOnlyDatabaseRejectsNewReservationsAndRetainsQueue(t *testing.T) {
 		t.Fatal(e)
 	}
 	s.db = readonly
+	journalSize := s.journalSize
+	if err := s.AckBatch(id); !errors.Is(err, boltErrors.ErrDatabaseReadOnly) {
+		_ = readonly.Close()
+		t.Fatalf("read-only journal ack error = %v", err)
+	}
+	if s.journalSize != journalSize {
+		_ = readonly.Close()
+		t.Fatalf("failed ack changed cached journal size: %d != %d", s.journalSize, journalSize)
+	}
 	// Remaining prepaid credit is smaller than this request: a new synced reserve
 	// would be required and must fail before any bytes are permitted.
 	if grant, e := s.Reserve("account", "exit", ReservationChunk); !errors.Is(e, boltErrors.ErrDatabaseReadOnly) || grant != 0 {

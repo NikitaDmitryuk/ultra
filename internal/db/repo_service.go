@@ -81,11 +81,8 @@ func (r *UserRepo) EnsureMonitorAccess(ctx context.Context, targets []string) (a
 }
 
 func (r *UserRepo) attachServices(ctx context.Context, users []auth.User) ([]auth.User, error) {
-	var rows []struct {
-		AccountID string
-		Targets   json.RawMessage `gorm:"type:json"`
-	}
-	if e := r.db.orm.WithContext(ctx).Table("service_access").Select("account_id, array_to_json(targets) AS targets").Find(&rows).Error; e != nil {
+	rows, e := r.db.Queries.ListServiceTargets(ctx)
+	if e != nil {
 		return nil, e
 	}
 	targets := map[string][]string{}
@@ -94,7 +91,7 @@ func (r *UserRepo) attachServices(ctx context.Context, users []auth.User) ([]aut
 		if e := json.Unmarshal(row.Targets, &ts); e != nil {
 			return nil, e
 		}
-		targets[row.AccountID] = ts
+		targets[fromPGUUID(row.AccountID)] = ts
 	}
 
 	for i := range users {

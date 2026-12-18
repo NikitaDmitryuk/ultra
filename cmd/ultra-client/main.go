@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"syscall"
 
@@ -16,7 +17,15 @@ import (
 	_ "github.com/xtls/xray-core/main/distro/all"
 )
 
-func render(data []byte, profile, socks, httpAddr string) ([]byte, error) {
+func render(data []byte, profile, socks, httpAddr, outboundInterface string) ([]byte, error) {
+	if outboundInterface != "" {
+		if runtime.GOOS != "linux" {
+			return nil, fmt.Errorf("outbound interface binding is supported only on Linux")
+		}
+		if _, err := net.InterfaceByName(outboundInterface); err != nil {
+			return nil, fmt.Errorf("outbound interface is unavailable: %w", err)
+		}
+	}
 	for _, addr := range []string{socks, httpAddr} {
 		host, port, err := net.SplitHostPort(addr)
 		n, portErr := strconv.Atoi(port)
@@ -52,8 +61,8 @@ func render(data []byte, profile, socks, httpAddr string) ([]byte, error) {
 			return nil, fmt.Errorf("requested profile is not configured")
 		}
 	} else if raw, ok := doc["full_xray_config_base64"]; ok {
-		if profile != "fast_tcp_reality" {
-			return nil, fmt.Errorf("legacy export contains only fast_tcp_reality")
+		if profile != "primary_xhttp_tls" {
+			return nil, fmt.Errorf("legacy export contains only primary_xhttp_tls")
 		}
 		var encoded string
 		if err := json.Unmarshal(raw, &encoded); err != nil {
@@ -72,6 +81,43 @@ func render(data []byte, profile, socks, httpAddr string) ([]byte, error) {
 	if _, ok := full["outbounds"]; !ok {
 		return nil, fmt.Errorf("missing outbounds")
 	}
+	if outboundInterface != "" {
+		outbounds, ok := full["outbounds"].([]any)
+		if !ok || len(outbounds) == 0 {
+			return nil, fmt.Errorf("invalid outbounds")
+		}
+		for _, raw := range outbounds {
+			outbound, ok := raw.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("invalid outbound")
+			}
+			if outbound["protocol"] == "blackhole" {
+				continue
+			}
+			stream, ok := outbound["streamSettings"].(map[string]any)
+			if !ok {
+				if outbound["streamSettings"] != nil {
+					return nil, fmt.Errorf("invalid outbound stream settings")
+				}
+				stream = map[string]any{}
+				outbound["streamSettings"] = stream
+			}
+			sockopt, ok := stream["sockopt"].(map[string]any)
+			if !ok {
+				if stream["sockopt"] != nil {
+					return nil, fmt.Errorf("invalid outbound socket settings")
+				}
+				sockopt = map[string]any{}
+				stream["sockopt"] = sockopt
+			}
+			for key := range sockopt {
+				if key != "interface" {
+					return nil, fmt.Errorf("outbound interface mode does not support socket option %q", key)
+				}
+			}
+			sockopt["interface"] = outboundInterface
+		}
+	}
 	inbound := func(addr, protocol string) map[string]any {
 		host, port, _ := net.SplitHostPort(addr)
 		n, _ := strconv.Atoi(port)
@@ -88,16 +134,18 @@ func render(data []byte, profile, socks, httpAddr string) ([]byte, error) {
 }
 func run() error {
 	source := flag.String("config", "client.json", "exported /client JSON or full Xray config")
-	profile := flag.String("profile", "fast_tcp_reality", "configured profile ID")
+	profile := flag.String("profile", "primary_xhttp_tls", "configured profile ID")
 	socks := flag.String("socks", "127.0.0.1:10808", "local SOCKS address")
 	httpAddr := flag.String("http", "127.0.0.1:10809", "local HTTP proxy address")
+	outboundInterface := flag.String("interface", "", "Linux interface for outbound sockets")
+	dnsServer := flag.String("dns-server", "", "explicit DNS IP:port used with -interface instead of OS resolver addresses")
 	output := flag.String("render", "", "write private config and exit")
 	flag.Parse()
 	data, err := os.ReadFile(*source)
 	if err != nil {
 		return err
 	}
-	data, err = render(data, *profile, *socks, *httpAddr)
+	data, err = render(data, *profile, *socks, *httpAddr, *outboundInterface)
 	if err != nil {
 		return err
 	}
@@ -112,6 +160,9 @@ func run() error {
 			return err
 		}
 		return closeErr
+	}
+	if err := installInterfaceDialer(*outboundInterface, *dnsServer); err != nil {
+		return err
 	}
 	var r proxy.Runner
 	if err := r.StartJSON(data); err != nil {

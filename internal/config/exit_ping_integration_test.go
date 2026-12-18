@@ -17,19 +17,12 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 )
 
 func TestExitPingActualUserTunnel(t *testing.T) {
-	for _, transport := range []TunnelTransport{TunnelTransportSplitHTTP, TunnelTransportGRPC} {
-		t.Run(string(transport), func(t *testing.T) { testExitPingActualUserTunnel(t, transport) })
-	}
-}
-
-func testExitPingActualUserTunnel(t *testing.T, transport TunnelTransport) {
 	cert, key := testCertificate(t)
 	raw, err := os.ReadFile(cert)
 	if err != nil {
@@ -37,17 +30,13 @@ func testExitPingActualUserTunnel(t *testing.T, transport TunnelTransport) {
 	}
 	block, _ := pem.Decode(raw)
 	pin := sha256.Sum256(block.Bytes)
-	strategy, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
 	s := &Spec{
 		Role: RoleBridge, ListenAddress: "127.0.0.1", PublicHost: "127.0.0.1", VLESSPort: freePort(t), DevMode: true,
 		ExitPing: true, SplitRouting: BoolPtr(true), RoutingMode: RoutingModeRUDirect,
 		GeoipDirectTags: []string{}, RuDirectTLDRegex: BoolPtr(false),
-		DomainDirect:    []string{"full:example.net"},
-		TunnelTransport: transport, TunnelTLSProvision: TunnelTLSSelfSigned,
-		SplithttpPath: "/exit-ping-test", SplithttpHost: "example.com", SplitHTTPTLS: SplitHTTPTLSSpec{ServerName: "example.com"},
+		DomainDirect:       []string{"full:example.net"},
+		TunnelTLSProvision: TunnelTLSSelfSigned,
+		SplithttpPath:      "/exit-ping-test", SplithttpHost: "example.com", SplitHTTPTLS: SplitHTTPTLSSpec{ServerName: "example.com"},
 	}
 	nodes := []exits.Node{
 		{
@@ -93,7 +82,7 @@ func testExitPingActualUserTunnel(t *testing.T, transport TunnelTransport) {
 		if i == 0 {
 			es.AntiCensor = &AntiCensorSpec{WARPProxy: true, WARPProxyPort: freePort(t)}
 		}
-		data, e := BuildExitXRayJSONWithPingPort(es, strategy, "error", targets[i].Listener.Addr().(*net.TCPAddr).Port)
+		data, e := BuildExitXRayJSONWithPingPort(es, "error", targets[i].Listener.Addr().(*net.TCPAddr).Port)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -111,7 +100,7 @@ func testExitPingActualUserTunnel(t *testing.T, transport TunnelTransport) {
 	var bridge proxy.Runner
 	defer func() { _ = bridge.Close() }()
 	apply := func() {
-		data, e := BuildBridgeXRayJSON(s, users, nodes, "primary", strategy, "error")
+		data, e := BuildBridgeXRayJSON(s, users, nodes, "primary", "error")
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -210,7 +199,7 @@ func testExitPingActualUserTunnel(t *testing.T, transport TunnelTransport) {
 		t.Fatal("unavailable selected responder fell back to primary")
 	}
 	// Missing runtime responder and disabled exit both fail closed under WARP.
-	data, e := BuildExitXRayJSON(&exitSpecs[0], strategy, "error")
+	data, e := BuildExitXRayJSON(&exitSpecs[0], "error")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -219,7 +208,7 @@ func testExitPingActualUserTunnel(t *testing.T, transport TunnelTransport) {
 	}
 	request(0, "GET", ExitPingURL, false)
 	exitSpecs[0].ExitPing = false
-	data, e = BuildExitXRayJSONWithPingPort(&exitSpecs[0], strategy, "error", targets[0].Listener.Addr().(*net.TCPAddr).Port)
+	data, e = BuildExitXRayJSONWithPingPort(&exitSpecs[0], "error", targets[0].Listener.Addr().(*net.TCPAddr).Port)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -229,7 +218,7 @@ func testExitPingActualUserTunnel(t *testing.T, transport TunnelTransport) {
 	request(0, "GET", ExitPingURL, false)
 	// Restore an enabled, healthy exit: only the disabled bridge must reject it.
 	exitSpecs[0].ExitPing = true
-	data, e = BuildExitXRayJSONWithPingPort(&exitSpecs[0], strategy, "error", targets[0].Listener.Addr().(*net.TCPAddr).Port)
+	data, e = BuildExitXRayJSONWithPingPort(&exitSpecs[0], "error", targets[0].Listener.Addr().(*net.TCPAddr).Port)
 	if e != nil {
 		t.Fatal(e)
 	}

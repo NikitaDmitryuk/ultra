@@ -24,7 +24,6 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/db"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	"github.com/NikitaDmitryuk/ultra/internal/stats"
@@ -135,7 +134,6 @@ type bridgeRuntime struct {
 	state           *runtimestate.Store
 	runner          runtimeRunner
 	spec            *config.Spec
-	strategy        mimic.Strategy
 	logLevel        string
 	selector        *exits.Selector
 	applications    *auth.RouteApplications
@@ -246,13 +244,20 @@ func (r *bridgeRuntime) applyLocked(reason string, force bool) (err error) {
 		r.applications.Finish(errors.New("runtime snapshot expired"))
 		return errors.New("runtime snapshot expired")
 	}
+	pairs := make([]runtimestate.QuotaPair, 0, len(users)*len(nodes))
+	for _, u := range users {
+		for _, n := range nodes {
+			pairs = append(pairs, runtimestate.QuotaPair{AccountID: u.AccountID, ExitID: n.ID})
+		}
+	}
+	remaining, remainingErr := r.state.RemainingMany(pairs)
 	// Clone each slice: cached authoritative exclusions must not be changed by a
 	// temporary local budget exhaustion or health observation.
 	for i := range users {
 		users[i].ExcludedExitIDs = append([]string(nil), users[i].ExcludedExitIDs...)
-		for _, n := range nodes {
-			left, e := r.state.Remaining(users[i].AccountID, n.ID)
-			if e != nil || left <= 0 {
+		for j, n := range nodes {
+			left := remaining[i*len(nodes)+j]
+			if remainingErr != nil || left.Err != nil || left.Bytes <= 0 {
 				users[i].ExcludedExitIDs = append(users[i].ExcludedExitIDs, n.ID)
 			}
 		}
@@ -284,7 +289,7 @@ func (r *bridgeRuntime) applyLocked(reason string, force bool) (err error) {
 	}
 	r.applications.Begin(users)
 	defer func() { r.applications.Finish(err) }()
-	data, err := config.BuildBridgeXRayJSON(r.spec, users, nodes, active, r.strategy, r.logLevel)
+	data, err := config.BuildBridgeXRayJSON(r.spec, users, nodes, active, r.logLevel)
 	if err != nil {
 		return err
 	}
@@ -479,7 +484,6 @@ func (r *bridgeRuntime) commitCandidate(payload runtimeSnapshotV1, now time.Time
 		validationUsers,
 		payload.Nodes,
 		r.selector.ActiveID(),
-		r.strategy,
 		r.logLevel,
 	)
 	if validationErr != nil {
@@ -611,7 +615,6 @@ func runBridge(
 	spec *config.Spec,
 	specPath, statePath, token string,
 	runner bridgeHostRunner,
-	strategy mimic.Strategy,
 	xrayLog string,
 	log *slog.Logger,
 	options ...bridgeOptions,
@@ -645,7 +648,6 @@ func runBridge(
 		state:        state,
 		runner:       runner,
 		spec:         spec,
-		strategy:     strategy,
 		logLevel:     xrayLog,
 		log:          log,
 		now:          time.Now,
@@ -911,6 +913,13 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 	}
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
+	r.refreshLoop(ctx, wake, ticker.C, refresh)
+}
+
+// refreshLoop reconciles with the authoritative database on every wake and
+// periodic tick. A local spec fingerprint cannot detect changed database rows
+// or renew the confirmed lease. applyLocked already avoids redundant reloads.
+func (r *bridgeRuntime) refreshLoop(ctx context.Context, wake <-chan struct{}, ticks <-chan time.Time, refresh func(context.Context) error) {
 	for ctx.Err() == nil {
 		if err := refresh(ctx); err != nil {
 			r.log.Warn("runtime refresh unavailable; retaining last confirmed state", "code", "runtime_refresh_failed")
@@ -919,7 +928,7 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 		case <-ctx.Done():
 			return
 		case <-wake:
-		case <-ticker.C:
+		case <-ticks:
 		}
 	}
 }

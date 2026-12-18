@@ -10,9 +10,13 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/db"
 )
 
+// quotaRefreshInterval is the bandwidth-refresh cadence: provider GETs are
+// not free on 1-2 vCPU nodes. specs/001 US3.
+const quotaRefreshInterval = 5 * time.Minute
+
 func runQuotas(ctx context.Context, database *db.DB, api *cloud.Vultr, apply func(context.Context) error, log *slog.Logger) {
 	repo := db.NewQuotaRepo(database)
-	ticker := time.NewTicker(5 * time.Minute)
+	ticker := time.NewTicker(quotaRefreshInterval)
 	defer ticker.Stop()
 	for {
 		// Provider GETs have 20-second timeouts and retry transient failures.

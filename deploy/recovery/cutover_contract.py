@@ -25,6 +25,18 @@ def read_env(path):
 
 
 def candidate_spec(before, target):
+    for name in ('primary_xhttp', 'public_xhttp_tls', 'splithttp_tls'):
+        if any(key in (before.get(name) or {}) for key in ('mode', 'fingerprint', 'alpn', 'xmux', 'download', 'sni_mode', 'omit_sni')):
+            raise ValueError('xray_connection_settings_are_fixed')
+    if any(key in before for key in ('xray_wire', 'tunnel_transport', 'tunnel_xmux')):
+        raise ValueError('xray_connection_settings_are_fixed')
+    anti_censor = before.get('anti_censor') or {}
+    if any(key in anti_censor for key in ('profile', 'fragment', 'splithttp_padding', 'splithttp_max_chunk_kb')):
+        raise ValueError('xray_connection_settings_are_fixed')
+    for name in ('subscription_bridges', 'subscription_preview_bridges'):
+        for endpoint in before.get(name, []):
+            if any(key in endpoint for key in ('transport', 'security', 'fingerprint')):
+                raise ValueError('xray_connection_settings_are_fixed')
     after = copy.deepcopy(before)
     old = before.get('primary_xhttp', {})
     if not old or old.get('published', True) is not True or old.get('port') != 443:
@@ -36,8 +48,6 @@ def candidate_spec(before, target):
     primary['server_name'] = target['domain']
     primary['path'] = target['path']
     for descriptor in after.get('subscription_bridges', []):
-        if descriptor.get('security') != 'tls':
-            continue
         if (descriptor.get('host'), descriptor.get('server_name'), descriptor.get('port'), descriptor.get('path')) != (old['host'], old['server_name'], old['port'], old['path']):
             raise ValueError('cutover_unknown_tls_publication')
         descriptor['host'] = target['public_host']

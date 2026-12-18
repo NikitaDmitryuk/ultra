@@ -308,7 +308,7 @@ func TestAdoptionPreparationCannotAuthorizeDeployment(t *testing.T) {
 		{"REUSE_BRIDGE_SPEC": "false"},
 		{"MAIN_EXIT_IP": ""},
 		{"TELEGRAM_BOT_TOKEN": "private-fixture"},
-		{"PRESET": "steamlike"},
+		{"PRESET": "standard"},
 	} {
 		candidate := make(map[string]string, len(values)+len(edit))
 		for key, value := range values {
@@ -320,5 +320,28 @@ func TestAdoptionPreparationCannotAuthorizeDeployment(t *testing.T) {
 		if _, err := AdoptionPreparationValuesToPlan(candidate); err == nil || strings.Contains(err.Error(), "private-fixture") {
 			t.Fatalf("unsafe preparation input accepted or exposed: %v", err)
 		}
+	}
+}
+
+func TestCanonicalRejectsRemovedRealityInputs(t *testing.T) {
+	for _, key := range []string{"REALITY_DEST", "REALITY_SNI", "REALITY_FINGERPRINTS", "PUBLIC_XHTTP_PORT", "VLESS_FLOW", "DISABLE_VLESS_FLOW"} {
+		for _, value := range []string{"", "removed-fixture"} {
+			values := canonicalFixture()
+			values[key] = value
+			if _, err := CanonicalValuesToPlan(values); err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("removed key %s accepted: %v", key, err)
+			}
+		}
+	}
+}
+
+func TestCanonicalRejectsXrayConnectionOverrides(t *testing.T) {
+	for _, key := range []string{"TRANSPORT", "XRAY_WIRE", "SPLITHTTP_HOST", "SPLITHTTP_PATH",
+		"ANTI_CENSOR_PROFILE", "FRAGMENT_DISABLE", "SPLITHTTP_PADDING", "SPLITHTTP_MAX_CHUNK_KB"} {
+		t.Run(key, func(t *testing.T) {
+			if err := validateCanonicalDeploymentKeys(map[string]string{key: "override"}); err == nil {
+				t.Fatal("removed Xray connection setting was accepted")
+			}
+		})
 	}
 }

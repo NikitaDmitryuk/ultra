@@ -29,7 +29,6 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -115,9 +114,9 @@ func cacheTestCertificate(t *testing.T) (cert, key, pin string) {
 	sum := sha256.Sum256(der)
 	return cert, key, hex.EncodeToString(sum[:])
 }
-func cacheTestExit(t *testing.T, spec *config.Spec, redirect string, strategy mimic.Strategy) *proxy.Runner {
+func cacheTestExit(t *testing.T, spec *config.Spec, redirect string) *proxy.Runner {
 	t.Helper()
-	raw, err := config.BuildExitXRayJSON(spec, strategy, "error")
+	raw, err := config.BuildExitXRayJSON(spec, "error")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,13 +166,13 @@ func waitCacheDiagnostics(t *testing.T, spec *config.Spec, token string) map[str
 	t.Fatal("cache-only diagnostics did not start")
 	return nil
 }
-func startCacheBridge(t *testing.T, spec *config.Spec, path, token string, strategy mimic.Strategy) (*proxy.Runner, func()) {
+func startCacheBridge(t *testing.T, spec *config.Spec, path, token string) (*proxy.Runner, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	runner := &cacheIntegrationRunner{Runner: new(proxy.Runner), healthPort: cacheTestPort(t)}
 	done := make(chan error, 1)
 	go func() {
-		done <- runBridge(ctx, spec, "unused-spec-path", path, token, runner, strategy, "error", slog.New(slog.NewTextHandler(io.Discard, nil)), bridgeOptions{CacheOnly: true, probeInterval: 100 * time.Millisecond})
+		done <- runBridge(ctx, spec, "unused-spec-path", path, token, runner, "error", slog.New(slog.NewTextHandler(io.Discard, nil)), bridgeOptions{CacheOnly: true, probeInterval: 100 * time.Millisecond})
 	}()
 	stop := func() {
 		cancel()
@@ -219,10 +218,6 @@ func TestCacheOnlyRealStartupRestartFailoverAndJournal(t *testing.T) {
 	)
 	defer payloadB.Close()
 	cert, key, pin := cacheTestCertificate(t)
-	strategy, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
 	tunnelUUID := "11111111-2222-3333-4444-555555555555"
 	spec := &config.Spec{
 		Role:               config.RoleBridge,
@@ -264,7 +259,7 @@ func TestCacheOnlyRealStartupRestartFailoverAndJournal(t *testing.T) {
 		s.VLESSPort = n.Port
 		s.Exit.TunnelUUID = tunnelUUID
 		s.ExitCertPaths = config.CertPaths{CertFile: cert, KeyFile: key}
-		return cacheTestExit(t, &s, dest, strategy)
+		return cacheTestExit(t, &s, dest)
 	}
 	exitA := makeExit(nodes[0], payloadA.Listener.Addr().String())
 	_ = makeExit(nodes[1], payloadB.Listener.Addr().String())
@@ -309,7 +304,7 @@ func TestCacheOnlyRealStartupRestartFailoverAndJournal(t *testing.T) {
 	}
 	_ = state.Close()
 	token := "test-cache-only-token"
-	_, stop := startCacheBridge(t, spec, path, token, strategy)
+	_, stop := startCacheBridge(t, spec, path, token)
 	stopped := false
 	defer func() {
 		if !stopped {
@@ -407,7 +402,7 @@ func TestCacheOnlyRealStartupRestartFailoverAndJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = state.Close()
-	_, stop = startCacheBridge(t, spec, path, token, strategy)
+	_, stop = startCacheBridge(t, spec, path, token)
 	stopped = false
 	deadline = time.Now().Add(8 * time.Second)
 	switched = false
@@ -447,7 +442,7 @@ func TestCacheOnlyRealStartupRestartFailoverAndJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = state.Close()
-	bridge, stop := startCacheBridge(t, spec, path, token, strategy)
+	bridge, stop := startCacheBridge(t, spec, path, token)
 	stopped = false
 	if bridge.Instance() == nil {
 		t.Fatal("short valid cached lease did not start a real core")
@@ -528,11 +523,7 @@ func TestCacheOnlyBadStateKeepsOnlyAuthenticatedDiagnostics(t *testing.T) {
 				}
 				_ = state.Close()
 			}
-			strategy, err := mimic.New("apijson")
-			if err != nil {
-				t.Fatal(err)
-			}
-			runner, stop := startCacheBridge(t, spec, path, "cache-test", strategy)
+			runner, stop := startCacheBridge(t, spec, path, "cache-test")
 			diag := waitCacheDiagnostics(t, spec, "cache-test")
 			runtime := diag["runtime"].(map[string]any)
 			if runtime["mode"] != "closed" || runtime["control_disabled"] != true || runner.Instance() != nil {

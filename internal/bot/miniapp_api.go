@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/NikitaDmitryuk/ultra/internal/db"
 )
 
 //go:embed embed/miniapp
@@ -82,6 +84,12 @@ const initDataHeader = "X-Telegram-Init-Data"
 
 type apiContext struct {
 	user TelegramUser
+}
+
+type leakSummaryRepo interface {
+	CountConcurrentIPs(context.Context, string, time.Duration) (int, error)
+	CountUniqueIPs(context.Context, string, time.Duration) (int, error)
+	RecentUserLeakSignals(context.Context, string, int) ([]db.LeakSignal, error)
 }
 
 func (b *Bot) mustAdmin(w http.ResponseWriter, r *http.Request) (apiContext, bool) {
@@ -461,7 +469,11 @@ func (b *Bot) handleUserLeak(w http.ResponseWriter, r *http.Request) {
 	if _, ok := b.mustAdmin(w, r); !ok {
 		return
 	}
-	if b.teleRepo == nil {
+	repo := b.leakRepo
+	if repo == nil {
+		repo = b.teleRepo
+	}
+	if repo == nil {
 		http.Error(w, "db backend is disabled", http.StatusNotImplemented)
 		return
 	}
@@ -470,12 +482,12 @@ func (b *Bot) handleUserLeak(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "uuid required", http.StatusBadRequest)
 		return
 	}
-	concurrent, err := b.teleRepo.CountConcurrentIPs(r.Context(), uuid, time.Minute)
+	concurrent, err := repo.CountConcurrentIPs(r.Context(), uuid, time.Minute)
 	if err != nil {
 		http.Error(w, "control unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	unique24h, err := b.teleRepo.CountUniqueIPs(r.Context(), uuid, 24*time.Hour)
+	unique24h, err := repo.CountUniqueIPs(r.Context(), uuid, 24*time.Hour)
 	if err != nil {
 		http.Error(w, "control unavailable", http.StatusServiceUnavailable)
 		return
@@ -486,7 +498,7 @@ func (b *Bot) handleUserLeak(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	signals, err := b.teleRepo.RecentUserLeakSignals(r.Context(), uuid, limit)
+	signals, err := repo.RecentUserLeakSignals(r.Context(), uuid, limit)
 	if err != nil {
 		http.Error(w, "control unavailable", http.StatusServiceUnavailable)
 		return

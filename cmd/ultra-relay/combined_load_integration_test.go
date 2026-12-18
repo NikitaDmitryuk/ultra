@@ -26,13 +26,14 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/db"
+	"github.com/NikitaDmitryuk/ultra/internal/db/sqlc"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	"github.com/NikitaDmitryuk/ultra/internal/stats"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 )
@@ -156,9 +157,9 @@ func loadEcho(t *testing.T, marker byte) net.PacketConn {
 	}()
 	return conn
 }
-func loadExit(t *testing.T, spec *config.Spec, strategy mimic.Strategy, tcp, udp string) *proxy.Runner {
+func loadExit(t *testing.T, spec *config.Spec, tcp, udp string) *proxy.Runner {
 	t.Helper()
-	raw, err := config.BuildExitXRayJSON(spec, strategy, "error")
+	raw, err := config.BuildExitXRayJSON(spec, "error")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,10 +230,6 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 	udpA := loadEcho(t, 'a')
 	udpB := loadEcho(t, 'b')
 	cert, key, pin := cacheTestCertificate(t)
-	strategy, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
 	spec := &config.Spec{
 		Role:               config.RoleBridge,
 		DevMode:            true,
@@ -273,7 +270,7 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 		copy.VLESSPort = n.Port
 		copy.Exit.TunnelUUID = tunnel
 		copy.ExitCertPaths = config.CertPaths{CertFile: cert, KeyFile: key}
-		return loadExit(t, &copy, strategy, tcp, udp)
+		return loadExit(t, &copy, tcp, udp)
 	}
 	primary := makeExit(nodes[0], payloadA.Listener.Addr().String(), udpA.LocalAddr().String())
 	_ = makeExit(nodes[1], payloadB.Listener.Addr().String(), udpB.LocalAddr().String())
@@ -363,7 +360,7 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 	ctx, cancelBridge := context.WithCancel(context.Background())
 	bridgeDone := make(chan error, 1)
 	go func() {
-		bridgeDone <- runBridge(ctx, spec, "unused", path, "combined-token", runner, strategy, "error", slog.New(slog.NewTextHandler(io.Discard, nil)), bridgeOptions{CacheOnly: true, probeInterval: 100 * time.Millisecond})
+		bridgeDone <- runBridge(ctx, spec, "unused", path, "combined-token", runner, "error", slog.New(slog.NewTextHandler(io.Discard, nil)), bridgeOptions{CacheOnly: true, probeInterval: 100 * time.Millisecond})
 	}()
 	var stopOnce sync.Once
 	stopBridge := func() {
@@ -386,7 +383,26 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("real accounting store unavailable")
 	}
-	receiver := &loadTrafficReceiver{TrafficRepo: db.NewTrafficRepo(database)}
+	// Faults affect only this test's shipping pool, never the shared stand.
+	var disconnected atomic.Bool
+	var failedDials atomic.Int64
+	receiverConfig := database.Pool.Config()
+	dial := receiverConfig.ConnConfig.DialFunc
+	receiverConfig.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if disconnected.Load() {
+			failedDials.Add(1)
+			return nil, errors.New("test PostgreSQL transport unavailable")
+		}
+		return dial(ctx, network, address)
+	}
+	receiverPool, err := pgxpool.NewWithConfig(context.Background(), receiverConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(receiverPool.Close)
+	receiverDB := &db.DB{Pool: receiverPool, Queries: sqlc.New(receiverPool)}
+	receiver := &loadTrafficReceiver{TrafficRepo: db.NewTrafficRepo(receiverDB)}
+	var shippingMu sync.Mutex
 	collector := stats.NewDurable(runner, receiver, loadUsers(users), store, nil)
 	work, cancelWork := context.WithCancel(context.Background())
 	var background sync.WaitGroup
@@ -406,12 +422,14 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 			case <-work.Done():
 				return
 			case <-ticker.C:
+				shippingMu.Lock()
 				c, cancel := context.WithTimeout(work, 2*time.Second)
 				err := collector.Checkpoint(c)
 				if err == nil {
 					err = collector.Replay(c)
 				}
 				cancel()
+				shippingMu.Unlock()
 				if err != nil && !errors.Is(err, errLoadLostAck) && work.Err() == nil {
 					problems <- err
 					return
@@ -449,7 +467,8 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 			}
 		}
 	}()
-	var tcpA, tcpB, echoA, echoB [5]atomic.Int64
+	var tcpA, tcpB, echoA, echoB, streamStarts [5]atomic.Int64
+	clients := make([]*proxy.Runner, 0, len(users))
 	for i, user := range users {
 		client := new(proxy.Runner)
 		raw, _ := json.Marshal(
@@ -479,6 +498,7 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 			loadOnce.Do(stopFlows)
 			_ = client.Close()
 		})
+		clients = append(clients, client)
 		index := i
 		traffic.Add(2)
 		go func() {
@@ -506,6 +526,7 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 					}
 					continue
 				}
+				streamStarts[index].Add(1)
 				buf := make([]byte, 32768)
 				for {
 					n, err := resp.Body.Read(buf)
@@ -592,6 +613,133 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 	if receiver.calls.Load() < 2 || copies.Load() < 2 {
 		t.Fatal("background shipping or immutable copy did not overlap streams")
 	}
+
+	// Serialise with the normal shipping worker so each fault is observed, rather
+	// than allowing a concurrent successful retry to hide the failure.
+	func() {
+		shippingMu.Lock()
+		defer shippingMu.Unlock()
+		pendingDeadline := time.Now().Add(time.Second)
+		for {
+			if err := collector.Checkpoint(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			pending, _, _, err := store.PendingStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pending > 0 {
+				break
+			}
+			if time.Now().After(pendingDeadline) {
+				t.Fatal("traffic did not produce pending batch for fault injection")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		verifyTraffic := func(phase string) {
+			t.Helper()
+			var before, starts [5]int64
+			for i := range before {
+				before[i], starts[i] = tcpA[i].Load(), streamStarts[i].Load()
+			}
+			for _, client := range clients {
+				tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+					dest, err := xnet.ParseDestination(network + ":" + address)
+					if err != nil {
+						return nil, err
+					}
+					return core.Dial(ctx, client.Instance(), dest)
+				}}
+				hc := &http.Client{Transport: tr, Timeout: 2 * time.Second}
+				response, err := hc.Get(payloadA.URL)
+				if err != nil {
+					tr.CloseIdleConnections()
+					t.Fatalf("%s: new connection: %v", phase, err)
+				}
+				body, err := io.ReadAll(response.Body)
+				_ = response.Body.Close()
+				tr.CloseIdleConnections()
+				if err != nil || len(body) != 65536 || body[0] != 'a' {
+					t.Fatalf("%s: new connection payload size=%d err=%v", phase, len(body), err)
+				}
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				ready := true
+				for i := range before {
+					ready = ready && tcpA[i].Load() > before[i]
+				}
+				if ready {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			for i := range before {
+				if tcpA[i].Load() <= before[i] || streamStarts[i].Load() != starts[i] {
+					t.Fatalf("%s: active stream %d stalled or reconnected", phase, i)
+				}
+			}
+		}
+		blocker, err := database.Pool.Begin(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer blocker.Rollback(context.Background()) //nolint:errcheck
+		if _, err := blocker.Exec(context.Background(), "LOCK TABLE traffic_batches IN ACCESS EXCLUSIVE MODE"); err != nil {
+			t.Fatal(err)
+		}
+		replayCtx, cancelReplay := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelReplay()
+		replayDone := make(chan error, 1)
+		go func() { replayDone <- collector.Replay(replayCtx) }()
+		// Observe the actual PostgreSQL lock wait before exercising tunnel traffic.
+		deadline := time.Now().Add(2 * time.Second)
+		blocked := false
+		for time.Now().Before(deadline) {
+			if err := database.Pool.QueryRow(context.Background(), `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE relation='traffic_batches'::regclass AND NOT granted)`).Scan(&blocked); err != nil {
+				t.Fatal(err)
+			}
+			if blocked {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !blocked {
+			select {
+			case err := <-replayDone:
+				t.Fatalf("shipping returned before delayed statement: %v", err)
+			default:
+			}
+			t.Fatal("shipping did not reach delayed PostgreSQL statement")
+		}
+		verifyTraffic("SQL delay")
+		cancelReplay()
+		if err := <-replayDone; err == nil {
+			t.Fatal("delayed replay unexpectedly acknowledged")
+		}
+		if err := blocker.Rollback(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		disconnected.Store(true)
+		receiverPool.Reset()
+		outageCtx, cancelOutage := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		err = collector.Replay(outageCtx)
+		cancelOutage()
+		if err == nil || failedDials.Load() == 0 {
+			t.Fatalf("PostgreSQL outage not observed: failed dials=%d err=%v", failedDials.Load(), err)
+		}
+		verifyTraffic("PostgreSQL connection outage")
+		if pending, _, _, err := store.PendingStats(); err != nil || pending == 0 {
+			t.Fatalf("failed replay lost pending batches: pending=%d err=%v", pending, err)
+		}
+		disconnected.Store(false)
+		recovered, cancelRecovered := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelRecovered()
+		if err := collector.Replay(recovered); err != nil {
+			t.Fatalf("recovered replay: %v", err)
+		}
+		verifyTraffic("PostgreSQL recovery")
+	}()
 	if err = primary.Close(); err != nil {
 		t.Fatal(err)
 	}

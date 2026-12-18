@@ -126,7 +126,7 @@ func pinnedBootstrapExporter(source, directory, operation string, request []byte
 			if entry.IsDir() {
 				return os.MkdirAll(destination, info.Mode().Perm())
 			}
-			data, err := readPinnedBundleFile(path)
+			data, err := readPinnedBundleFile(path, filepath.ToSlash(relative))
 			if err != nil {
 				return err
 			}
@@ -160,15 +160,27 @@ func pinnedBootstrapExporter(source, directory, operation string, request []byte
 	}, nil
 }
 
-func readPinnedBundleFile(path string) ([]byte, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+func readPinnedBundleFile(path, relative string) ([]byte, error) {
+	limit := int64(1 << 20)
+	switch relative {
+	case "roles/age/files/age-v1.4.0-linux-amd64.tar.gz", "roles/age/files/age-v1.4.0-linux-arm64.tar.gz":
+		limit = 32 << 20
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close() //nolint:errcheck
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || !ownedByProcess(info) || info.Mode().Perm()&0077 != 0 || info.Size() > 1<<20 {
+	if err != nil || !info.Mode().IsRegular() || !ownedByProcess(info) || info.Mode().Perm()&0077 != 0 || info.Size() > limit {
 		return nil, errors.New("bootstrap_bundle_file_invalid")
 	}
-	return io.ReadAll(io.LimitReader(file, 1<<20+1))
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errors.New("bootstrap_bundle_file_invalid")
+	}
+	return data, nil
 }

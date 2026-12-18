@@ -2,12 +2,10 @@ package config
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 )
 
 func TestBuildBridgeDevJSON(t *testing.T) {
@@ -24,11 +22,7 @@ func TestBuildBridgeDevJSON(t *testing.T) {
 			TunnelUUID: "11111111-2222-3333-4444-555555555555",
 		},
 	}
-	s, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := BuildBridgeXRayJSON(spec, []auth.User{{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", Name: "u"}}, nil, "", s, "warning")
+	b, err := BuildBridgeXRayJSON(spec, []auth.User{{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", Name: "u"}}, nil, "", "warning")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,11 +49,7 @@ func TestBuildBridgeEmptyClients(t *testing.T) {
 			TunnelUUID: "11111111-2222-3333-4444-555555555555",
 		},
 	}
-	s, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := BuildBridgeXRayJSON(spec, nil, nil, "", s, "")
+	b, err := BuildBridgeXRayJSON(spec, nil, nil, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,14 +58,12 @@ func TestBuildBridgeEmptyClients(t *testing.T) {
 		t.Fatal(err)
 	}
 	inbounds, _ := root["inbounds"].([]any)
-	if len(inbounds) < 1 {
-		t.Fatal("expected inbounds")
-	}
-	first, _ := inbounds[0].(map[string]any)
-	settings, _ := first["settings"].(map[string]any)
-	clients, _ := settings["clients"].([]any)
-	if clients == nil || len(clients) != 0 {
-		t.Fatalf("expected empty clients, got %v", clients)
+	for _, raw := range inbounds {
+		inbound, _ := raw.(map[string]any)
+		tag, _ := inbound["tag"].(string)
+		if tag == "vless-in" || tag == "vless-in-xhttp" {
+			t.Fatalf("retired public listener was generated: %s", tag)
+		}
 	}
 }
 
@@ -111,11 +99,7 @@ func TestBuildBridgeXRayJSONAddsBlackholeWhenBlockTags(t *testing.T) {
 			TunnelUUID: "11111111-2222-3333-4444-555555555555",
 		},
 	}
-	s, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := BuildBridgeXRayJSON(spec, nil, nil, "", s, "warning")
+	b, err := BuildBridgeXRayJSON(spec, nil, nil, "", "warning")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +113,7 @@ func TestBuildBridgeXRayJSONAddsBlackholeWhenBlockTags(t *testing.T) {
 	}
 	for _, outbound := range out {
 		blk, _ := outbound.(map[string]any)
-		if blk["tag"] == resolveXrayWire(spec).OutboundBlockTag && blk["protocol"] == "blackhole" {
+		if blk["tag"] == fixedXrayProfile().OutboundBlockTag && blk["protocol"] == "blackhole" {
 			return
 		}
 	}
@@ -151,11 +135,7 @@ func TestBuildBridgeXRayJSONSplitUsesMphMatcher(t *testing.T) {
 			TunnelUUID: "11111111-2222-3333-4444-555555555555",
 		},
 	}
-	s, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := BuildBridgeXRayJSON(spec, nil, nil, "", s, "warning")
+	b, err := BuildBridgeXRayJSON(spec, nil, nil, "", "warning")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,76 +152,22 @@ func TestBuildBridgeXRayJSONSplitUsesMphMatcher(t *testing.T) {
 	}
 }
 
-func TestBuildBridgeGRPCJSON(t *testing.T) {
-	spec := &Spec{
-		Role:            RoleBridge,
-		ListenAddress:   "127.0.0.1",
-		VLESSPort:       10447,
-		PublicHost:      "example.com",
-		DevMode:         true,
-		SplitRouting:    BoolPtr(false),
-		TunnelTransport: TunnelTransportGRPC,
-		SplithttpPath:   "/relay/v1/tunnel",
-		Exit: ExitTunnelSpec{
-			Address:    "10.0.0.2",
-			Port:       443,
-			TunnelUUID: "11111111-2222-3333-4444-555555555555",
-		},
-	}
-	s, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := BuildBridgeXRayJSON(spec, nil, nil, "", s, "warning")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var root map[string]any
-	if err := json.Unmarshal(b, &root); err != nil {
-		t.Fatal(err)
-	}
-	outbounds, _ := root["outbounds"].([]any)
-	if len(outbounds) < 1 {
-		t.Fatal("expected outbounds")
-	}
-	exitOut, _ := outbounds[0].(map[string]any)
-	ss, _ := exitOut["streamSettings"].(map[string]any)
-	if ss["network"] != "grpc" {
-		t.Fatalf("expected grpc network, got %v", ss["network"])
-	}
-	grpcCfg, _ := ss["grpcSettings"].(map[string]any)
-	if grpcCfg["serviceName"] != "relay/v1/tunnel" {
-		t.Fatalf("unexpected serviceName: %v", grpcCfg["serviceName"])
-	}
-	if grpcCfg["multiMode"] != true {
-		t.Fatalf("expected multiMode true, got %v", grpcCfg["multiMode"])
-	}
-	if got := int(grpcCfg["initialWindowsSize"].(float64)); got != defaultGRPCInitialWindowSize {
-		t.Fatalf("initialWindowsSize = %d, want %d", got, defaultGRPCInitialWindowSize)
-	}
-}
-
 func TestBuildBridgeSplitHTTPJSON(t *testing.T) {
 	spec := &Spec{
-		Role:            RoleBridge,
-		ListenAddress:   "127.0.0.1",
-		VLESSPort:       10447,
-		PublicHost:      "example.com",
-		DevMode:         true,
-		SplitRouting:    BoolPtr(false),
-		TunnelTransport: TunnelTransportSplitHTTP,
-		SplithttpPath:   "/relay/v1/tunnel",
+		Role:          RoleBridge,
+		ListenAddress: "127.0.0.1",
+		VLESSPort:     10447,
+		PublicHost:    "example.com",
+		DevMode:       true,
+		SplitRouting:  BoolPtr(false),
+		SplithttpPath: "/relay/v1/tunnel",
 		Exit: ExitTunnelSpec{
 			Address:    "10.0.0.2",
 			Port:       443,
 			TunnelUUID: "11111111-2222-3333-4444-555555555555",
 		},
 	}
-	s, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := BuildBridgeXRayJSON(spec, nil, nil, "", s, "warning")
+	b, err := BuildBridgeXRayJSON(spec, nil, nil, "", "warning")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,189 +187,6 @@ func TestBuildBridgeSplitHTTPJSON(t *testing.T) {
 	}
 }
 
-func TestBuildBridgeREALITYFlow(t *testing.T) {
-	spec := &Spec{
-		Role:          RoleBridge,
-		ListenAddress: "127.0.0.1",
-		VLESSPort:     443,
-		PublicHost:    "example.com",
-		SplitRouting:  BoolPtr(false),
-		Reality: RealitySpec{
-			Dest:        "www.example.com:443",
-			ServerNames: []string{"www.example.com"},
-			PrivateKey:  "priv",
-			PublicKey:   "pub",
-			ShortIDs:    []string{""},
-		},
-		Exit: ExitTunnelSpec{
-			Address:    "10.0.0.2",
-			Port:       51001,
-			TunnelUUID: "11111111-2222-3333-4444-555555555555",
-		},
-	}
-	s, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := BuildBridgeXRayJSON(spec, []auth.User{{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee"}}, nil, "", s, "warning")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var root map[string]any
-	if err := json.Unmarshal(b, &root); err != nil {
-		t.Fatal(err)
-	}
-	inbounds, _ := root["inbounds"].([]any)
-	vlessIn, _ := inbounds[0].(map[string]any)
-	settings, _ := vlessIn["settings"].(map[string]any)
-	clients, _ := settings["clients"].([]any)
-	client, _ := clients[0].(map[string]any)
-	if client["flow"] != DefaultVLESSFlow {
-		t.Fatalf("client flow = %v, want %q", client["flow"], DefaultVLESSFlow)
-	}
-}
-
-func TestBuildClientExportREALITYFlow(t *testing.T) {
-	spec := &Spec{
-		Role:       RoleBridge,
-		VLESSPort:  443,
-		PublicHost: "edge.example.com",
-		Reality: RealitySpec{
-			Dest:        "www.example.com:443",
-			ServerNames: []string{"www.example.com"},
-			PrivateKey:  "priv",
-			PublicKey:   "pub",
-			ShortIDs:    []string{""},
-		},
-	}
-	exp, err := BuildClientExport(spec, auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", Name: "x"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	settings, _ := exp.XRayOutboundJSON["settings"].(map[string]any)
-	vnext, _ := settings["vnext"].([]any)
-	node, _ := vnext[0].(map[string]any)
-	users, _ := node["users"].([]any)
-	user, _ := users[0].(map[string]any)
-	if user["flow"] != DefaultVLESSFlow {
-		t.Fatalf("user flow = %v", user["flow"])
-	}
-	if !strings.Contains(exp.VLESSURI, "flow=xtls-rprx-vision") {
-		t.Fatalf("uri missing flow: %s", exp.VLESSURI)
-	}
-}
-
-func TestBuildClientProfilesPreservesLegacyAndAddsXHTTP(t *testing.T) {
-	spec := &Spec{
-		Role:       RoleBridge,
-		VLESSPort:  443,
-		PublicHost: "edge.example.com",
-		Reality: RealitySpec{
-			Dest:        "www.example.com:443",
-			ServerNames: []string{"www.example.com"},
-			PrivateKey:  "priv",
-			PublicKey:   "pub",
-			ShortIDs:    []string{"abcd"},
-		},
-		AntiCensor: &AntiCensorSpec{
-			Profile:             AntiCensorProfileBalanced,
-			PublicXHTTPPort:     8443,
-			RealityFingerprints: []string{"firefox"},
-		},
-		SplithttpPath: "/api/v1/subscription",
-	}
-	user := auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", Name: "x"}
-	legacy, err := BuildClientExport(spec, user)
-	if err != nil {
-		t.Fatal(err)
-	}
-	profiles, err := BuildClientProfiles(spec, user)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(profiles) != 2 {
-		t.Fatalf("profiles len = %d, want 2", len(profiles))
-	}
-	if profiles[0].ID != ClientProfileFastTCPReality {
-		t.Fatalf("first profile id = %q", profiles[0].ID)
-	}
-	if profiles[0].VLESSURI != legacy.VLESSURI {
-		t.Fatalf("legacy URI changed:\n%s\n%s", profiles[0].VLESSURI, legacy.VLESSURI)
-	}
-	if profiles[1].ID != ClientProfileFallbackXHTTPReality {
-		t.Fatalf("second profile id = %q", profiles[1].ID)
-	}
-	if !strings.Contains(profiles[1].VLESSURI, "type=xhttp") {
-		t.Fatalf("fallback URI missing xhttp: %s", profiles[1].VLESSURI)
-	}
-	if !strings.Contains(profiles[1].VLESSURI, "8443") {
-		t.Fatalf("fallback URI missing public_xhttp_port: %s", profiles[1].VLESSURI)
-	}
-	if strings.Contains(profiles[1].VLESSURI, "flow=") {
-		t.Fatalf("fallback URI must not include XTLS flow: %s", profiles[1].VLESSURI)
-	}
-	settings, _ := profiles[1].XRayOutboundJSON["settings"].(map[string]any)
-	vnext, _ := settings["vnext"].([]any)
-	node, _ := vnext[0].(map[string]any)
-	users, _ := node["users"].([]any)
-	profileUser, _ := users[0].(map[string]any)
-	if _, ok := profileUser["flow"]; ok {
-		t.Fatalf("fallback user must not include XTLS flow: %v", profileUser["flow"])
-	}
-	stream, _ := profiles[1].XRayOutboundJSON["streamSettings"].(map[string]any)
-	if stream["network"] != "xhttp" {
-		t.Fatalf("fallback network = %v", stream["network"])
-	}
-	rs, _ := stream["realitySettings"].(map[string]any)
-	if rs["fingerprint"] != "firefox" {
-		t.Fatalf("fallback fingerprint = %v", rs["fingerprint"])
-	}
-	if rs["spiderX"] == "/" || rs["spiderX"] == "" {
-		t.Fatalf("fallback spiderX not per-profile: %v", rs["spiderX"])
-	}
-	if profiles[1].FullConfigBase64 == "" {
-		t.Fatal("fallback full config base64 missing")
-	}
-}
-
-func TestBuildBridgePublicXHTTPInboundWhenEnabled(t *testing.T) {
-	spec := bridgeSpecForAntiCensorTest()
-	spec.DevMode = false
-	spec.GeoAssetsDir = ""
-	spec.AntiCensor = &AntiCensorSpec{PublicXHTTPPort: 8443}
-	strat, _ := mimic.New("steamlike")
-	b, err := BuildBridgeXRayJSON(spec, []auth.User{{UUID: "aaaaaaaa-0000-0000-0000-000000000001"}}, nil, "", strat, "warning")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var root map[string]any
-	if err := json.Unmarshal(b, &root); err != nil {
-		t.Fatal(err)
-	}
-	inbounds, _ := root["inbounds"].([]any)
-	found := false
-	for _, raw := range inbounds {
-		in, _ := raw.(map[string]any)
-		if in["port"].(float64) != 8443 {
-			continue
-		}
-		stream, _ := in["streamSettings"].(map[string]any)
-		if stream["network"] != "xhttp" {
-			t.Fatalf("public fallback network = %v", stream["network"])
-		}
-		settings, _ := in["settings"].(map[string]any)
-		clients, _ := settings["clients"].([]any)
-		client, _ := clients[0].(map[string]any)
-		if _, ok := client["flow"]; ok {
-			t.Fatalf("public fallback client must not include XTLS flow: %v", client["flow"])
-		}
-		found = true
-	}
-	if !found {
-		t.Fatal("public XHTTP inbound not found")
-	}
-}
-
 func TestBuildBridgeMultiExitOutbounds(t *testing.T) {
 	spec := &Spec{
 		Role:          RoleBridge,
@@ -458,15 +201,11 @@ func TestBuildBridgeMultiExitOutbounds(t *testing.T) {
 			TunnelUUID: "11111111-2222-3333-4444-555555555555",
 		},
 	}
-	s, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
 	exitNodes := []exits.Node{
 		{ID: "primary-id", Name: "p", Address: "10.0.0.2", Port: 443, TunnelUUID: "uuid-primary", Priority: 100, Enabled: true},
 		{ID: "backup-id", Name: "b", Address: "10.0.0.3", Port: 443, TunnelUUID: "uuid-backup", Priority: 200, Enabled: true},
 	}
-	b, err := BuildBridgeXRayJSON(spec, nil, exitNodes, "primary-id", s, "warning")
+	b, err := BuildBridgeXRayJSON(spec, nil, exitNodes, "primary-id", "warning")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -515,15 +254,11 @@ func TestBuildBridgeExitOutboundsDisabledActive(t *testing.T) {
 			TunnelUUID: "11111111-2222-3333-4444-555555555555",
 		},
 	}
-	s, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
 	exitNodes := []exits.Node{
 		{ID: "primary-id", Name: "p", Address: "10.0.0.2", Port: 443, TunnelUUID: "uuid-primary", Priority: 100, Enabled: false},
 		{ID: "backup-id", Name: "b", Address: "10.0.0.3", Port: 443, TunnelUUID: "uuid-backup", Priority: 200, Enabled: true},
 	}
-	b, err := BuildBridgeXRayJSON(spec, nil, exitNodes, "primary-id", s, "warning")
+	b, err := BuildBridgeXRayJSON(spec, nil, exitNodes, "primary-id", "warning")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -563,14 +298,10 @@ func TestBuildBridgeBotTelegramProxy(t *testing.T) {
 			TunnelUUID: "11111111-2222-3333-4444-555555555555",
 		},
 	}
-	s, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
 	exitNodes := []exits.Node{
 		{ID: "primary-id", Name: "p", Address: "10.0.0.2", Port: 443, TunnelUUID: "uuid-primary", Priority: 100, Enabled: true},
 	}
-	b, err := BuildBridgeXRayJSON(spec, nil, exitNodes, "primary-id", s, "warning")
+	b, err := BuildBridgeXRayJSON(spec, nil, exitNodes, "primary-id", "warning")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -620,10 +351,6 @@ func TestArchivedSOCKSDoesNotBecomePublicInboundOrVLESS(t *testing.T) {
 		Exit:             ExitTunnelSpec{Address: "127.0.0.1", Port: 51001, TunnelUUID: "11111111-2222-3333-4444-555555555555"},
 		BotTelegramProxy: &BotTelegramProxySpec{Enabled: true},
 	}
-	strategy, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
 	port := 10810
 	encoded, err := BuildBridgeXRayJSON(
 		spec,
@@ -639,7 +366,6 @@ func TestArchivedSOCKSDoesNotBecomePublicInboundOrVLESS(t *testing.T) {
 		},
 		nil,
 		"",
-		strategy,
 		"warning",
 	)
 	if err != nil {

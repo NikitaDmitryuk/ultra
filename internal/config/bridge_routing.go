@@ -7,7 +7,7 @@ import (
 )
 
 func buildBridgeRouting(spec *Spec, activeExitTag string, userExitTags map[string]string) (domainStrategy string, rules []any) {
-	w := resolveXrayWire(spec)
+	w := fixedXrayProfile()
 	exitTag := activeExitTag
 	if exitTag == "" {
 		exitTag = w.OutboundExitTag
@@ -61,7 +61,7 @@ func injectUserExitRules(rules []any, defaultExitTag string, userExitTags map[st
 	return out
 }
 
-func prependGeositeBlockRules(spec *Spec, w xrayWireResolved, rules []any) []any {
+func prependGeositeBlockRules(spec *Spec, w xrayProfileSettings, rules []any) []any {
 	doms := normalizeGeositeDomains(spec.GeositeBlockTags)
 	if len(doms) == 0 {
 		return rules
@@ -74,7 +74,7 @@ func prependGeositeBlockRules(spec *Spec, w xrayWireResolved, rules []any) []any
 	return append([]any{blockRule}, rules...)
 }
 
-func buildBlocklistRouting(spec *Spec, w xrayWireResolved, exitTag string) (string, []any) {
+func buildBlocklistRouting(spec *Spec, w xrayProfileSettings, exitTag string) (string, []any) {
 	var rules []any
 	for _, d := range spec.DomainDirect {
 		d = strings.TrimSpace(d)
@@ -187,7 +187,7 @@ func ruDirectDefaultServiceDomains() []string {
 	}
 }
 
-func buildRUDirectRouting(spec *Spec, w xrayWireResolved, exitTag string) (string, []any) {
+func buildRUDirectRouting(spec *Spec, w xrayProfileSettings, exitTag string) (string, []any) {
 	var rules []any
 	for _, d := range spec.DomainExit {
 		d = strings.TrimSpace(d)

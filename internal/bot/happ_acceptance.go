@@ -87,7 +87,7 @@ func (c *happAcceptance) rewrite(body []byte) ([]byte, error) {
 		if !ok {
 			return nil, errors.New("invalid outbounds")
 		}
-		primary, reserve := 0, 0
+		primary, reserve, tlsEndpoints := 0, 0, 0
 		for _, value := range outbounds {
 			out, ok := value.(map[string]any)
 			if !ok || out["protocol"] == "freedom" {
@@ -106,11 +106,17 @@ func (c *happAcceptance) rewrite(body []byte) ([]byte, error) {
 				if stream["network"] != "xhttp" {
 					return nil, errors.New("invalid primary")
 				}
-				port = c.PrimaryPort
-				primary++
-			case "reality":
-				port = c.ReservePort
-				reserve++
+				tlsEndpoints++
+				switch tlsEndpoints {
+				case 1:
+					port = c.PrimaryPort
+					primary++
+				case 2:
+					port = c.ReservePort
+					reserve++
+				default:
+					return nil, errors.New("too many TLS endpoints")
+				}
 			default:
 				return nil, errors.New("invalid security")
 			}

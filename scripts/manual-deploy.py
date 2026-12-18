@@ -163,8 +163,8 @@ def verify_bundle(source, bundle, commit, version):
     require(manifest.get('source_commit') == commit and manifest.get('version') == version,
             'candidate_identity_mismatch')
     rows = manifest.get('assets', [])
-    require(len(rows) == 14 and len({row['name'] for row in rows}) == 14,
-            'candidate_requires_14_assets')
+    require(len(rows) == 15 and len({row['name'] for row in rows}) == 15,
+            'candidate_requires_15_assets')
     require({path.name for path in bundle.iterdir()} <= {row['name'] for row in rows} |
             {'release-manifest.json', 'candidate.json'}, 'candidate_unexpected_inventory')
     for row in rows:
@@ -173,7 +173,7 @@ def verify_bundle(source, bundle, commit, version):
         path = bundle / name
         require(not path.is_symlink() and path.is_file(), 'candidate_asset_not_regular')
     # Reuse the release contract from the exact source commit: ELF architectures,
-    # full source archives, all 14 manifest hashes, checksum inventory, and locked
+    # full source archives, all 15 manifest hashes, checksum inventory, and locked
     # offline wheels for both architectures and Python 3.12/3.13/3.14.
     spec = importlib.util.spec_from_file_location('release_contract', source / 'scripts/test-release-assets.py')
     module = importlib.util.module_from_spec(spec)
