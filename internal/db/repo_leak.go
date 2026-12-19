@@ -117,7 +117,13 @@ func (r *TelegramRepo) RecentUserLeakSignals(ctx context.Context, userUUID strin
 	}
 	out := make([]LeakSignal, 0, len(rows))
 	for _, row := range rows {
-		v := LeakSignal{ID: row.ID, UserUUID: fromPGUUID(row.UserUuid), Kind: row.Kind, Score: int(row.Score), CreatedAt: row.CreatedAt.Time}
+		v := LeakSignal{
+			ID:        row.ID,
+			UserUUID:  fromPGUUID(row.UserUuid),
+			Kind:      row.Kind,
+			Score:     int(row.Score),
+			CreatedAt: row.CreatedAt.Time,
+		}
 		if len(row.Detail) > 0 {
 			_ = json.Unmarshal(row.Detail, &v.Detail)
 		}

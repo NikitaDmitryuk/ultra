@@ -127,7 +127,9 @@ func TestProjectDesiredRuntimeRemovedOptionalsReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, e := result.DesiredState.BridgeSpecObject, result.DesiredState.ExitSpecObjects["primary"]
-	if b.SplithttpPath != opts.ExistingBridge.SplithttpPath || b.SplithttpHost != opts.ExistingBridge.SplithttpHost || e.SplithttpPath != b.SplithttpPath || e.SplithttpHost != b.SplithttpHost {
+	if b.SplithttpPath != opts.ExistingBridge.SplithttpPath || b.SplithttpHost != opts.ExistingBridge.SplithttpHost ||
+		e.SplithttpPath != b.SplithttpPath ||
+		e.SplithttpHost != b.SplithttpHost {
 		t.Fatal("generated peer identity changed when tuning inputs were omitted")
 	}
 

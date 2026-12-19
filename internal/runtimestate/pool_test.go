@@ -87,10 +87,31 @@ func TestExpiredPoolRowRevokesPrepaidFastPath(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	pool := ProviderPoolID("provider")
 	limits := []QuotaLimit{
-		{AccountID: "account", ExitID: "exit", PoolScope: "provider", Period: "2026-10", LimitBytes: ReservationChunk * 2, ExpiresAt: now.Add(time.Hour)},
+		{
+			AccountID:  "account",
+			ExitID:     "exit",
+			PoolScope:  "provider",
+			Period:     "2026-10",
+			LimitBytes: ReservationChunk * 2,
+			ExpiresAt:  now.Add(time.Hour),
+		},
 		{ExitID: "exit", PoolScope: "provider", Period: "2026-10", LimitBytes: ReservationChunk * 2, ExpiresAt: now.Add(time.Hour)},
-		{AccountID: "account", ExitID: pool, Scope: "provider_pool", Period: "2026-10", LimitBytes: ReservationChunk * 2, ExpiresAt: now.Add(30 * time.Second)},
-		{ExitID: pool, Scope: "provider_pool", Members: []string{"exit"}, Period: "2026-10", LimitBytes: ReservationChunk * 2, ExpiresAt: now.Add(time.Hour)},
+		{
+			AccountID:  "account",
+			ExitID:     pool,
+			Scope:      "provider_pool",
+			Period:     "2026-10",
+			LimitBytes: ReservationChunk * 2,
+			ExpiresAt:  now.Add(30 * time.Second),
+		},
+		{
+			ExitID:     pool,
+			Scope:      "provider_pool",
+			Members:    []string{"exit"},
+			Period:     "2026-10",
+			LimitBytes: ReservationChunk * 2,
+			ExpiresAt:  now.Add(time.Hour),
+		},
 	}
 	if err := s.SaveSnapshot(Snapshot{Revision: 2, ConfirmedAt: *now, Payload: []byte(`{}`)}, limits); err != nil {
 		t.Fatal(err)
@@ -131,7 +152,12 @@ func TestRemainingManyMatchesIndividualReadsWithSharedProviderPool(t *testing.T)
 	if err := s.SaveSnapshot(Snapshot{Revision: 2, ConfirmedAt: *now, Payload: []byte(`{}`)}, limits); err != nil {
 		t.Fatal(err)
 	}
-	pairs := []QuotaPair{{AccountID: "one", ExitID: "a"}, {AccountID: "two", ExitID: "a"}, {AccountID: "one", ExitID: "b"}, {AccountID: "one", ExitID: "a"}}
+	pairs := []QuotaPair{
+		{AccountID: "one", ExitID: "a"},
+		{AccountID: "two", ExitID: "a"},
+		{AccountID: "one", ExitID: "b"},
+		{AccountID: "one", ExitID: "a"},
+	}
 	got, err := s.RemainingMany(pairs)
 	if err != nil {
 		t.Fatal(err)

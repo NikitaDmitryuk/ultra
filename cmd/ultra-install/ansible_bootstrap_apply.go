@@ -258,7 +258,13 @@ func bootstrapApplyVariables(p *installplan.InstallPlan, stateRoot string) (map[
 // A published anchor owns its original base variables, including legacy jobs
 // created before external age assets were introduced. Reconstruct the exact
 // request and verify its job binding before using any of those frozen inputs.
-func bootstrapOperationVariables(ctx context.Context, p *installplan.InstallPlan, inventory map[string]any, directory, stateRoot string, components bool) (map[string]any, error) {
+func bootstrapOperationVariables(
+	ctx context.Context,
+	p *installplan.InstallPlan,
+	inventory map[string]any,
+	directory, stateRoot string,
+	components bool,
+) (map[string]any, error) {
 	stage, operation := "apply", "bootstrap"
 	if components {
 		stage, operation = "bootstrap-postgres", "bootstrap-postgres"

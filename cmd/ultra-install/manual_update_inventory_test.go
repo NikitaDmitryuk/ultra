@@ -42,7 +42,9 @@ func TestManualUpdateInventoryIncludesEveryManagedVultrExit(t *testing.T) {
 		t.Fatalf("unexpected inventory: %#v, %v", nodes, err)
 	}
 	hosts, err := manualUpdateHosts(plan, nodes)
-	if err != nil || len(hosts) != 4 || hosts[1].operationID != managed.OperationID || hosts[2].operationID != managedAdditional.OperationID || hosts[3].role != "bridge" {
+	if err != nil || len(hosts) != 4 || hosts[1].operationID != managed.OperationID ||
+		hosts[2].operationID != managedAdditional.OperationID ||
+		hosts[3].role != "bridge" {
 		t.Fatalf("update hosts omitted a managed exit: %#v, %v", hosts, err)
 	}
 	if _, err := manualUpdateExitInventory(plan, replacementPrimary{PingRoutes: []replacementPingRoute{managed, managedAdditional}}); err == nil {
@@ -73,7 +75,9 @@ func TestManualUpdateInventoryRequiresVerifiedHelperForDirectSSH(t *testing.T) {
 
 func TestManualUpdateSchemaAuditReportsNamesAndEnumsWithoutValues(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "spec.json")
-	raw := []byte(`{"role":"bridge","schema_version":1,"tunnel_transport":"grpc","public_host":"secret.example","splithttp_path":"/private-path","exit":{"address":"192.0.2.3","tunnel_uuid":"private-uuid"},"reality":{"private_key":"private-key"},"mimic_preset":"steamlike","splithttp_tls":{"server_name":"tls.example","fingerprint":"secret-fingerprint"}}`)
+	raw := []byte(
+		`{"role":"bridge","schema_version":1,"tunnel_transport":"grpc","public_host":"secret.example","splithttp_path":"/private-path","exit":{"address":"192.0.2.3","tunnel_uuid":"private-uuid"},"reality":{"private_key":"private-key"},"mimic_preset":"steamlike","splithttp_tls":{"server_name":"tls.example","fingerprint":"secret-fingerprint"}}`,
+	)
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}

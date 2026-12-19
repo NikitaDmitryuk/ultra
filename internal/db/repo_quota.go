@@ -232,7 +232,18 @@ func (r *QuotaRepo) Snapshot(ctx context.Context) ([]QuotaSnapshot, error) {
 	}
 	result := make([]QuotaSnapshot, 0, len(rows))
 	for _, row := range rows {
-		result = append(result, QuotaSnapshot{User: fromPGUUID(row.UserUuid), Exit: fromPGUUID(row.ExitID), Day: row.Day.Time, Used: row.UsedBytes, Limit: row.LimitBytes, Blocked: row.Blocked, Reason: row.Reason})
+		result = append(
+			result,
+			QuotaSnapshot{
+				User:    fromPGUUID(row.UserUuid),
+				Exit:    fromPGUUID(row.ExitID),
+				Day:     row.Day.Time,
+				Used:    row.UsedBytes,
+				Limit:   row.LimitBytes,
+				Blocked: row.Blocked,
+				Reason:  row.Reason,
+			},
+		)
 	}
 	return result, nil
 }
@@ -246,7 +257,18 @@ func (r *QuotaRepo) Acknowledge(ctx context.Context, snapshot []QuotaSnapshot) e
 		if err != nil {
 			return err
 		}
-		err = r.db.Queries.MarkQuotaSnapshotApplied(ctx, sqlc.MarkQuotaSnapshotAppliedParams{UserUuid: userID, ExitID: exitID, Day: pgtype.Date{Time: s.Day, Valid: true}, UsedBytes: s.Used, LimitBytes: s.Limit, Blocked: s.Blocked, Reason: s.Reason})
+		err = r.db.Queries.MarkQuotaSnapshotApplied(
+			ctx,
+			sqlc.MarkQuotaSnapshotAppliedParams{
+				UserUuid:   userID,
+				ExitID:     exitID,
+				Day:        pgtype.Date{Time: s.Day, Valid: true},
+				UsedBytes:  s.Used,
+				LimitBytes: s.Limit,
+				Blocked:    s.Blocked,
+				Reason:     s.Reason,
+			},
+		)
 		if err != nil {
 			return err
 		}

@@ -77,7 +77,9 @@ func TestInitialBootstrapComponentsExportManifestVerifiedAge(t *testing.T) {
 	if err := os.Mkdir(directory, 0700); err != nil {
 		t.Fatal(err)
 	}
-	inventory := map[string]any{"all": map[string]any{"children": map[string]any{"exits": map[string]any{"hosts": map[string]any{"exit_0": map[string]any{}}}}}}
+	inventory := map[string]any{
+		"all": map[string]any{"children": map[string]any{"exits": map[string]any{"hosts": map[string]any{"exit_0": map[string]any{}}}}},
+	}
 	stub := filepath.Join(root, "ansible-playbook")
 	source := "#!" + python + `
 import json,pathlib,sys
@@ -163,7 +165,9 @@ func TestReservedBootstrapResumesOriginalAnchorVariables(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				inventory := map[string]any{"all": map[string]any{"children": map[string]any{"exits": map[string]any{"hosts": map[string]any{}}}}}
+				inventory := map[string]any{
+					"all": map[string]any{"children": map[string]any{"exits": map[string]any{"hosts": map[string]any{}}}},
+				}
 				variables := map[string]any{"ultra_lock_directory": root, "legacy_frozen_marker": "preserved"}
 				if withAge {
 					p := bootstrapAgeReleaseFixture(t, root)
@@ -214,7 +218,20 @@ f=job/'result.json';f.write_text('{"verified":true}');f.chmod(0o600)
 				// A legacy continuation does not require the current plan's release to be
 				// available. The frozen job, rather than a newly derived projection, owns it.
 				p := &installplan.InstallPlan{Bot: installplan.BotConfig{Enabled: true}}
-				err = applyReservedBootstrap(ctx, context.Background(), p, inventory, nil, directory, root, root, python, stub, "human", release)
+				err = applyReservedBootstrap(
+					ctx,
+					context.Background(),
+					p,
+					inventory,
+					nil,
+					directory,
+					root,
+					root,
+					python,
+					stub,
+					"human",
+					release,
+				)
 				if err == nil {
 					t.Fatal("deliberate downstream failure missing")
 				}

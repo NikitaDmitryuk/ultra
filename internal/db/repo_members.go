@@ -196,7 +196,14 @@ func (r *MemberRepo) Invites(ctx context.Context) ([]VPNInvite, error) {
 	}
 	out := make([]VPNInvite, 0, len(rows))
 	for _, row := range rows {
-		v := VPNInvite{ID: row.ID, Recipient: row.Recipient, CreatedBy: row.CreatedBy, CreatedAt: timeFromPG(row.CreatedAt), ExpiresAt: timeFromPG(row.ExpiresAt), RecipientName: row.RecipientName}
+		v := VPNInvite{
+			ID:            row.ID,
+			Recipient:     row.Recipient,
+			CreatedBy:     row.CreatedBy,
+			CreatedAt:     timeFromPG(row.CreatedAt),
+			ExpiresAt:     timeFromPG(row.ExpiresAt),
+			RecipientName: row.RecipientName,
+		}
 		if row.UsedAt.Valid {
 			value := row.UsedAt.Time
 			v.UsedAt = &value
@@ -300,7 +307,10 @@ func (r *MemberRepo) Enroll(ctx context.Context, id int64, name, source, token s
 }
 
 func (r *MemberRepo) Audit(ctx context.Context, actor, id int64, action string) error {
-	return r.db.Queries.InsertMemberAudit(ctx, sqlc.InsertMemberAuditParams{Actor: actor, MemberID: pgtype.Int8{Int64: id, Valid: true}, Action: action})
+	return r.db.Queries.InsertMemberAudit(
+		ctx,
+		sqlc.InsertMemberAuditParams{Actor: actor, MemberID: pgtype.Int8{Int64: id, Valid: true}, Action: action},
+	)
 }
 
 // Snapshot identifies exactly which desired versions a successful application acknowledges.

@@ -113,12 +113,15 @@ func TestTelegramHTTPSafetyAndErrors(t *testing.T) {
 		{"transport", "", true, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := &Bot{botToken: "synthetic-private-token", api: &http.Client{Transport: reliabilityRoundTrip(func(r *http.Request) (*http.Response, error) {
-				if tc.transportErr {
-					return nil, fmt.Errorf("request %s: synthetic-private-token", r.URL)
-				}
-				return telegramTestResponse(tc.body), nil
-			})}}
+			b := &Bot{
+				botToken: "synthetic-private-token",
+				api: &http.Client{Transport: reliabilityRoundTrip(func(r *http.Request) (*http.Response, error) {
+					if tc.transportErr {
+						return nil, fmt.Errorf("request %s: synthetic-private-token", r.URL)
+					}
+					return telegramTestResponse(tc.body), nil
+				})},
+			}
 			var user telegramUser
 			err := b.telegramJSON(context.Background(), "getMe", nil, &user)
 			if err == nil || strings.Contains(err.Error(), "synthetic-private-token") || strings.Contains(err.Error(), "https://") {
@@ -306,7 +309,8 @@ func TestTelegramPollingStartupAndRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		cancel()
-		if b.telegramSelf().ID != 99 || b.telegramSelf().UserName != "ultra_bot" || !reflect.DeepEqual(calls, []string{"getMe", "getUpdates"}) {
+		if b.telegramSelf().ID != 99 || b.telegramSelf().UserName != "ultra_bot" ||
+			!reflect.DeepEqual(calls, []string{"getMe", "getUpdates"}) {
 			t.Fatal("startup identity or polling lost")
 		}
 	}

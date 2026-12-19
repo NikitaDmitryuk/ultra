@@ -331,15 +331,18 @@ func TestLegacyUUIDRotationMovesMirroredHourlyTraffic(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sum int64
-	if err := database.Pool.QueryRow(ctx, `SELECT COALESCE(sum(uplink_bytes),0) FROM traffic_hourly WHERE user_uuid=$1`, newUUID).Scan(&sum); err != nil || sum != 24 {
+	if err := database.Pool.QueryRow(ctx, `SELECT COALESCE(sum(uplink_bytes),0) FROM traffic_hourly WHERE user_uuid=$1`, newUUID).Scan(&sum); err != nil ||
+		sum != 24 {
 		t.Fatalf("rotated hourly sum=%d err=%v", sum, err)
 	}
 	var oldCount int
-	if err := database.Pool.QueryRow(ctx, `SELECT count(*) FROM traffic_hourly WHERE user_uuid=$1`, oldUUID).Scan(&oldCount); err != nil || oldCount != 0 {
+	if err := database.Pool.QueryRow(ctx, `SELECT count(*) FROM traffic_hourly WHERE user_uuid=$1`, oldUUID).Scan(&oldCount); err != nil ||
+		oldCount != 0 {
 		t.Fatalf("old hourly rows=%d err=%v", oldCount, err)
 	}
 	var last time.Time
-	if err := database.Pool.QueryRow(ctx, `SELECT last_seen_at FROM traffic_last_seen WHERE user_uuid=$1`, newUUID).Scan(&last); err != nil || !last.Equal(at.Add(time.Hour)) {
+	if err := database.Pool.QueryRow(ctx, `SELECT last_seen_at FROM traffic_last_seen WHERE user_uuid=$1`, newUUID).Scan(&last); err != nil ||
+		!last.Equal(at.Add(time.Hour)) {
 		t.Fatalf("new last seen=%s err=%v", last, err)
 	}
 }

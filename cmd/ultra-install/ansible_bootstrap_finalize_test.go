@@ -90,7 +90,8 @@ result=pathlib.Path(variables['ultra_result_file']); result.write_text(json.dump
 			if fault == "release-reply" {
 				wantReleaseCalls = 2
 			}
-			if strings.Count(string(operations), "lifecycle:released") != wantReleaseCalls || strings.Contains(string(operations), "rollback") {
+			if strings.Count(string(operations), "lifecycle:released") != wantReleaseCalls ||
+				strings.Contains(string(operations), "rollback") {
 				t.Fatalf("retry repeated/rolled back fleet finalization: %s", operations)
 			}
 			completed, err := os.ReadFile(filepath.Join(root, "attempt.json"))

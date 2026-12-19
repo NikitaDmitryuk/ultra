@@ -59,7 +59,9 @@ func newPreparedProbeFixture(t *testing.T) preparedProbeFixture {
 			t.Fatal(err)
 		}
 	}
-	candidate := []byte(`{"schema_version":1,"role":"bridge","vless_port":8444,"public_host":"bridge.example.net","split_routing":false,"exit_ping":true,"happ_exit_ping":true,"happ_provider_id":"fixture-provider","exit":{"address":"192.0.2.2","port":443,"tunnel_uuid":"fixture"},"splithttp_host":"tunnel.example.net","splithttp_path":"/tunnel","splithttp_tls":{"server_name":"tunnel.example.net"},"primary_xhttp":{"host":"bridge.example.net","path":"/public","server_name":"bridge.example.net","port":443,"backend_port":18080,"published":true}}`)
+	candidate := []byte(
+		`{"schema_version":1,"role":"bridge","vless_port":8444,"public_host":"bridge.example.net","split_routing":false,"exit_ping":true,"happ_exit_ping":true,"happ_provider_id":"fixture-provider","exit":{"address":"192.0.2.2","port":443,"tunnel_uuid":"fixture"},"splithttp_host":"tunnel.example.net","splithttp_path":"/tunnel","splithttp_tls":{"server_name":"tunnel.example.net"},"primary_xhttp":{"host":"bridge.example.net","path":"/public","server_name":"bridge.example.net","port":443,"backend_port":18080,"published":true}}`,
+	)
 	if err := os.WriteFile(filepath.Join(f.stage, "candidate-spec.json"), candidate, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +70,9 @@ func newPreparedProbeFixture(t *testing.T) preparedProbeFixture {
 		t.Fatal(err)
 	}
 	f.manifest = manualUpdateManifest{Schema: 1, ID: filepath.Base(f.stage), Role: "bridge", SHA256: map[string]string{
-		"ultra-install": digestManualUpdate([]byte("exact candidate installer")), "ultra-relay": digestManualUpdate(relay), "ultra-bot": strings.Repeat("c", 64),
+		"ultra-install": digestManualUpdate(
+			[]byte("exact candidate installer"),
+		), "ultra-relay": digestManualUpdate(relay), "ultra-bot": strings.Repeat("c", 64),
 	}}
 	active, err := os.ReadFile(f.active)
 	if err != nil {
@@ -171,7 +175,9 @@ func TestManualUpdatePreparedProbeRejectsDriftAndDoesNotFallBack(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "candidate-role":
-				raw := []byte(`{"schema_version":1,"role":"exit","vless_port":443,"exit_ping":true,"exit":{"tunnel_uuid":"fixture"},"exit_cert":{"cert_file":"/cert","key_file":"/key"}}`)
+				raw := []byte(
+					`{"schema_version":1,"role":"exit","vless_port":443,"exit_ping":true,"exit":{"tunnel_uuid":"fixture"},"exit_cert":{"cert_file":"/cert","key_file":"/key"}}`,
+				)
 				if err := os.WriteFile(candidatePath, raw, 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -194,8 +200,13 @@ func TestManualUpdatePreparedProbeRejectsDriftAndDoesNotFallBack(t *testing.T) {
 				return loadPreparedManualUpdateProbeSpec(f.executable, f.active, f.activeRelay, f.root, f.stageUID, f.serviceUID)
 			}
 			called := false
-			err := runManualUpdateHappProbeForSpecWithModeAndProbe(strings.NewReader(`{"id":"fixture-exit"}`), &strings.Builder{}, load, true,
-				func(context.Context, *config.Spec, replacementPingRoute) error { called = true; return nil })
+			err := runManualUpdateHappProbeForSpecWithModeAndProbe(
+				strings.NewReader(`{"id":"fixture-exit"}`),
+				&strings.Builder{},
+				load,
+				true,
+				func(context.Context, *config.Spec, replacementPingRoute) error { called = true; return nil },
+			)
 			if err == nil || called {
 				t.Fatalf("unverified prepared spec executed a probe or fell back: called=%t err=%v", called, err)
 			}

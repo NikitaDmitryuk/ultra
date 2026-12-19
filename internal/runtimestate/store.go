@@ -470,7 +470,12 @@ func (s *Store) remaining(tx *bolt.Tx, account, exit string, now time.Time) (int
 		return loadQuota(tx, key, now)
 	})
 }
-func (s *Store) remainingWithLoader(account, exit string, now time.Time, load func(string) (quotaState, error)) (int64, quotaState, quotaState, error) {
+
+func (s *Store) remainingWithLoader(
+	account, exit string,
+	now time.Time,
+	load func(string) (quotaState, error),
+) (int64, quotaState, quotaState, error) {
 	if s.snapshotErr != nil {
 		return 0, quotaState{}, quotaState{}, s.snapshotErr
 	}

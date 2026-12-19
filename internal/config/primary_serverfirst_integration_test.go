@@ -103,9 +103,23 @@ func primaryInteractiveFixture(t *testing.T, nginx bool) {
 		spec.PrimaryXHTTP.Port = nginxInteractiveFrontend(t, spec.PrimaryXHTTP, cert, key)
 		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodGet, "/", "", http.StatusOK)
 		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodHead, "/", "", http.StatusOK)
-		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodHead, "/interactive/?x_padding="+strings.Repeat("x", 100), "", http.StatusOK)
+		assertNginxWebsiteResponse(
+			t,
+			spec.PrimaryXHTTP.Port,
+			http.MethodHead,
+			"/interactive/?x_padding="+strings.Repeat("x", 100),
+			"",
+			http.StatusOK,
+		)
 		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodGet, "/missing-page", "", http.StatusNotFound)
-		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodPut, "/interactive/?x_padding="+strings.Repeat("x", 100), "invalid probe", http.StatusOK)
+		assertNginxWebsiteResponse(
+			t,
+			spec.PrimaryXHTTP.Port,
+			http.MethodPut,
+			"/interactive/?x_padding="+strings.Repeat("x", 100),
+			"invalid probe",
+			http.StatusOK,
+		)
 		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodOptions, "/interactive/", "", http.StatusOK)
 	} else {
 		backend, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", spec.PrimaryXHTTP.BackendPort))
@@ -326,7 +340,8 @@ func assertNginxWebsiteResponse(t *testing.T, port int, method, path, body strin
 		t.Fatalf("Nginx probe %s %s: status=%d headers=%v body=%q",
 			method, path, response.StatusCode, response.Header, responseBody)
 	}
-	if method == http.MethodOptions && (response.Header.Get("Access-Control-Allow-Origin") != "" || response.Header.Get("X-Padding") != "") {
+	if method == http.MethodOptions &&
+		(response.Header.Get("Access-Control-Allow-Origin") != "" || response.Header.Get("X-Padding") != "") {
 		t.Fatalf("Nginx OPTIONS fallback leaked XHTTP headers: %v", response.Header)
 	}
 }

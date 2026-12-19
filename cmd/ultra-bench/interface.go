@@ -35,7 +35,10 @@ func resolverDialContext(
 		}
 		connection, err := dial(ctx, network, address)
 		if err != nil {
-			return nil, fmt.Errorf("DNS socket on selected interface failed; configure -dns-server IP:port if the OS uses a loopback stub: %w", err)
+			return nil, fmt.Errorf(
+				"DNS socket on selected interface failed; configure -dns-server IP:port if the OS uses a loopback stub: %w",
+				err,
+			)
 		}
 		return connection, nil
 	}

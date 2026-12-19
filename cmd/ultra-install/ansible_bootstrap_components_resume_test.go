@@ -206,7 +206,11 @@ func largeContinuationAgeVariables(t *testing.T, root string) map[string]any {
 		t.Fatal(err)
 	}
 	digest := sha256.Sum256(outer.Bytes())
-	return map[string]any{"ultra_lock_directory": root, "ultra_ansible_bundle_source": path, "ultra_ansible_bundle_sha256": hex.EncodeToString(digest[:])}
+	return map[string]any{
+		"ultra_lock_directory":        root,
+		"ultra_ansible_bundle_source": path,
+		"ultra_ansible_bundle_sha256": hex.EncodeToString(digest[:]),
+	}
 }
 
 func TestBootstrapComponentBundleAgeSizeScope(t *testing.T) {

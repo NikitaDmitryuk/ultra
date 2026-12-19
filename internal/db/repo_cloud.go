@@ -29,7 +29,10 @@ func (r *CloudRepo) SaveOffer(ctx context.Context, o cloud.Offer) error {
 	if err != nil {
 		return err
 	}
-	return r.db.Queries.SaveCloudOffer(ctx, sqlc.SaveCloudOfferParams{ID: id, Actor: o.Actor, ExpiresAt: pgtype.Timestamptz{Time: o.ExpiresAt, Valid: true}, Body: body})
+	return r.db.Queries.SaveCloudOffer(
+		ctx,
+		sqlc.SaveCloudOfferParams{ID: id, Actor: o.Actor, ExpiresAt: pgtype.Timestamptz{Time: o.ExpiresAt, Valid: true}, Body: body},
+	)
 }
 
 // PostgreSQL identifiers are UUID values. Persist the same canonical identity in
@@ -169,7 +172,17 @@ func (r *CloudRepo) Save(ctx context.Context, op cloud.Operation) error {
 	if err != nil {
 		return err
 	}
-	updated, err := r.db.Queries.SaveCloudOperation(ctx, sqlc.SaveCloudOperationParams{ID: id, State: op.State, Body: body, OccupiesSlot: op.State != "cancelled" && op.State != "deleted", Column5: op.ReinstallJobID, Column6: op.ReinstallTarget})
+	updated, err := r.db.Queries.SaveCloudOperation(
+		ctx,
+		sqlc.SaveCloudOperationParams{
+			ID:           id,
+			State:        op.State,
+			Body:         body,
+			OccupiesSlot: op.State != "cancelled" && op.State != "deleted",
+			Column5:      op.ReinstallJobID,
+			Column6:      op.ReinstallTarget,
+		},
+	)
 	if err != nil {
 		return err
 	}
@@ -241,7 +254,18 @@ func (r *CloudRepo) RecordEvent(ctx context.Context, e cloud.Event) error {
 	if at.IsZero() {
 		at = time.Now()
 	}
-	return r.db.Queries.InsertCloudEvent(ctx, sqlc.InsertCloudEventParams{OperationID: operationID, Phase: e.Phase, Outcome: e.Outcome, Code: e.Code, HttpStatus: int32(e.HTTPStatus), DurationMs: e.DurationMS, CreatedAt: pgtype.Timestamptz{Time: at, Valid: true}})
+	return r.db.Queries.InsertCloudEvent(
+		ctx,
+		sqlc.InsertCloudEventParams{
+			OperationID: operationID,
+			Phase:       e.Phase,
+			Outcome:     e.Outcome,
+			Code:        e.Code,
+			HttpStatus:  int32(e.HTTPStatus),
+			DurationMs:  e.DurationMS,
+			CreatedAt:   pgtype.Timestamptz{Time: at, Valid: true},
+		},
+	)
 }
 func (r *CloudRepo) Events(ctx context.Context, id string) ([]cloud.Event, error) {
 	operationID, err := toPGUUID(id)
