@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Synthetic current tools identity, rollback and subsequent release contracts."""
+import hashlib
 import io
 import json
 import tarfile
@@ -68,11 +69,27 @@ class CurrentToolsTests(unittest.TestCase):
     def test_reconcile_projects_actual_new_scripts_and_unit_sources_after_prune(self):
         import reconcile
         generation=self.generation('ordinary-3');self.select(generation)
+        controller_root = self.root/'controller-releases'
+        controller = controller_root/'fixture-v1'
+        age_dir = controller/'age'
+        age_dir.mkdir(parents=True)
+        deployment = self.root/'deployment.json'
+        reconcile.atomic_json(deployment, {'controller_directory':str(controller)})
+        deployment.chmod(0o600)
+        age_hashes = {}
+        for architecture in ('amd64','arm64'):
+            payload = ('fixture age payload '+architecture).encode()
+            (age_dir/('age-v1.4.0-linux-'+architecture+'.tar.gz')).write_bytes(payload)
+            age_hashes[architecture] = hashlib.sha256(payload).hexdigest()
         captured=[];factory=Path
         def mapped(value):
             return self.bundle if str(value)=='/opt/ultra-recovery' else factory(value)
         config={'bundle_dir':'/opt/ultra-recovery','state_dir':str(self.root/'state')}
-        with patch.object(live_tools,'verify_dispatcher') as dispatcher,patch.object(reconcile,'Path',side_effect=mapped), \
+        with patch.object(live_tools,'verify_dispatcher') as dispatcher, \
+             patch.object(reconcile,'DEPLOYMENT_FILE',deployment), \
+             patch.object(reconcile,'CONTROLLER_RELEASE_ROOT',controller_root), \
+             patch.object(reconcile,'AGE_ARCHIVE_SHA256',age_hashes), \
+             patch.object(reconcile,'Path',side_effect=mapped), \
              patch.object(reconcile,'ansible_apply',side_effect=lambda config,node,variables:captured.append(variables)):
             reconcile.install(config,{'id':'receiver'})
         dispatcher.assert_called_once()
