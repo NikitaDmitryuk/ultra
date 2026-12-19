@@ -207,7 +207,10 @@ func run() error {
 	}
 	if failures.Load() > 0 {
 		if *outboundInterface != "" {
-			return fmt.Errorf("%d unsuccessful transfers with interface binding; a loopback DNS stub may require -dns-server IP:port", failures.Load())
+			return fmt.Errorf(
+				"%d unsuccessful transfers with interface binding; a loopback DNS stub may require -dns-server IP:port",
+				failures.Load(),
+			)
 		}
 		return fmt.Errorf("%d unsuccessful transfers", failures.Load())
 	}

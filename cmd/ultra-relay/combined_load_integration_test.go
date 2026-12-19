@@ -643,13 +643,16 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 				before[i], starts[i] = tcpA[i].Load(), streamStarts[i].Load()
 			}
 			for _, client := range clients {
-				tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-					dest, err := xnet.ParseDestination(network + ":" + address)
-					if err != nil {
-						return nil, err
-					}
-					return core.Dial(ctx, client.Instance(), dest)
-				}}
+				tr := &http.Transport{
+					DisableKeepAlives: true,
+					DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+						dest, err := xnet.ParseDestination(network + ":" + address)
+						if err != nil {
+							return nil, err
+						}
+						return core.Dial(ctx, client.Instance(), dest)
+					},
+				}
 				hc := &http.Client{Transport: tr, Timeout: 2 * time.Second}
 				response, err := hc.Get(payloadA.URL)
 				if err != nil {

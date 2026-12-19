@@ -105,7 +105,13 @@ func TestTunnelXmuxPhysicalConnections(t *testing.T) {
 			if got := sockets.Load(); got > int32(cap) {
 				t.Fatalf("physical socket cap exceeded during response delivery: got %d, cap=%d", got, cap)
 			}
-			t.Logf("%d concurrent stream-up sessions (%d HTTP/2 requests) reused %d TCP sockets; cap=%d", streams, 2*streams, sockets.Load(), cap)
+			t.Logf(
+				"%d concurrent stream-up sessions (%d HTTP/2 requests) reused %d TCP sockets; cap=%d",
+				streams,
+				2*streams,
+				sockets.Load(),
+				cap,
+			)
 		})
 		t.Run(fmt.Sprintf("stalled_TLS_cap_%d", cap), func(t *testing.T) {
 			const streams = 16

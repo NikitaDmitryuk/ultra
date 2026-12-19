@@ -200,7 +200,8 @@ func TestFailedSnapshotAndLimitWritesLeaveAuthorizationCachesUntouched(t *testin
 	}
 	assertUnchanged := func(operation string) {
 		t.Helper()
-		if !s.snapshotConfirmedAt.Equal(confirmedAt) || s.snapshotErr != nil || s.quotaIndexErr != nil || !reflect.DeepEqual(s.quotaExits, quotaExits) {
+		if !s.snapshotConfirmedAt.Equal(confirmedAt) || s.snapshotErr != nil || s.quotaIndexErr != nil ||
+			!reflect.DeepEqual(s.quotaExits, quotaExits) {
 			t.Fatalf("failed %s transaction changed cached state: confirmed=%s snapshotErr=%v quotaIndexErr=%v quotaExits=%v",
 				operation, s.snapshotConfirmedAt, s.snapshotErr, s.quotaIndexErr, s.quotaExits)
 		}

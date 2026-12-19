@@ -28,7 +28,11 @@ func runManualUpdate(args []string, out io.Writer, apply bool) error {
 	flags.SetOutput(out)
 	config := flags.String("config", "install.config", "canonical operator configuration")
 	bundle := flags.String("bundle", "", "locally generated bundle directory")
-	migrateRetiredSpec := flags.Bool("migrate-retired-spec", false, "explicitly convert an already-XHTTP legacy spec while preserving rollback")
+	migrateRetiredSpec := flags.Bool(
+		"migrate-retired-spec",
+		false,
+		"explicitly convert an already-XHTTP legacy spec while preserving rollback",
+	)
 	var confirmation string
 	if apply {
 		flags.StringVar(&confirmation, "confirm-revision", "", "exact release commit authorized for live activation")

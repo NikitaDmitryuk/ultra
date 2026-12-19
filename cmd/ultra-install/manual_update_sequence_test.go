@@ -318,25 +318,29 @@ func TestManualUpdateSequenceSingleExitDoesNotInventAlternative(t *testing.T) {
 func TestManualUpdateAlternativeVerifierExcludesTargetAndRequiresFreshEvidence(t *testing.T) {
 	var probed []string
 	calls := 0
-	verify := manualUpdateAlternativeVerifierWithCall([]replacementPingRoute{{ID: "a"}, {ID: "b"}, {ID: "c"}}, "/var/lib/ultra-update/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ultra-install", func(_ context.Context, cmd []string) ([]byte, error) {
-		if cmd[0] == "date" {
-			calls++
-			return []byte(fmt.Sprint(1790000000000000000 + calls)), nil
-		}
-		if len(cmd) > 3 && cmd[1] == "release-probe" {
-			probed = append(probed, cmd[3])
-			if cmd[3] == "a" {
-				t.Fatal("gate probed the exit being stopped")
+	verify := manualUpdateAlternativeVerifierWithCall(
+		[]replacementPingRoute{{ID: "a"}, {ID: "b"}, {ID: "c"}},
+		"/var/lib/ultra-update/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ultra-install",
+		func(_ context.Context, cmd []string) ([]byte, error) {
+			if cmd[0] == "date" {
+				calls++
+				return []byte(fmt.Sprint(1790000000000000000 + calls)), nil
 			}
-			if len(cmd) != 6 || cmd[4] != "--since-nanos" {
-				t.Fatalf("probe is not fresh: %v", cmd)
+			if len(cmd) > 3 && cmd[1] == "release-probe" {
+				probed = append(probed, cmd[3])
+				if cmd[3] == "a" {
+					t.Fatal("gate probed the exit being stopped")
+				}
+				if len(cmd) != 6 || cmd[4] != "--since-nanos" {
+					t.Fatalf("probe is not fresh: %v", cmd)
+				}
+				if cmd[3] == "b" {
+					return nil, errors.New("unhealthy")
+				}
 			}
-			if cmd[3] == "b" {
-				return nil, errors.New("unhealthy")
-			}
-		}
-		return nil, nil
-	})
+			return nil, nil
+		},
+	)
 	if err := verify(context.Background(), manualUpdateTarget{"a", "exit"}); err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +351,11 @@ func TestManualUpdateAlternativeVerifierExcludesTargetAndRequiresFreshEvidence(t
 
 func TestManualUpdateAlternativeVerifierRejectsNoHealthyAlternative(t *testing.T) {
 	for _, routes := range [][]replacementPingRoute{{{ID: "a"}}, {{ID: "a"}, {ID: "b"}}} {
-		verify := manualUpdateAlternativeVerifierWithCall(routes, "/var/lib/ultra-update/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ultra-install", func(context.Context, []string) ([]byte, error) { return nil, errors.New("offline") })
+		verify := manualUpdateAlternativeVerifierWithCall(
+			routes,
+			"/var/lib/ultra-update/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/ultra-install",
+			func(context.Context, []string) ([]byte, error) { return nil, errors.New("offline") },
+		)
 		if err := verify(context.Background(), manualUpdateTarget{"a", "exit"}); err == nil {
 			t.Fatal("missing healthy alternative accepted")
 		}

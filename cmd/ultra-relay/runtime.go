@@ -919,7 +919,12 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 // refreshLoop reconciles with the authoritative database on every wake and
 // periodic tick. A local spec fingerprint cannot detect changed database rows
 // or renew the confirmed lease. applyLocked already avoids redundant reloads.
-func (r *bridgeRuntime) refreshLoop(ctx context.Context, wake <-chan struct{}, ticks <-chan time.Time, refresh func(context.Context) error) {
+func (r *bridgeRuntime) refreshLoop(
+	ctx context.Context,
+	wake <-chan struct{},
+	ticks <-chan time.Time,
+	refresh func(context.Context) error,
+) {
 	for ctx.Err() == nil {
 		if err := refresh(ctx); err != nil {
 			r.log.Warn("runtime refresh unavailable; retaining last confirmed state", "code", "runtime_refresh_failed")

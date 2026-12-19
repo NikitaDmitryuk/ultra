@@ -104,7 +104,10 @@ func TestReleaseAgeRejectsIncompleteOrChangedBundle(t *testing.T) {
 				}
 				source = link
 			}
-			export, err := releaseAssetExporter(map[string]any{"ultra_ansible_bundle_source": source, "ultra_ansible_bundle_sha256": digest}, Export)
+			export, err := releaseAssetExporter(
+				map[string]any{"ultra_ansible_bundle_source": source, "ultra_ansible_bundle_sha256": digest},
+				Export,
+			)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -118,5 +118,6 @@ func runPrepareRecoveryRuntime(args []string) error {
 		return err
 	}
 	defer runtimeRelease()
-	return json.NewEncoder(os.Stdout).Encode(map[string]string{"executable": executable, "ansible_bundle_source": bundleSource, "ansible_bundle_sha256": bundleSHA})
+	return json.NewEncoder(os.Stdout).
+		Encode(map[string]string{"executable": executable, "ansible_bundle_source": bundleSource, "ansible_bundle_sha256": bundleSHA})
 }

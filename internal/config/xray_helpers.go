@@ -1,10 +1,11 @@
 package config
 
 import (
-	"github.com/xtls/xray-core/infra/conf"
 	"net"
 	"strconv"
 	"strings"
+
+	"github.com/xtls/xray-core/infra/conf"
 )
 
 const DefaultTunnelHost = "splithttp.invalid"
@@ -147,5 +148,9 @@ func splithttpInboundStream(spec *Spec, w xrayProfileSettings) map[string]any {
 }
 
 func defaultXHTTPXMux() *conf.XmuxConfig {
-	return &conf.XmuxConfig{MaxConnections: conf.Int32Range{Left: 2, Right: 2}, HMaxRequestTimes: conf.Int32Range{Left: 600, Right: 900}, HMaxReusableSecs: conf.Int32Range{Left: 1800, Right: 3000}}
+	return &conf.XmuxConfig{
+		MaxConnections:   conf.Int32Range{Left: 2, Right: 2},
+		HMaxRequestTimes: conf.Int32Range{Left: 600, Right: 900},
+		HMaxReusableSecs: conf.Int32Range{Left: 1800, Right: 3000},
+	}
 }

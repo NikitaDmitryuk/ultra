@@ -84,7 +84,8 @@ func TestHandleUserLeakAdminSummaryAndUnavailableStates(t *testing.T) {
 	if payload["concurrent_ips"] != float64(7) || payload["unique_ips_24h"] != float64(11) || payload["suspicious"] != true {
 		t.Fatalf("unexpected summary: %#v", payload)
 	}
-	if repo.gotUUID != "member-uuid" || repo.gotLimit != 10 || len(repo.windows) != 2 || repo.windows[0] != time.Minute || repo.windows[1] != 24*time.Hour {
+	if repo.gotUUID != "member-uuid" || repo.gotLimit != 10 || len(repo.windows) != 2 || repo.windows[0] != time.Minute ||
+		repo.windows[1] != 24*time.Hour {
 		t.Fatalf("unexpected telemetry query: %#v", repo)
 	}
 

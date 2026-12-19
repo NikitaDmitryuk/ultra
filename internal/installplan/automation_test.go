@@ -8,7 +8,8 @@ import (
 
 func TestManagedTunnelRejectsExplicitGRPCTransport(t *testing.T) {
 	var p InstallPlan
-	if err := json.Unmarshal([]byte(`{"features":{"transport":"grpc"}}`), &p); err == nil || !strings.Contains(err.Error(), "no longer configurable") {
+	if err := json.Unmarshal([]byte(`{"features":{"transport":"grpc"}}`), &p); err == nil ||
+		!strings.Contains(err.Error(), "no longer configurable") {
 		t.Fatalf("retired transport selector must fail at decoding: %v", err)
 	}
 }

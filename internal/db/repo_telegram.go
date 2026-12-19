@@ -91,7 +91,10 @@ func (r *TelegramRepo) EnqueueNotification(ctx context.Context, n Notification) 
 	if n.SentAt != nil {
 		sentAt = toPGTime(*n.SentAt)
 	}
-	return r.db.Queries.EnqueueNotification(ctx, sqlc.EnqueueNotificationParams{UserUuid: userUUID, TelegramID: n.TelegramID, Type: n.Type, Payload: payloadRaw, SentAt: sentAt})
+	return r.db.Queries.EnqueueNotification(
+		ctx,
+		sqlc.EnqueueNotificationParams{UserUuid: userUUID, TelegramID: n.TelegramID, Type: n.Type, Payload: payloadRaw, SentAt: sentAt},
+	)
 }
 
 // PendingNotifications returns up to limit unsent notifications ordered by creation time.
@@ -165,7 +168,19 @@ func (r *TelegramRepo) GetAlertState(ctx context.Context, dedupeKey string) (Ale
 	if err := json.Unmarshal(row.LastPayload, &payload); err != nil {
 		return AlertState{}, false, err
 	}
-	return AlertState{DedupeKey: row.DedupeKey, Type: row.Type, Severity: row.Severity, Channel: row.Channel, Status: row.Status, ConsecutiveFailures: int(row.ConsecutiveFailures), ConsecutiveSuccesses: int(row.ConsecutiveSuccesses), LastSeenAt: row.LastSeenAt.Time, LastSentAt: lastSent, LastPayload: payload, UpdatedAt: row.UpdatedAt.Time}, true, nil
+	return AlertState{
+		DedupeKey:            row.DedupeKey,
+		Type:                 row.Type,
+		Severity:             row.Severity,
+		Channel:              row.Channel,
+		Status:               row.Status,
+		ConsecutiveFailures:  int(row.ConsecutiveFailures),
+		ConsecutiveSuccesses: int(row.ConsecutiveSuccesses),
+		LastSeenAt:           row.LastSeenAt.Time,
+		LastSentAt:           lastSent,
+		LastPayload:          payload,
+		UpdatedAt:            row.UpdatedAt.Time,
+	}, true, nil
 }
 
 func (r *TelegramRepo) UpsertAlertState(ctx context.Context, s AlertState) error {
@@ -177,7 +192,20 @@ func (r *TelegramRepo) UpsertAlertState(ctx context.Context, s AlertState) error
 	if s.LastSentAt != nil {
 		lastSent = toPGTime(*s.LastSentAt)
 	}
-	return r.db.Queries.UpsertAlertState(ctx, sqlc.UpsertAlertStateParams{DedupeKey: s.DedupeKey, Type: s.Type, Severity: s.Severity, Channel: s.Channel, Status: s.Status, ConsecutiveFailures: int32(s.ConsecutiveFailures), ConsecutiveSuccesses: int32(s.ConsecutiveSuccesses), LastSentAt: lastSent, LastPayload: payloadRaw})
+	return r.db.Queries.UpsertAlertState(
+		ctx,
+		sqlc.UpsertAlertStateParams{
+			DedupeKey:            s.DedupeKey,
+			Type:                 s.Type,
+			Severity:             s.Severity,
+			Channel:              s.Channel,
+			Status:               s.Status,
+			ConsecutiveFailures:  int32(s.ConsecutiveFailures),
+			ConsecutiveSuccesses: int32(s.ConsecutiveSuccesses),
+			LastSentAt:           lastSent,
+			LastPayload:          payloadRaw,
+		},
+	)
 }
 
 // PruneMonitoringRetention deletes old monitoring rows to keep the DB small on VPS.

@@ -50,7 +50,12 @@ func publicTLSStream(s *Spec, server bool) map[string]any {
 	} else {
 		tls["fingerprint"] = t.clientFingerprint()
 	}
-	return map[string]any{"network": "xhttp", "security": "tls", "tlsSettings": tls, "xhttpSettings": publicTLSSettings(s.PublicXHTTPTLS, server)}
+	return map[string]any{
+		"network":       "xhttp",
+		"security":      "tls",
+		"tlsSettings":   tls,
+		"xhttpSettings": publicTLSSettings(s.PublicXHTTPTLS, server),
+	}
 }
 func buildPublicTLSExport(s *Spec, u auth.User) *ClientExport {
 	return buildXHTTPTLSExport(s, u, s.PublicHost, s.PublicXHTTPTLS)

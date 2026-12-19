@@ -60,7 +60,13 @@ func testHappBridgeFailover(t *testing.T) {
 		bridge.VLESSPort = freePort(t)
 		cert, key := testCertificate(t)
 		port := freePort(t)
-		bridge.PublicXHTTPTLS = &PublicXHTTPTLSSpec{Port: port, ServerName: "example.com", Path: "/connect", CertificateFile: cert, KeyFile: key}
+		bridge.PublicXHTTPTLS = &PublicXHTTPTLSSpec{
+			Port:            port,
+			ServerName:      "example.com",
+			Path:            "/connect",
+			CertificateFile: cert,
+			KeyFile:         key,
+		}
 		count := 1
 		endpoint := SubscriptionBridge{
 			ID:         fmt.Sprint(i),

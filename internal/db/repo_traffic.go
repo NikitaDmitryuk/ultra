@@ -163,7 +163,13 @@ func (r *TrafficRepo) GetMonthlyAll(ctx context.Context, year, month int) ([]Mon
 	}
 	out := make([]MonthlyTotal, 0, len(rows))
 	for _, row := range rows {
-		total := MonthlyTotal{UserUUID: fromPGUUID(row.UserUuid), Year: int(row.Year), Month: int(row.Month), UplinkBytes: row.UplinkBytes, DownlinkBytes: row.DownlinkBytes}
+		total := MonthlyTotal{
+			UserUUID:      fromPGUUID(row.UserUuid),
+			Year:          int(row.Year),
+			Month:         int(row.Month),
+			UplinkBytes:   row.UplinkBytes,
+			DownlinkBytes: row.DownlinkBytes,
+		}
 		total.TotalBytes = total.UplinkBytes + total.DownlinkBytes
 		out = append(out, total)
 	}

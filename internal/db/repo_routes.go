@@ -29,7 +29,13 @@ func (r *RouteRepo) Attach(ctx context.Context, users []auth.User) ([]auth.User,
 		userUUID := fromPGUUID(row.UserUuid)
 		byOwner[userUUID] = append(
 			byOwner[userUUID],
-			auth.RouteCredential{UUID: fromPGUUID(row.Uuid), LocationID: fromPGUUID(row.LocationID), Name: row.Name, ExitID: exitID, Published: row.Published.Bool},
+			auth.RouteCredential{
+				UUID:       fromPGUUID(row.Uuid),
+				LocationID: fromPGUUID(row.LocationID),
+				Name:       row.Name,
+				ExitID:     exitID,
+				Published:  row.Published.Bool,
+			},
 		)
 	}
 
@@ -152,7 +158,10 @@ func (r *RouteRepo) ReplicationState(ctx context.Context, id, state string, free
 	if err != nil {
 		return err
 	}
-	return r.db.Queries.UpsertNodeReplicationState(ctx, sqlc.UpsertNodeReplicationStateParams{NodeID: nodeID, State: state, FreeBytes: free, RequiredBytes: required, Detail: detail})
+	return r.db.Queries.UpsertNodeReplicationState(
+		ctx,
+		sqlc.UpsertNodeReplicationStateParams{NodeID: nodeID, State: state, FreeBytes: free, RequiredBytes: required, Detail: detail},
+	)
 }
 
 // PrepareManual preserves the local installer path without exposing a manual cloud UI.
