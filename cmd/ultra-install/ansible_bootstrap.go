@@ -113,7 +113,7 @@ func bootstrapInventoryWithNativeAttestation(
 		"ansible_become_method":        "sudo",
 		"ansible_become_flags":         "-H -S -n",
 		"ansible_ssh_private_key_file": identity,
-		"ansible_ssh_common_args": "-F /dev/null -o ControlMaster=no -o ControlPath=none -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + shellQuote(
+		"ansible_ssh_common_args": "-F /dev/null -o ControlMaster=no -o ControlPath=none -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + shellQuote(
 			pins,
 		),
 		"ultra_remote_dir":  p.Bridge.RemoteDir,

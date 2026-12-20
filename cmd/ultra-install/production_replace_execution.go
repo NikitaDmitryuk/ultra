@@ -133,6 +133,7 @@ func validateReplacementExecutionScope(
 		}
 		primaryKeys[key] = true
 		pinnedArgs["-F /dev/null -o ControlMaster=no -o ControlPath=none -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="+shellQuote(plan.Automation.KnownHostsFile)] = true
+		pinnedArgs["-F /dev/null -o ControlMaster=no -o ControlPath=none -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="+shellQuote(plan.Automation.KnownHostsFile)] = true
 	}
 	oldTargets := map[string]map[string]bool{}
 	for _, target := range originalTargets {
