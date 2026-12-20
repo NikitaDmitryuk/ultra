@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import io
+import os
 from pathlib import Path
 import tarfile
 import urllib.request
@@ -26,9 +27,16 @@ def bundled_age():
 
 
 def download_age(architecture):
-    url = f'https://github.com/FiloSottile/age/releases/download/{AGE_VERSION}/{age_name(architecture)}'
-    with urllib.request.urlopen(url, timeout=120) as response:
-        raw = response.read(32 * 1024 * 1024 + 1)
+    cached_directory = os.environ.get('ULTRA_AGE_ARCHIVE_DIR')
+    if cached_directory:
+        cached = Path(cached_directory) / age_name(architecture)
+        if cached.is_symlink() or not cached.is_file():
+            raise ValueError('cached official age archive missing: ' + architecture)
+        raw = cached.read_bytes()
+    else:
+        url = f'https://github.com/FiloSottile/age/releases/download/{AGE_VERSION}/{age_name(architecture)}'
+        with urllib.request.urlopen(url, timeout=120) as response:
+            raw = response.read(32 * 1024 * 1024 + 1)
     if len(raw) > 32 * 1024 * 1024 or hashlib.sha256(raw).hexdigest() != AGE_SHA256[architecture]:
         raise ValueError('official age archive checksum mismatch: ' + architecture)
     return raw
