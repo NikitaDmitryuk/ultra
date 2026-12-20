@@ -45,6 +45,43 @@ DIAGNOSTIC_CODES = {
 MANAGED_UNIT_FILES = tuple(Path(root) / 'ultra-ansible-controller.service' for root in (
     '/etc/systemd/system', '/run/systemd/system', '/usr/lib/systemd/system'))
 
+# Only the listener contract is modeled; no tunnel protocol is implemented.
+RELAY_FIXTURE = '''#!/usr/bin/python3
+import json
+from pathlib import Path
+import selectors
+import signal
+import socket
+
+selector = selectors.DefaultSelector()
+port = json.loads(Path('/etc/ultra-relay/spec.json').read_text())['vless_port']
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, stop)
+try:
+    for offset in (1, 2, 3):
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(('127.0.0.1', port + offset))
+        listener.listen()
+        selector.register(listener, selectors.EVENT_READ)
+    while running:
+        for key, _ in selector.select(timeout=0.1):
+            connection, _ = key.fileobj.accept()
+            with connection:
+                try:
+                    connection.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n')
+                except OSError:
+                    pass
+finally:
+    for key in list(selector.get_map().values()):
+        key.fileobj.close()
+    selector.close()
+    Path('/run/fixture-relay-stopped').touch()
+'''
+
 
 def run(arguments, **kwargs):
     result = subprocess.run(arguments, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
@@ -421,7 +458,7 @@ def main():
                  '-o', 'UserKnownHostsFile=' + str(known_hosts), '-p', str(port), '-i', str(identity),
                  'root@127.0.0.1', 'true'])
             binary = directory / 'ultra-relay'
-            binary.write_text('#!/bin/sh\nexit 0\n')
+            binary.write_text(RELAY_FIXTURE)
             request = {
                 'host': '127.0.0.1', 'port': port, 'user': 'root', 'identity': str(identity),
                 'known_hosts': str(known_hosts), 'bridge_ipv4': '192.0.2.1',
@@ -464,23 +501,26 @@ def main():
                     raise
                 result = json.loads((directory / 'state' / operation / 'receipt.json').read_text())
                 pins.append(result['result']['cert_pin'])
-                restart_counts.append(json.loads(run(['docker', 'exec', container, 'cat', '/var/lib/fixture-systemctl.json']))['activations'])
+                restart_counts.append(json.loads(run(['docker', 'exec', container, 'cat', '/var/lib/fixture-systemctl.json']))['ultra-relay.service']['activations'])
             assert pins[0] == pins[1], 'certificate was rotated on repeated configuration'
             state = json.loads(run(['docker', 'exec', container, 'cat', '/var/lib/fixture-systemctl.json']))
-            assert state['active'] and state['enabled']
+            assert all(state[unit]['active'] and state[unit]['enabled']
+                       for unit in ('ultra-relay.service', 'nginx.service'))
             assert restart_counts[0] >= 1 and restart_counts[0] == restart_counts[1], 'unchanged configuration restarted the service: ' + str(restart_counts)
             installed = json.loads(run(['docker', 'exec', container, 'cat', '/etc/ultra-relay/spec.json']))
             assert installed['exit']['tunnel_uuid'] == request['spec']['exit']['tunnel_uuid'], 'route UUID changed'
             # A configuration string must stay literal rather than evaluate a lookup on the controller.
             sentinel = directory / 'template-injection'
-            request['spec']['splithttp_path'] = "/{{ lookup('ansible.builtin.pipe', 'touch " + str(sentinel) + "') }}"
+            # The certificate already exists; this value stays in the spec and
+            # does not become Nginx location syntax or a new certificate subject.
+            request['spec']['splithttp_host'] = "{{ lookup('ansible.builtin.pipe', 'touch " + str(sentinel) + "') }}"
             request_file.write_text(json.dumps(request))
             operation = str(uuid.uuid4())
             run([arguments.installer, 'ansible-exit', '--socket', str(socket), '--request', str(request_file),
                  '--binary', str(binary), '--id', operation], timeout=180)
             assert not sentinel.exists(), 'peer configuration evaluated a controller lookup'
             installed = json.loads(run(['docker', 'exec', container, 'cat', '/etc/ultra-relay/spec.json']))
-            assert installed['splithttp_path'] == request['spec']['splithttp_path'], 'literal configuration changed'
+            assert installed['splithttp_host'] == request['spec']['splithttp_host'], 'literal configuration changed'
             calls = json.loads(run(['docker', 'exec', container, 'cat', '/var/lib/fixture-ufw.json']))
             expected = ['allow', 'from', request['bridge_ipv4'], 'to', 'any', 'port', str(request['spec']['vless_port']), 'proto', 'tcp']
             assert calls == [expected], 'firewall exposed more than the pinned bridge path'
