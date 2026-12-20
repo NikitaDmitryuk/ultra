@@ -95,10 +95,20 @@ func exportReleaseAge(directory, source, digest string) error {
 		if err != nil {
 			return err
 		}
-		seen, wanted := required[header.Name]
-		if !wanted {
+		// Resolve archive-controlled names to a canonical path from the fixed
+		// allowlist before any filesystem operation. Do not join header.Name,
+		// even after a map membership check: archive paths are untrusted.
+		name := ""
+		for _, allowed := range releaseAgePaths {
+			if header.Name == allowed {
+				name = allowed
+				break
+			}
+		}
+		if name == "" {
 			continue
 		}
+		seen := required[name]
 		if seen || header.Typeflag != tar.TypeReg || header.Size <= 0 || header.Size > 32<<20 {
 			return errors.New("invalid bundled age archive")
 		}
@@ -106,7 +116,7 @@ func exportReleaseAge(directory, source, digest string) error {
 		if err != nil {
 			return err
 		}
-		target := filepath.Join(directory, filepath.FromSlash(header.Name))
+		target := filepath.Join(directory, filepath.FromSlash(name))
 		if err = os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 			return err
 		}
@@ -120,7 +130,7 @@ func exportReleaseAge(directory, source, digest string) error {
 		} else if err = writePrivate(target, data); err != nil {
 			return err
 		}
-		required[header.Name] = true
+		required[name] = true
 	}
 	for _, found := range required {
 		if !found {

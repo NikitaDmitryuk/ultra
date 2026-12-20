@@ -51,13 +51,14 @@ def serialized_profile(argument, input_plan):
         sys.stdin = original_stdin
     return json.loads(output.getvalue()), received_profile['value']
 
-# Module JSON carries the downstream profile plus secret-tracker metadata;
-# Ansible's task-level no_log guard controls whether the executor displays it.
+# Ansible 2.20 no longer adds `_ansible_new_secrets` for this module result.
+# The result intentionally carries the profile for later tasks, so verify the
+# actual secret value survives serialization and the calling task suppresses it.
 secret = 'synthetic-ingress-secret-7d9c'
 nested_plan = {'server_name': plan['domain'], 'credential': secret}
-masked_result, received_profile = serialized_profile({**plan_argument, 'no_log': True}, nested_plan)
+module_result, received_profile = serialized_profile(plan_argument, nested_plan)
 assert received_profile == nested_plan
-assert {plan['domain'], secret} <= set(masked_result['_ansible_new_secrets'])
+assert module_result['profile'] == nested_plan
 main_tasks = yaml.safe_load((source.parents[1] / 'roles/ingress/tasks/main.yml').read_text())
 def flatten_tasks(tasks):
     for task in tasks:
@@ -70,6 +71,8 @@ assert landing_task['ansible.builtin.copy']['dest'] == '/var/www/ultra-site/inde
 assert "../../files/landing.html" in landing_task['ansible.builtin.copy']['content']
 landing_path = source.parents[1] / 'files/landing.html'
 assert landing_path.read_bytes() == (source.parents[3] / 'internal/config/landing.html').read_bytes()
+transition_task = next(task for task in all_tasks if task.get('name') == 'Prepare durable specification transition before infrastructure changes')
+assert transition_task.get('no_log') is True, 'ingress transition result carries private profile data'
 bundle_builder = (source.parents[3] / 'scripts/build-ansible-bundle.py').read_text()
 assert "'module_utils', 'files'" in bundle_builder
 landing_page = landing_path.read_text()
