@@ -40,6 +40,9 @@ func TestResponderContractAndShutdown(t *testing.T) {
 		if resp.Header.Get("Cache-Control") != "no-store, no-cache, must-revalidate" {
 			t.Fatal("response is cacheable")
 		}
+		if tc.status == http.StatusNoContent && !resp.Close {
+			t.Fatal("successful ping response must close its HTTP connection")
+		}
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)

@@ -57,5 +57,8 @@ func serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	// Each ping is a new routed flow. Keeping this HTTP connection alive could
+	// pin subsequent probes to the exit selected before a routing-only failover.
+	w.Header().Set("Connection", "close")
 	w.WriteHeader(http.StatusNoContent)
 }
