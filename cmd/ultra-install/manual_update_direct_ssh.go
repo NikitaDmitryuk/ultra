@@ -13,8 +13,8 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/operatorssh"
 )
 
-// Only manual-update enables this runtime transport. Other lifecycle commands
-// can read the same canonical configuration without changing their SSH route.
+// Runtime admission authenticates the direct socket helper before an operator
+// command can use the configured physical interface.
 func admitManualUpdateDirectSSH(p *installplan.InstallPlan, executable func() (string, error), expectedHelperSHA256 string) error {
 	p.SSH.ManualUpdateDirectHelper = ""
 	if p.SSH.ManualUpdateDirectInterface == "" {
@@ -79,4 +79,33 @@ func manualUpdateDirectProxyCommand(p *installplan.InstallPlan, address, profile
 		args[i] = strings.ReplaceAll(args[i], "%", "%%")
 	}
 	return strings.Join(quoteRetainedArgs(args), " ")
+}
+
+// Replacement and its child bootstrap must admit the same authenticated helper
+// before any native SSH or generated Ansible inventory can contact a host.
+func admitProductionDirectSSH(p *installplan.InstallPlan, manifest *automationRelease) error {
+	p.SSH.ManualUpdateDirectHelper = ""
+	if p.SSH.ManualUpdateDirectInterface == "" && p.SSH.ManualUpdateDirectSource == "" {
+		return nil
+	}
+	if p.Automation == nil || manifest == nil {
+		return errors.New("production_direct_ssh_release_required")
+	}
+	asset, err := upgradeAsset(manifest, "ssh-direct-socket.py")
+	if err != nil {
+		return errors.New("production_direct_ssh_helper_required")
+	}
+	if p.Database.Enabled && net.ParseIP(p.Database.PrimaryHost) == nil {
+		return errors.New("production_direct_ssh_database_literal_required")
+	}
+	return admitManualUpdateDirectSSH(p, func() (string, error) {
+		return filepath.Join(p.Automation.ReleaseDir, "ultra-install"), nil
+	}, asset.SHA)
+}
+
+func bootstrapDirectSSHArgs(p *installplan.InstallPlan, address, common string) string {
+	if p.SSH.ManualUpdateDirectHelper == "" {
+		return common
+	}
+	return common + " -o ProxyJump=none -o " + shellQuote("ProxyCommand="+manualUpdateDirectProxyCommand(p, address, "mutate"))
 }

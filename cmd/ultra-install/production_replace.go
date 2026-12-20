@@ -337,6 +337,9 @@ func runProductionReplacement(args []string, output io.Writer) (result error) {
 	if err != nil {
 		return err
 	}
+	if err = admitProductionDirectSSH(p, manifest); err != nil {
+		return err
+	}
 	if _, err = installplan.ReadPlanSecrets(p); err != nil {
 		return errors.New("replacement_canonical_application_secrets_unavailable")
 	}

@@ -30,6 +30,11 @@ func applyPlanN(p *installplan.InstallPlan, format string) {
 		)
 	}
 	exitOnErr("automation preflight", preflightAutomation(p))
+	if p.SSH.ManualUpdateDirectInterface != "" || p.SSH.ManualUpdateDirectSource != "" {
+		manifest, err := verifyAutomationRelease(p.Automation.ReleaseDir, p.Automation.Version)
+		exitOnErr("direct SSH release", err)
+		exitOnErr("direct SSH admission", admitProductionDirectSSH(p, manifest))
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	planJSON, err := json.Marshal(p)
