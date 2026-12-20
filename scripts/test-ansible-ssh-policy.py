@@ -4,8 +4,12 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import configparser
 
 ROOT = Path(__file__).resolve().parents[1]
+config = configparser.ConfigParser()
+config.read(ROOT / 'deploy/ansible/ansible.cfg')
+assert config.getint('ssh_connection', 'retries') == 3, 'transient SSH reconnect attempts must stay enabled'
 subprocess.run(['python3', str(ROOT / 'scripts/generate-ansible-ssh-policy.py'), '--check'], check=True)
 with tempfile.TemporaryDirectory() as temporary:
     directory = Path(temporary)
