@@ -143,6 +143,7 @@ type bridgeRuntime struct {
 	spec            *config.Spec
 	logLevel        string
 	selector        *exits.Selector
+	gamingSelector  *exits.Selector
 	admission       *proxy.XHTTPAdmission
 	applications    *auth.RouteApplications
 	collector       *stats.Collector
@@ -288,7 +289,7 @@ func (r *bridgeRuntime) applyLocked(reason string, force bool) (err error) {
 		r.selector.SetActiveID(active)
 	}
 	users = auth.ExpandRoutes(users)
-	users = applyEffectiveUserExits(users, enabled, active, r.selector.HealthSnapshot())
+	users = applyBridgeEffectiveUserExits(users, enabled, active, r.selector.HealthSnapshot(), selectorHealth(r.gamingSelector))
 	if !force && reflect.DeepEqual(users, r.lastApplied) && reflect.DeepEqual(nodes, r.lastNodes) && active == r.lastActive &&
 		r.runner.Status().Error == "" {
 		r.applications.Begin(users)
@@ -493,11 +494,12 @@ func (r *bridgeRuntime) commitCandidate(payload runtimeSnapshotV1, now time.Time
 	oldUsers, oldNodes, oldLimits, oldConfirmed, oldRevision := r.users, r.nodes, r.limits, r.confirmed, r.revision
 	r.mu.RUnlock()
 	live := payload.users()
-	validationUsers := applyEffectiveUserExits(
+	validationUsers := applyBridgeEffectiveUserExits(
 		auth.ExpandRoutes(live),
 		exits.FilterEnabled(payload.Nodes),
 		r.selector.ActiveID(),
 		r.selector.HealthSnapshot(),
+		selectorHealth(r.gamingSelector),
 	)
 	validationConfig, validationErr := config.BuildBridgeXRayJSON(
 		r.spec,
@@ -628,6 +630,55 @@ type bridgeHostRunner interface {
 	stats.XrayInstance
 	DrainAccountTraffic() map[string]map[string][2]int64
 	ProbeExit(context.Context, exits.Node, []string) exits.Health
+	ProbeGamingExit(context.Context, exits.Node, []string) exits.Health
+}
+
+func selectorHealth(selector *exits.Selector) map[string]exits.Health {
+	if selector == nil {
+		return nil
+	}
+	return selector.HealthSnapshot()
+}
+
+func applyBridgeEffectiveUserExits(
+	users []auth.User,
+	enabled []exits.Node,
+	activeID string,
+	health, gamingHealth map[string]exits.Health,
+) []auth.User {
+	out := applyEffectiveUserExits(users, enabled, activeID, health)
+	for i := range out {
+		if out[i].RoutePurpose == auth.RouteGaming {
+			out[i].EffectiveExitID = out[i].SelectExit(enabled, activeID, gamingHealth)
+		}
+	}
+	return out
+}
+
+func newBridgeExitSelectors(runner bridgeHostRunner, targets []string) (*exits.Selector, *exits.Selector) {
+	ordinary := exits.NewSelector(func(ctx context.Context, n exits.Node) exits.Health {
+		return runner.ProbeExit(ctx, n, targets)
+	})
+	gaming := exits.NewSelector(func(ctx context.Context, n exits.Node) exits.Health {
+		return runner.ProbeGamingExit(ctx, n, targets)
+	})
+	return ordinary, gaming
+}
+
+func gamingProbeNodes(nodes []exits.Node, users []auth.User) []exits.Node {
+	needed := make(map[string]struct{})
+	for _, user := range users {
+		if user.RoutePurpose == auth.RouteGaming && user.FixedExit && user.PreferredExitID != nil {
+			needed[*user.PreferredExitID] = struct{}{}
+		}
+	}
+	filtered := make([]exits.Node, 0, len(needed))
+	for _, node := range nodes {
+		if _, ok := needed[node.ID]; ok && node.Enabled {
+			filtered = append(filtered, node)
+		}
+	}
+	return filtered
 }
 
 func runBridge(
@@ -724,9 +775,7 @@ func runBridge(
 		}()
 		closeServerWhenDone(child, admissionServer)
 	}
-	r.selector = exits.NewSelector(func(c context.Context, n exits.Node) exits.Health {
-		return runner.ProbeExit(c, n, spec.HealthTargets())
-	})
+	r.selector, r.gamingSelector = newBridgeExitSelectors(runner, spec.HealthTargets())
 	if cached, e := state.LoadSnapshot(); e == nil {
 		if p, e := decodeRuntimeSnapshot(cached, runtimeFingerprint(spec), r.now()); e == nil {
 			r.users = p.users()
@@ -790,6 +839,26 @@ func runBridge(
 			func(context.Context) ([]exits.Node, error) { return exits.FilterEnabled(r.Nodes()), nil },
 			func() {
 				if e := r.apply("exit health selection", false); e != nil {
+					r.setError("route_apply_failed")
+				}
+			},
+		)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		interval := opts.probeInterval
+		if interval <= 0 {
+			interval = 10 * time.Second
+		}
+		r.gamingSelector.RunWorker(
+			child,
+			interval,
+			func(context.Context) ([]exits.Node, error) {
+				return gamingProbeNodes(exits.FilterEnabled(r.Nodes()), auth.ExpandRoutes(r.List())), nil
+			},
+			func() {
+				if e := r.apply("gaming exit health selection", false); e != nil {
 					r.setError("route_apply_failed")
 				}
 			},

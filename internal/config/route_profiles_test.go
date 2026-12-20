@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -77,8 +78,22 @@ func TestGamingRouteExportsToBridgeAndUsesGamingExitTransport(t *testing.T) {
 		UUID: "00000000-0000-0000-0000-000000000020",
 		Kind: "vless",
 		Routes: []auth.RouteCredential{
-			{UUID: ordinaryID, LocationID: "ordinary-location", Name: "Ordinary", ExitID: &exit, Published: true, Purpose: auth.RouteOrdinary},
-			{UUID: gamingID, LocationID: "gaming-location", Name: "Warsaw, Poland", ExitID: &exit, Published: true, Purpose: auth.RouteGaming},
+			{
+				UUID:       ordinaryID,
+				LocationID: "ordinary-location",
+				Name:       "Ordinary",
+				ExitID:     &exit,
+				Published:  true,
+				Purpose:    auth.RouteOrdinary,
+			},
+			{
+				UUID:       gamingID,
+				LocationID: "gaming-location",
+				Name:       "Warsaw, Poland",
+				ExitID:     &exit,
+				Published:  true,
+				Purpose:    auth.RouteGaming,
+			},
 		},
 	}
 	profiles, err := BuildClientProfiles(spec, user)
@@ -195,5 +210,39 @@ func TestGamingRouteExportsToBridgeAndUsesGamingExitTransport(t *testing.T) {
 	var runner proxy.Runner
 	if err := runner.ValidateJSON(exitJSON); err != nil {
 		t.Fatalf("Xray rejected gaming exit Hysteria2 masquerade: %v", err)
+	}
+}
+
+func TestGamingOutboundsStayStableAcrossEligibilityChanges(t *testing.T) {
+	spec := bridgeSpecForAntiCensorTest()
+	firstID := "exit-a"
+	secondID := "exit-b"
+	exitsIn := []exits.Node{
+		{ID: secondID, Address: "192.0.2.2", Port: 443, TunnelUUID: "gaming-b", Enabled: true},
+		{ID: firstID, Address: "192.0.2.1", Port: 443, TunnelUUID: "gaming-a", Enabled: true},
+	}
+	first := auth.User{
+		UUID: "gaming-user-a", RoutePurpose: auth.RouteGaming, FixedExit: true,
+		PreferredExitID: &firstID, EffectiveExitID: firstID,
+	}
+	second := auth.User{
+		UUID: "gaming-user-b", RoutePurpose: auth.RouteGaming, FixedExit: true,
+		PreferredExitID: &secondID, EffectiveExitID: secondID,
+	}
+	before, beforeTags := buildGamingExitOutbounds(spec, exitsIn, []auth.User{first, second})
+
+	// An unhealthy fixed gaming exit becomes blocked, while input order from
+	// the runtime maps may change. Neither should alter the generated topology.
+	first.EffectiveExitID = auth.BlockedExit
+	after, afterTags := buildGamingExitOutbounds(spec, []exits.Node{exitsIn[1], exitsIn[0]}, []auth.User{second, first})
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("gaming outbound topology changed across eligibility update:\nbefore: %#v\nafter:  %#v", before, after)
+	}
+	if !reflect.DeepEqual(beforeTags, afterTags) {
+		t.Fatalf("gaming outbound tags changed across eligibility update: before=%v after=%v", beforeTags, afterTags)
+	}
+	if len(after) != 2 || after[0].(map[string]any)["tag"] != exits.GamingOutboundTag(firstID) ||
+		after[1].(map[string]any)["tag"] != exits.GamingOutboundTag(secondID) {
+		t.Fatalf("gaming outbounds are not emitted in deterministic ID order: %#v", after)
 	}
 }

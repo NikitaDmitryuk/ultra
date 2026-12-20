@@ -1,0 +1,5 @@
+- name: Raise Nginx worker capacity transactionally
+  ultra_nginx_capacity:
+    path: /etc/nginx/nginx.conf
+    connection_floor: 4096
+    nofile_floor: 8192

@@ -218,8 +218,11 @@ func TestHealthRoutingPreservesEstablishedAccountedTransfer(t *testing.T) {
 	if label, e := exchange(established); e != nil || label != 'a' {
 		t.Fatalf("initial target=%c, err=%v", label, e)
 	}
-	for i, target := range []string{"b", "a"} {
-		if err = r.ReloadReason(config("to-exit-"+target, false), "exit health selection"); err != nil {
+	for i, update := range []struct{ target, reason string }{
+		{target: "b", reason: "exit health selection"},
+		{target: "a", reason: "gaming exit health selection"},
+	} {
+		if err = r.ReloadReason(config("to-exit-"+update.target, false), update.reason); err != nil {
 			t.Fatal(err)
 		}
 		if r.Instance() != instance || r.Status().Count != 1 || r.Status().RoutingCount != uint64(i+1) {
@@ -231,8 +234,8 @@ func TestHealthRoutingPreservesEstablishedAccountedTransfer(t *testing.T) {
 		fresh := dial()
 		label, e := exchange(fresh)
 		_ = fresh.Close()
-		if e != nil || label != target[0] {
-			t.Fatalf("new target=%c want=%s, err=%v", label, target, e)
+		if e != nil || label != update.target[0] {
+			t.Fatalf("new target=%c want=%s, err=%v", label, update.target, e)
 		}
 	}
 	if err = r.ReloadReason(config("to-exit-b", true), "exit health selection"); err == nil {

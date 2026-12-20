@@ -13,13 +13,16 @@ import (
 	"github.com/google/uuid"
 )
 
+const defaultAbandonedSessionTimeout = 10 * time.Second
+
 // XHTTPAdmission is a stream-up admission proof of concept. It must sit before
 // Xray, with the same credential snapshot and an HTTP server that supports read
 // deadlines. It does not replace Xray's VLESS authorization or accounting.
 type XHTTPAdmission struct {
 	upstream, website http.Handler
 	path              string
-	timeout           time.Duration
+	bodyDrainTimeout  time.Duration
+	abandonedTimeout  time.Duration
 	limit             int
 	allowed           atomic.Pointer[map[[16]byte]struct{}]
 	mu                sync.Mutex
@@ -35,14 +38,33 @@ type admissionSession struct {
 	credential atomic.Pointer[[16]byte]
 	get, post  bool
 	refs       int
+	expiresAt  time.Time
 	timer      *time.Timer
 }
 
-func NewXHTTPAdmission(path string, timeout time.Duration, limit int, upstream, website http.Handler) *XHTTPAdmission {
-	if timeout <= 0 || limit <= 0 || upstream == nil || website == nil {
+func NewXHTTPAdmission(path string, bodyDrainTimeout time.Duration, limit int, upstream, website http.Handler) *XHTTPAdmission {
+	return newXHTTPAdmission(path, bodyDrainTimeout, defaultAbandonedSessionTimeout, limit, upstream, website)
+}
+
+func newXHTTPAdmission(
+	path string,
+	bodyDrainTimeout, abandonedTimeout time.Duration,
+	limit int,
+	upstream, website http.Handler,
+) *XHTTPAdmission {
+	if bodyDrainTimeout <= 0 || abandonedTimeout <= 0 || limit <= 0 || upstream == nil || website == nil {
 		panic("invalid admission configuration")
 	}
-	a := &XHTTPAdmission{path: strings.TrimRight(path, "/") + "/", timeout: timeout, limit: limit, upstream: upstream, website: website, sessions: make(map[string]*admissionSession), active: make(map[[16]byte]map[*admissionRequest]struct{})}
+	a := &XHTTPAdmission{
+		path:             strings.TrimRight(path, "/") + "/",
+		bodyDrainTimeout: bodyDrainTimeout,
+		abandonedTimeout: abandonedTimeout,
+		limit:            limit,
+		upstream:         upstream,
+		website:          website,
+		sessions:         make(map[string]*admissionSession),
+		active:           make(map[[16]byte]map[*admissionRequest]struct{}),
+	}
 	a.ReplaceCredentials(nil)
 	return a
 }
@@ -84,6 +106,9 @@ func (a *XHTTPAdmission) resolve(s *admissionSession, accepted bool) {
 	default:
 	}
 	s.accepted = accepted
+	if s.timer != nil {
+		s.timer.Stop()
+	}
 	close(s.done)
 }
 
@@ -101,9 +126,9 @@ func (a *XHTTPAdmission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			a.serveWebsite(w, r)
 			return
 		}
-		s = &admissionSession{done: make(chan struct{})}
+		s = &admissionSession{done: make(chan struct{}), expiresAt: time.Now().Add(a.abandonedTimeout)}
 		a.sessions[id] = s
-		s.timer = time.AfterFunc(a.timeout, func() { a.resolve(s, false) })
+		s.timer = time.AfterFunc(a.abandonedTimeout, func() { a.resolve(s, false) })
 	}
 	duplicate := (r.Method == "GET" && s.get) || (r.Method == "POST" && s.post)
 	if duplicate {
@@ -123,13 +148,15 @@ func (a *XHTTPAdmission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer a.mu.Unlock()
 		s.refs--
 		if s.refs == 0 {
-			s.timer.Stop()
+			if s.timer != nil {
+				s.timer.Stop()
+			}
 			delete(a.sessions, id)
 		}
 	}()
 	if r.Method == "POST" {
 		controller := http.NewResponseController(w)
-		if err := controller.SetReadDeadline(time.Now().Add(a.timeout)); err != nil {
+		if err := controller.SetReadDeadline(s.expiresAt); err != nil {
 			a.resolve(s, false)
 		} else {
 			prefix := make([]byte, 17)
@@ -140,14 +167,23 @@ func (a *XHTTPAdmission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.credential.Store(&credential)
 			accepted := err == nil && prefix[0] == 0 && allowed
 			a.resolve(s, accepted)
-			// Keep the read deadline on rejected requests. net/http may drain an
-			// unread HTTP/1 request body before it writes the fallback response.
-			// Clearing it here would let a client hold this handler and its slot
-			// indefinitely by stalling after an invalid VLESS header.
+			// Clearing the deadline after authentication leaves the established
+			// tunnel stream without an admission timer.
 			if accepted {
 				_ = controller.SetReadDeadline(time.Time{})
 			}
 			r.Body = &admissionBody{Reader: io.MultiReader(bytes.NewReader(prefix), r.Body), Closer: r.Body}
+		}
+	} else if r.Body != nil && r.Body != http.NoBody && (r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
+		// XHTTP GETs do not carry a body. Bound malformed/stalled bodies by the
+		// same abandoned-session deadline as an incomplete pairing.
+		controller := http.NewResponseController(w)
+		if err := controller.SetReadDeadline(s.expiresAt); err != nil {
+			a.resolve(s, false)
+		} else if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			a.resolve(s, false)
+		} else {
+			_ = controller.SetReadDeadline(time.Time{})
 		}
 	}
 	select {
@@ -187,6 +223,21 @@ func (a *XHTTPAdmission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func validAdmissionSessionID(id string) bool {
+	if len(id) == 36 {
+		for i := 0; i < len(id); i++ {
+			b := id[i]
+			if i == 8 || i == 13 || i == 18 || i == 23 {
+				if b != '-' {
+					return false
+				}
+				continue
+			}
+			if (b < '0' || b > '9') && (b < 'a' || b > 'f') && (b < 'A' || b > 'F') {
+				return false
+			}
+		}
+		return true
+	}
 	if len(id) < 16 || len(id) > 32 {
 		return false
 	}
@@ -201,7 +252,7 @@ func validAdmissionSessionID(id string) bool {
 
 func (a *XHTTPAdmission) serveWebsite(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil && r.Body != http.NoBody && (r.ContentLength != 0 || len(r.TransferEncoding) > 0) {
-		if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(a.timeout)); err != nil {
+		if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(a.bodyDrainTimeout)); err != nil {
 			_ = r.Body.Close()
 		}
 	}

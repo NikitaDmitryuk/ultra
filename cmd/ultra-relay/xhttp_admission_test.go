@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -33,7 +34,12 @@ func TestExitXHTTPAdmissionUsesTunnelCredentialAndSharedWebsite(t *testing.T) {
 	backend.Start()
 	t.Cleanup(backend.Close)
 	port := backend.Listener.Addr().(*net.TCPAddr).Port
-	spec := &config.Spec{Role: config.RoleExit, VLESSPort: port - 1, SplithttpPath: "/connect", Exit: config.ExitTunnelSpec{TunnelUUID: credential.String()}}
+	spec := &config.Spec{
+		Role:          config.RoleExit,
+		VLESSPort:     port - 1,
+		SplithttpPath: "/connect",
+		Exit:          config.ExitTunnelSpec{TunnelUUID: credential.String()},
+	}
 	_, server, listener, err := makeXHTTPAdmission(spec)
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +84,6 @@ func TestExitXHTTPAdmissionUsesTunnelCredentialAndSharedWebsite(t *testing.T) {
 	}{
 		{"wrong UUID", http.MethodPost, append([]byte{0}, unknown[:]...)},
 		{"missing UUID", http.MethodPost, []byte{0}},
-		{"orphan GET", http.MethodGet, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			response := request(tc.method, tc.body, false)
@@ -96,6 +101,36 @@ func TestExitXHTTPAdmissionUsesTunnelCredentialAndSharedWebsite(t *testing.T) {
 			default:
 			}
 		})
+	}
+	orphanCtx, cancelOrphan := context.WithCancel(context.Background())
+	orphanID := strings.ReplaceAll(uuid.NewString(), "-", "")
+	orphanRequest, err := http.NewRequestWithContext(orphanCtx, http.MethodGet, base+"/connect/"+orphanID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphanRequest.Host = "exit.example.com"
+	orphanResult := make(chan error, 1)
+	go func() {
+		response, requestErr := client.Do(orphanRequest)
+		if response != nil {
+			_ = response.Body.Close()
+		}
+		orphanResult <- requestErr
+	}()
+	select {
+	case requestErr := <-orphanResult:
+		cancelOrphan()
+		t.Fatalf("orphan GET returned before POST or client cancellation: %v", requestErr)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancelOrphan()
+	select {
+	case requestErr := <-orphanResult:
+		if requestErr == nil {
+			t.Fatal("orphan GET returned a response after cancellation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("orphan GET did not stop after client cancellation")
 	}
 	response := request(http.MethodPost, payload, true)
 	if err := response.Body.Close(); err != nil {

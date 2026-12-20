@@ -116,12 +116,6 @@ func BuildBridgeXRayJSON(
 			})
 		}
 	}
-	needsBlock := BridgeNeedsBlockOutbound(spec) || len(serviceRules) > 0
-	for _, tag := range userExitTags {
-		if tag == w.OutboundBlockTag {
-			needsBlock = true
-		}
-	}
 	activeTag := resolveActiveExitTag(activeExitID, w)
 
 	// Prepend the API routing rule when stats are enabled.
@@ -293,13 +287,14 @@ func BuildBridgeXRayJSON(
 			"settings": freedomDNSSettings(spec),
 		})
 	}
-	if needsBlock {
-		outbounds = append(outbounds, map[string]any{
-			"tag":      w.OutboundBlockTag,
-			"protocol": "blackhole",
-			"settings": freedomDNSSettings(spec),
-		})
-	}
+	// Keep the block outbound in every config. Health changes can route a user
+	// to it temporarily; adding/removing it would change outbound topology and
+	// force a full core restart, interrupting unrelated active streams.
+	outbounds = append(outbounds, map[string]any{
+		"tag":      w.OutboundBlockTag,
+		"protocol": "blackhole",
+		"settings": freedomDNSSettings(spec),
+	})
 
 	cfg := map[string]any{
 		"log":       map[string]any{"loglevel": xrayLogLevel},

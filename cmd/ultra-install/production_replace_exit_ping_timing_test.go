@@ -12,6 +12,11 @@ import (
 )
 
 func TestReplacementPingPublicationRealRefreshSchedule(t *testing.T) {
+	wantCleanup := replacementPingPublicationWait + 2*replacementPingPublicationStopWait +
+		replacementPingExitWait + replacementPingExitStopWait + 30*time.Second
+	if got := replacementPingCleanupBudget(1); got != wantCleanup {
+		t.Fatalf("cleanup budget = %s, want %s", got, wantCleanup)
+	}
 	bot, err := os.ReadFile("../../internal/bot/subscription_cache.go")
 	if err != nil {
 		t.Fatal(err)
@@ -213,6 +218,8 @@ publication.write_text(json.dumps({'binding':binding,'state':'rolled_back'}))
 assert ns['observe']('publication','disable',binding,2)['verified']
 ns['stop_worker']('exit','update',binding);assert (d/'exit'/binding/'cancelled').read_text()=='cancelled'
 ns['stop_worker']('publication','publish',binding);assert (d/'publication'/binding/'cancelled-publish').read_text()=='cancelled'
+ns['stop_worker']('publication','stage',binding);assert (d/'publication'/binding/'cancelled-stage').read_text()=='cancelled'
+unit[0]='inactive';assert ns['observe']('publication','stop-stage',binding,2)['verified']
 `
 	command := exec.Command("python3", "-c", fixture, string(program), t.TempDir())
 	if out, err := command.CombinedOutput(); err != nil {

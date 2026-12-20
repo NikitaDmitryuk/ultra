@@ -22,6 +22,32 @@ type replacementPingOperationState struct {
 	State    string `json:"state"`
 	Verified bool   `json:"verified"`
 	Count    int    `json:"count"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+func safeReplacementPingProbeReason(reason string) bool {
+	switch reason {
+	case "probe_listener_failed", "probe_config_invalid", "probe_xray_start_failed",
+		"probe_request_invalid", "probe_unreachable", "probe_response_invalid",
+		"invalid_probe_binding", "probe_failed":
+		return true
+	default:
+		return false
+	}
+}
+
+func replacementPingProbeReceiptError(raw []byte, binding string) error {
+	var state replacementPingOperationState
+	if json.Unmarshal(raw, &state) != nil || state.Binding != binding {
+		return errors.New("replacement_exit_ping_submission_invalid")
+	}
+	if state.Verified {
+		return nil
+	}
+	if !safeReplacementPingProbeReason(state.Reason) {
+		return errors.New("replacement_exit_ping_probe_failed: probe_failed")
+	}
+	return fmt.Errorf("replacement_exit_ping_probe_failed: %s", state.Reason)
 }
 
 func waitReplacementPingOperation(
@@ -75,8 +101,24 @@ func runReplacementPingOperation(
 	if mode == "disable" {
 		budget += replacementPingPublicationStopWait
 	}
+	if mode == "stop-stage" {
+		budget = replacementPingPublicationStopWait
+	}
+	if mode == "probe" {
+		budget = 40 * time.Second
+	}
 	operation, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
+	if mode == "stop-stage" {
+		if _, err := retainedMutation(operation, p, p.Bridge.SSHHost, p.BridgeSSHIdentity(), false, program,
+			[]string{string(mustReplacementJSON(rollout)), mode, fmt.Sprint(index)}); err != nil {
+			return nil, err
+		}
+		return waitReplacementPingOperation(operation, rollout.Binding, func(ctx context.Context) ([]byte, error) {
+			return retainedRemote(ctx, p, p.Bridge.SSHHost, p.BridgeSSHIdentity(), false, program,
+				[]string{string(mustReplacementJSON(rollout)), "status-" + mode, fmt.Sprint(index)})
+		}, replacementPingPollPause)
+	}
 	if mode == "disable" || mode == "rollback" {
 		stopMode := "stop-publish"
 		if mode == "rollback" {
@@ -106,6 +148,11 @@ func runReplacementPingOperation(
 	var state replacementPingOperationState
 	if json.Unmarshal(raw, &state) != nil || state.Binding != rollout.Binding {
 		return nil, errors.New("replacement_exit_ping_submission_invalid")
+	}
+	if mode == "probe" {
+		if err := replacementPingProbeReceiptError(raw, rollout.Binding); err != nil {
+			return nil, err
+		}
 	}
 	if state.Verified {
 		return raw, nil
@@ -137,24 +184,30 @@ func replacementPingPollPause(ctx context.Context) error {
 	}
 }
 
-const replacementPingUnitStatusProgram = `import os,sys,json,subprocess,stat
+const replacementPingUnitStatusProgram = `import os,sys,json,subprocess,stat,fcntl
 from pathlib import Path
 def need(v,c):
  if not v:raise ValueError(c)
+def stage_dispatch_lock(d):
+ for p in [d,*d.parents]:
+  s=p.lstat();need(not stat.S_ISLNK(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,'exit_ping_dispatch_path_untrusted')
+ fd=os.open(d/'stage-dispatch.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+ s=os.fstat(fd);need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o077,'exit_ping_dispatch_lock_untrusted')
+ return fd
 def stop_worker(kind,target,binding):
  need(os.geteuid()==0 and len(binding)==64 and all(c in '0123456789abcdef' for c in binding),'exit_ping_stop_invalid')
- need((kind,target) in (('exit','update'),('publication','publish')),'exit_ping_stop_invalid')
+ need((kind,target) in (('exit','update'),('publication','stage'),('publication','publish')),'exit_ping_stop_invalid')
  base=Path('/var/lib/ultra-exit-ping' if kind=='exit' else '/var/lib/ultra-replacement-ping');d=base/binding
  for p in [d,*d.parents]:
   if p.exists():
    s=p.lstat();need(not stat.S_ISLNK(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,'exit_ping_stop_path_untrusted')
  base.mkdir(mode=0o700,exist_ok=True);d.mkdir(mode=0o700,exist_ok=True)
- marker=d/('cancelled' if kind=='exit' else 'cancelled-publish')
+ marker=d/('cancelled' if kind=='exit' else 'cancelled-'+target)
  try:
   fd=os.open(marker,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600);os.write(fd,b'cancelled');os.fsync(fd);os.close(fd)
  except FileExistsError:need(marker.is_file() and not marker.is_symlink(),'exit_ping_stop_marker_untrusted')
  fd=os.open(d,os.O_DIRECTORY);os.fsync(fd);os.close(fd)
- unit=('ultra-exit-ping-' if kind=='exit' else 'ultra-ping-publication-publish-')+binding+'.service'
+ unit=('ultra-exit-ping-' if kind=='exit' else 'ultra-ping-publication-'+target+'-')+binding+'.service'
  subprocess.run(['systemctl','stop','--no-block',unit],capture_output=True,timeout=5)
 def observe(kind,mode,binding,count):
  need(os.geteuid()==0 and len(binding)==64 and all(c in '0123456789abcdef' for c in binding),'exit_ping_status_invalid')
@@ -166,6 +219,14 @@ def observe(kind,mode,binding,count):
   need(kind=='publication' and target in ('stage','publish','disable'),'exit_ping_status_invalid');d=Path('/var/lib/ultra-replacement-ping')/binding
   unit=('ultra-ping-disable-' if target=='disable' else 'ultra-ping-publication-'+target+'-')+binding
   receipt=d/('publication-'+('publish' if target=='disable' else target)+'-receipt.json');expected='rolled_back' if target=='disable' else 'succeeded'
+ if stopping and kind=='publication' and target=='stage':
+  fd=stage_dispatch_lock(d)
+  try:
+   try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+   except BlockingIOError:return {'binding':binding,'state':'running'}
+   # Every future dispatcher must check this durable fence while locked.
+   need((d/'cancelled-stage').is_file() and not (d/'cancelled-stage').is_symlink(),'exit_ping_stage_stop_unfenced')
+  finally:os.close(fd)
  q=subprocess.run(['systemctl','show','--property=LoadState','--property=ActiveState','--property=Result',unit+'.service'],capture_output=True,text=True,timeout=5)
  values=dict(line.split('=',1) for line in q.stdout.splitlines() if '=' in line)
  need(values.get('LoadState') in ('loaded','not-found'),'exit_ping_unit_state_unavailable')

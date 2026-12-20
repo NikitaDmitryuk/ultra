@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
@@ -131,6 +132,54 @@ func TestBuildBridgeXRayJSONAddsBlackholeWhenBlockTags(t *testing.T) {
 		}
 	}
 	t.Fatal("missing geosite block outbound")
+}
+
+func TestBuildBridgeBlockOutboundTopologyStableWhenUserBecomesBlocked(t *testing.T) {
+	spec := &Spec{
+		Role:          RoleBridge,
+		ListenAddress: "127.0.0.1",
+		VLESSPort:     10446,
+		PublicHost:    "example.com",
+		DevMode:       true,
+		SplitRouting:  BoolPtr(false),
+	}
+	nodes := []exits.Node{{
+		ID: "exit-a", Address: "192.0.2.1", Port: 443,
+		TunnelUUID: "11111111-2222-3333-4444-555555555555", Enabled: true,
+	}}
+	user := auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", EffectiveExitID: "exit-a"}
+	beforeJSON, err := BuildBridgeXRayJSON(spec, []auth.User{user}, nodes, "exit-a", "warning")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user.EffectiveExitID = auth.BlockedExit
+	afterJSON, err := BuildBridgeXRayJSON(spec, []auth.User{user}, nodes, "exit-a", "warning")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, after struct {
+		Outbounds []any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(beforeJSON, &before); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(afterJSON, &after); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(before.Outbounds, after.Outbounds) {
+		t.Fatalf("blocked eligibility changed Xray outbound topology:\nbefore: %#v\nafter:  %#v", before.Outbounds, after.Outbounds)
+	}
+	foundBlock := false
+	for _, raw := range after.Outbounds {
+		outbound, _ := raw.(map[string]any)
+		if outbound["tag"] == fixedXrayProfile().OutboundBlockTag && outbound["protocol"] == "blackhole" {
+			foundBlock = true
+			break
+		}
+	}
+	if !foundBlock {
+		t.Fatal("block outbound missing when route is blocked")
+	}
 }
 
 func TestBuildBridgeXRayJSONSplitUsesMphMatcher(t *testing.T) {

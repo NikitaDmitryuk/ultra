@@ -58,6 +58,9 @@
     state: present
     update_cache: true
     cache_valid_time: 3600
+- name: Raise Nginx worker capacity on the Bridge
+  ansible.builtin.include_role:
+    name: nginx_capacity
 - name: Create ingress directories
   ansible.builtin.file:
     path: "{{ item.path }}"

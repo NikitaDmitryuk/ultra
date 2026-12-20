@@ -228,22 +228,29 @@ func finishReplacementPing(
 		if result == nil {
 			return
 		}
-		cleanup, cancel := context.WithTimeout(
-			context.WithoutCancel(ctx),
-			time.Duration(
-				len(attempted),
-			)*(replacementPingExitWait+replacementPingExitStopWait)+replacementPingPublicationWait+replacementPingPublicationStopWait+30*time.Second,
-		)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), replacementPingCleanupBudget(len(attempted)))
 		defer cancel()
-		if _, err := runReplacementPingOperation(cleanup, p, rollout, program, "disable", 0); err != nil {
-			result = errors.Join(result, errors.New("replacement_exit_ping_disable_unverified"))
-			return
-		}
-		for i := len(attempted) - 1; i >= 0; i-- {
-			if _, err := runReplacementPingOperation(cleanup, p, rollout, program, "rollback", attempted[i]); err != nil {
-				result = errors.Join(result, errors.New("replacement_exit_ping_rollback_unverified"))
-				return
-			}
+		cleanupErr := releaseReplacementPingAfterRollback(
+			attempted,
+			func(mode string, index int) error {
+				_, err := runReplacementPingOperation(cleanup, p, rollout, program, mode, index)
+				return err
+			},
+			func() error {
+				_, err := retainedMutation(
+					cleanup,
+					p,
+					p.Bridge.SSHHost,
+					p.BridgeSSHIdentity(),
+					false,
+					replacementPingReleaseProgram,
+					[]string{rollout.Binding},
+				)
+				return err
+			},
+		)
+		if cleanupErr != nil {
+			result = errors.Join(result, cleanupErr)
 		}
 	}()
 	if _, err := runReplacementPingOperation(ctx, p, rollout, program, "stage", 0); err != nil {
@@ -262,8 +269,7 @@ func finishReplacementPing(
 		}
 	}
 	for i := range rollout.Nodes {
-		if _, err := retainedMutation(ctx, p, p.Bridge.SSHHost, p.BridgeSSHIdentity(), false, program,
-			[]string{string(mustReplacementJSON(rollout)), "probe", fmt.Sprint(i)}); err != nil {
+		if _, err := runReplacementPingOperation(ctx, p, rollout, program, "probe", i); err != nil {
 			return fmt.Errorf("replacement_exit_ping_probe_failed: %w", err)
 		}
 	}
@@ -284,4 +290,34 @@ func finishReplacementPing(
 		return errors.New("replacement_exit_ping_rollout_receipt_invalid")
 	}
 	return replaceUpgradeMetadata(filepath.Join(state, "exit-ping-completed.json"), raw)
+}
+
+func replacementPingCleanupBudget(attempted int) time.Duration {
+	return time.Duration(attempted)*(replacementPingExitWait+replacementPingExitStopWait) +
+		replacementPingPublicationWait + 2*replacementPingPublicationStopWait + 30*time.Second
+}
+
+// releaseReplacementPingAfterRollback reopens topology admission only after
+// every publication and retained-exit rollback is verified. An uncertain
+// cleanup deliberately keeps the durable lifecycle lease in place.
+func releaseReplacementPingAfterRollback(
+	attempted []int,
+	cleanup func(mode string, index int) error,
+	release func() error,
+) error {
+	if err := cleanup("stop-stage", 0); err != nil {
+		return errors.New("replacement_exit_ping_stage_stop_unverified")
+	}
+	if err := cleanup("disable", 0); err != nil {
+		return errors.New("replacement_exit_ping_disable_unverified")
+	}
+	for i := len(attempted) - 1; i >= 0; i-- {
+		if err := cleanup("rollback", attempted[i]); err != nil {
+			return errors.New("replacement_exit_ping_rollback_unverified")
+		}
+	}
+	if err := release(); err != nil {
+		return errors.New("replacement_exit_ping_lease_release_unverified")
+	}
+	return nil
 }

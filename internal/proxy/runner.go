@@ -113,7 +113,7 @@ func (r *Runner) ReloadReason(data []byte, reason string) error {
 		r.status.Error = ""
 		return nil
 	}
-	if reason == "exit health selection" && r.inst != nil {
+	if isExitHealthSelectionReason(reason) && r.inst != nil {
 		if applied, routeErr := r.reloadHealthRouting(cfg); applied || routeErr != nil {
 			return routeErr
 		}
@@ -163,6 +163,15 @@ func (r *Runner) ReloadReason(data []byte, reason string) error {
 	r.inst = next
 	r.config = cfg
 	return nil
+}
+
+func isExitHealthSelectionReason(reason string) bool {
+	switch reason {
+	case "exit health selection", "gaming exit health selection":
+		return true
+	default:
+		return false
+	}
 }
 
 // Xray stores nested settings in TypedMessage.Value. Plain proto.Equal compares

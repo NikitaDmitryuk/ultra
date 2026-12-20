@@ -108,6 +108,32 @@ func TestCheckpointWithoutDatabase(t *testing.T) {
 	}
 }
 
+func TestCheckpointNormalizesGamingExitID(t *testing.T) {
+	state, err := runtimestate.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = state.Close() }()
+	owner := uuid.NewString()
+	const tag = "gaming-to-exit-exit"
+	database := &batchStub{}
+	meter := &measuredStub{next: map[string]map[string][2]int64{owner: {tag: {1, 2}}}}
+	c := NewDurable(meter, database, userStub{}, state, nil)
+	if err = c.Checkpoint(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Replay(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, batch := range database.received {
+		if len(batch.Samples) != 1 || batch.Samples[0].ExitID != "exit" || batch.Samples[0].ExitTag != tag {
+			t.Fatalf("gaming traffic stored with wrong route identity: %#v", batch.Samples)
+		}
+		return
+	}
+	t.Fatal("traffic batch was not replayed")
+}
+
 func TestRetryRetainsFullReconciliationMode(t *testing.T) {
 	state, e := runtimestate.Open(filepath.Join(t.TempDir(), "state.db"))
 	if e != nil {

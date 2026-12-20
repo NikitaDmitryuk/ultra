@@ -48,6 +48,80 @@ func TestTelegramCommandParsing(t *testing.T) {
 	}
 }
 
+func TestMiniAppMenuButtonTargetsAppRoute(t *testing.T) {
+	b := &Bot{botToken: "synthetic", miniAppURL: "https://example.com", log: slog.Default()}
+	b.api = &http.Client{Transport: reliabilityRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost || r.URL.Path != "/botsynthetic/setChatMenuButton" {
+			t.Fatalf("unexpected Telegram request: %s %s", r.Method, r.URL.Path)
+		}
+		var request telegramSetChatMenuButton
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		if request.MenuButton.Type != "web_app" || request.MenuButton.Text != "Открыть приложение" ||
+			request.MenuButton.WebApp.URL != "https://example.com/app" {
+			t.Fatalf("unexpected menu button: %#v", request.MenuButton)
+		}
+		return telegramTestResponse(`{"ok":true,"result":true}`), nil
+	})}
+	if err := b.setMiniAppMenuButton(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMiniAppMenuButtonSkipsEmptyBaseURL(t *testing.T) {
+	b := &Bot{botToken: "synthetic", log: slog.Default()}
+	if err := b.setMiniAppMenuButton(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMiniAppMenuButtonRetryUsesTelegramRetryAfter(t *testing.T) {
+	calls, waits, warnings := 0, 0, 0
+	var delay time.Duration
+	retryMiniAppMenuButton(
+		context.Background(),
+		func(context.Context) error {
+			calls++
+			if calls == 1 {
+				return telegramAPIError{Code: 429, ResponseParameters: telegramResponseParameters{RetryAfter: 7}}
+			}
+			return nil
+		},
+		func(_ context.Context, d time.Duration) bool {
+			waits++
+			delay = d
+			return true
+		},
+		func() { warnings++ },
+	)
+	if calls != 2 || waits != 1 || delay != 7*time.Second || warnings != 1 {
+		t.Fatalf("unexpected retry calls=%d waits=%d delay=%s warnings=%d", calls, waits, delay, warnings)
+	}
+}
+
+func TestMiniAppMenuButtonRetryStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls, waits := 0, 0
+	retryMiniAppMenuButton(
+		ctx,
+		func(context.Context) error {
+			calls++
+			return errors.New("temporary failure")
+		},
+		func(context.Context, time.Duration) bool {
+			waits++
+			cancel()
+			return false
+		},
+		func() {},
+	)
+	if calls != 1 || waits != 1 {
+		t.Fatalf("retry ignored cancellation: calls=%d waits=%d", calls, waits)
+	}
+}
+
 func TestTelegramLegacySendsUseJSONAndContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

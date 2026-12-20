@@ -131,8 +131,12 @@ func (h *measuredOutbound) Dispatch(ctx context.Context, link *transport.Link) {
 		owner = account
 	}
 	leaseStore := store
-	exitID := strings.TrimPrefix(h.Tag(), "to-exit-")
-	if exitID == h.Tag() {
+	tag := h.Tag()
+	exitID := strings.TrimPrefix(tag, "to-exit-")
+	if exitID == tag {
+		exitID = strings.TrimPrefix(tag, "gaming-to-exit-")
+	}
+	if exitID == tag {
 		store = nil
 	}
 	count := h.meter.acquire(owner, h.Tag())

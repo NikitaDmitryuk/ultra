@@ -168,7 +168,7 @@ need(q.returncode==0,'exit_ping_transaction_start_failed')
 print(json.dumps({'state':'running','binding':binding}))
 `
 
-const replacementPingBridgeProgram = replacementPingInstallerDefinitions + `import os,sys,json,subprocess,hashlib,base64,stat,pwd
+const replacementPingBridgeProgram = replacementPingInstallerDefinitions + `import os,sys,json,subprocess,hashlib,base64,stat,pwd,fcntl
 from pathlib import Path
 def need(v,c):
  if not v:raise ValueError(c)
@@ -200,7 +200,7 @@ need(os.geteuid()==0,'exit_ping_root_required')
 r=json.loads(sys.argv[1]);mode=sys.argv[2];index=int(sys.argv[3]);binding=r['binding']
 need(len(binding)==64 and all(c in '0123456789abcdef' for c in binding),'exit_ping_binding_invalid')
 status_ns={'__name__':'status'};exec(status_program,status_ns)
-if mode.startswith('status-') or mode in ('stop-publish','stop-update'):
+if mode.startswith('status-') or mode in ('stop-stage','stop-publish','stop-update'):
  target=mode[7:] if mode.startswith('status-') else mode
  if target in ('update','rollback','stop-update'):
   node=r['nodes'][index];pins=Path('/var/lib/ultra-replacement-ping')/binding/('pins-'+str(index))
@@ -210,6 +210,7 @@ if mode.startswith('status-') or mode in ('stop-publish','stop-update'):
   command='python3 -c '+__import__('shlex').quote(code)+' exit '+__import__('shlex').quote(target)+' '+binding+' 1'
   answer=remote(node,pins,command)
  else:
+  if mode=='stop-stage':status_ns['stop_worker']('publication','stage',binding)
   if mode=='stop-publish':status_ns['stop_worker']('publication','publish',binding)
   answer=status_ns['observe']('publication',target,binding,len(r['nodes']))
  print(json.dumps(answer));sys.exit(0)
@@ -246,20 +247,36 @@ if mode in ('update','rollback'):
 elif mode=='probe':
  request=d/('probe-'+str(index)+'.json');write(request,json.dumps({'binding':binding,'nodes':[node]}).encode())
  q=subprocess.run([verified_installer(r['installer'],r['installer_sha256']),'replacement-exit-ping-probe',str(request),binding],capture_output=True,timeout=25)
- need(q.returncode==0,'exit_ping_isolated_probe_failed');answer=json.loads(q.stdout)
+ if q.returncode:
+  import re
+  m=re.search(rb'replacement_exit_ping_isolated_probe_failed:([a-z_]+)',q.stderr[-4096:])
+  reason=m.group(1).decode() if m else 'probe_failed'
+  if reason not in ('probe_listener_failed','probe_config_invalid','probe_xray_start_failed','probe_request_invalid','probe_unreachable','probe_response_invalid','invalid_probe_binding'):reason='probe_failed'
+  print(json.dumps({'binding':binding,'verified':False,'reason':reason}));sys.exit(0)
+ answer=json.loads(q.stdout)
  need(answer=={'verified':True,'count':1,'mode':'isolated'},'exit_ping_isolated_receipt_invalid')
  write(d/('coverage-'+str(index)+'.json'),json.dumps({'binding':binding,'spec_sha256':digest(before),'node':node}).encode())
  print(json.dumps({'verified':True,'binding':binding}))
 elif mode in ('stage','publish'):
+ # The dispatch lock also covers synchronous acquisition before a unit exists.
+ # Inherit it into the installer so loss of this SSH process cannot hide an
+ # acquisition that is still running from stop-stage observation.
  if mode=='stage':
-  q=subprocess.run([verified_installer(r['installer'],r['installer_sha256']),'replacement-exit-ping-lease',binding,'acquire'],capture_output=True,timeout=28)
-  need(q.returncode==0,'exit_ping_topology_lease_failed')
+  dispatchlock=status_ns['stage_dispatch_lock'](d)
+  fcntl.flock(dispatchlock,fcntl.LOCK_EX)
  if mode=='publish':
   for i,n in enumerate(r['nodes']):
    proof=json.loads(safe(d/('coverage-'+str(i)+'.json')).read_text())
    need(proof=={'binding':binding,'spec_sha256':digest(before),'node':n},'exit_ping_coverage_changed')
  workerpath=d/('publication-'+mode+'.py');write(workerpath,publication.encode())
  request=d/('publication-'+mode+'.json');write(request,json.dumps({'binding':binding,'bot_enabled':r['bot_enabled'],'mode':mode,'spec_sha256':digest(before),'installer':r['installer'],'installer_sha256':r['installer_sha256']}).encode())
+ if mode=='stage':
+  # Persist the exact installer identity before acquisition can persist a lease.
+  fd=os.open(d,os.O_DIRECTORY);os.fsync(fd);os.close(fd)
+  need(not (d/'cancelled-stage').exists(),'exit_ping_stage_cancelled')
+  q=subprocess.run([scoped_installer(binding),'replacement-exit-ping-lease',binding,'acquire'],capture_output=True,timeout=28,pass_fds=(dispatchlock,))
+  need(q.returncode==0,'exit_ping_topology_lease_failed')
+  need(not (d/'cancelled-stage').exists(),'exit_ping_stage_cancelled')
  q=subprocess.run(['systemd-run','--quiet','--collect','--unit=ultra-ping-publication-'+mode+'-'+binding,'--property=Type=exec','--property=RuntimeMaxSec=240','--property=TimeoutStopSec=240','--property=KillMode=control-group','--property=ExecStopPost=/usr/bin/python3 '+str(workerpath)+' recover '+str(request),'/usr/bin/python3',str(workerpath),'apply',str(request)],capture_output=True,timeout=10)
  need(q.returncode==0,'exit_ping_publication_start_failed')
  print(json.dumps({'state':'running','binding':binding}))
@@ -327,8 +344,11 @@ def main():
  before=spec.read_bytes();need(digest(before)==r['spec_sha256'],'exit_ping_publication_spec_changed');j=json.loads(before)
  need(j.get('role')=='bridge' and j.get('exit_ping') and not j.get('happ_exit_ping',False),'exit_ping_bridge_not_staged')
  if mode=='stage':
+  need(not (d/'cancelled-stage').exists(),'exit_ping_stage_cancelled')
   ready(binding)
+  need(not (d/'cancelled-stage').exists(),'exit_ping_stage_cancelled')
   if r['bot_enabled']:cache(False,time.time())
+  need(not (d/'cancelled-stage').exists(),'exit_ping_stage_cancelled')
   save('succeeded');return
  s=spec.stat();atomic(backup,before);atomic(metadata,json.dumps({'sha256':digest(before),'uid':s.st_uid,'gid':s.st_gid,'mode':stat.S_IMODE(s.st_mode)}).encode());save('applying')
  try:

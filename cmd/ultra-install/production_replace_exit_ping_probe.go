@@ -49,6 +49,16 @@ func runReplacementPingLease(args []string) error {
 		}
 		return nil
 	case "release":
+		// A failed stage may have stopped before acquiring the lease. Treat an
+		// already-open gate as an idempotent release; an active lease still has
+		// to match this exact binding below.
+		frozen, err := client.TopologyFrozen(ctx)
+		if err != nil {
+			return errors.New("replacement_exit_ping_lease_release_failed")
+		}
+		if !frozen {
+			return nil
+		}
 		if err := client.Lifecycle(ctx, id, "released"); err != nil {
 			return errors.New("replacement_exit_ping_lease_release_failed")
 		}
@@ -93,7 +103,7 @@ func runReplacementPingProbe(args []string, output io.Writer) error {
 		}
 	}
 	if err = probeReplacementPing(context.Background(), spec, request.Nodes[0]); err != nil {
-		return fail
+		return fmt.Errorf("%w:%s", fail, err.Error())
 	}
 	_, err = fmt.Fprintln(output, `{"verified":true,"count":1,"mode":"isolated"}`)
 	return err
@@ -105,11 +115,11 @@ func probeReplacementPing(ctx context.Context, spec *config.Spec, node replaceme
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return err
+		return errors.New("probe_listener_failed")
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
 	if err = listener.Close(); err != nil {
-		return err
+		return errors.New("probe_listener_failed")
 	}
 	user := auth.User{UUID: uuid.NewString(), EffectiveExitID: node.ID}
 	s := *spec
@@ -132,11 +142,11 @@ func probeReplacementPing(ctx context.Context, spec *config.Spec, node replaceme
 		"none",
 	)
 	if err != nil {
-		return err
+		return errors.New("probe_config_invalid")
 	}
 	var cfg map[string]any
 	if err = json.Unmarshal(data, &cfg); err != nil {
-		return err
+		return errors.New("probe_config_invalid")
 	}
 	// Replace every production listener with exactly one loopback VLESS listener.
 	// Outbounds and reserved-target routing are the candidate bridge builder's.
@@ -151,11 +161,11 @@ func probeReplacementPing(ctx context.Context, spec *config.Spec, node replaceme
 	}
 	data, err = json.Marshal(cfg)
 	if err != nil {
-		return err
+		return errors.New("probe_config_invalid")
 	}
 	var bridge, client proxy.Runner
 	if err = bridge.StartJSON(data); err != nil {
-		return err
+		return errors.New("probe_xray_start_failed")
 	}
 	defer func() { _ = bridge.Close() }()
 	data, err = json.Marshal(
@@ -176,10 +186,10 @@ func probeReplacementPing(ctx context.Context, spec *config.Spec, node replaceme
 		},
 	)
 	if err != nil {
-		return err
+		return errors.New("probe_config_invalid")
 	}
 	if err = client.StartJSON(data); err != nil {
-		return err
+		return errors.New("probe_xray_start_failed")
 	}
 	defer func() { _ = client.Close() }()
 	transport := &http.Transport{
@@ -201,7 +211,7 @@ func probeReplacementPing(ctx context.Context, spec *config.Spec, node replaceme
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		req, e := http.NewRequestWithContext(ctx, method, config.ExitPingURL, nil)
 		if e != nil {
-			return e
+			return errors.New("probe_request_invalid")
 		}
 		resp, e := httpClient.Do(req)
 		if e != nil {
