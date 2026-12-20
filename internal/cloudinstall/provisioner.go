@@ -575,10 +575,7 @@ func (p *Provisioner) Verify(ctx context.Context, op *cloud.Operation, instance 
 	node.Enabled = true
 	spec := *p.Bridge
 	spec.Stats = nil
-	users := []auth.User{}
-	if op.Offer.GamingEnabled {
-		users = append(users, auth.User{UUID: uuid.NewString(), Kind: "vless", RoutePurpose: auth.RouteGaming, EffectiveExitID: node.ID})
-	}
+	users := verificationUsers(op, node)
 	data, e := config.BuildBridgeXRayJSON(&spec, users, []exits.Node{node}, node.ID, "none")
 	if e != nil {
 		return e
@@ -606,6 +603,17 @@ func (p *Provisioner) Verify(ctx context.Context, op *cloud.Operation, instance 
 		}
 		return runner.ProbeExit(probeCtx, node, spec.HealthTargets())
 	})
+}
+
+func verificationUsers(op *cloud.Operation, node exits.Node) []auth.User {
+	if !op.Offer.GamingEnabled {
+		return nil
+	}
+	exitID := node.ID
+	return []auth.User{{
+		UUID: uuid.NewString(), Kind: "vless", RoutePurpose: auth.RouteGaming,
+		FixedExit: true, PreferredExitID: &exitID, EffectiveExitID: node.ID,
+	}}
 }
 
 const (

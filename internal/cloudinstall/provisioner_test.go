@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/cloud"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/deployansible"
@@ -70,6 +71,46 @@ func TestProvisionedExitPreservesWireTransport(t *testing.T) {
 		t.Fatalf("provisioned tunnel mode = %q, want fixed stream-up", got)
 	}
 
+}
+
+func TestGamingVerificationUserSelectsTheNewExit(t *testing.T) {
+	node := exits.Node{
+		ID: "gaming-exit", Address: "192.0.2.23", Port: 443,
+		TunnelUUID:           "11111111-2222-3333-4444-555555555555",
+		PinnedPeerCertSHA256: strings.Repeat("ab", 32), Enabled: true,
+	}
+	users := verificationUsers(&cloud.Operation{Offer: cloud.Offer{GamingEnabled: true}}, node)
+	if len(users) != 1 {
+		t.Fatalf("verification users = %d, want 1", len(users))
+	}
+	user := users[0]
+	if user.RoutePurpose != auth.RouteGaming || !user.FixedExit || user.PreferredExitID == nil ||
+		*user.PreferredExitID != node.ID || user.EffectiveExitID != node.ID {
+		t.Fatalf("gaming verification route is not fixed to the new exit: %+v", user)
+	}
+	raw, err := config.BuildBridgeXRayJSON(&config.Spec{
+		Role:               config.RoleBridge,
+		TunnelTLSProvision: config.TunnelTLSSelfSigned,
+		SplitHTTPTLS:       config.SplitHTTPTLSSpec{ServerName: "bridge.example"},
+	}, users, []exits.Node{node}, node.ID, "none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rendered struct {
+		Outbounds []struct {
+			Tag      string `json:"tag"`
+			Protocol string `json:"protocol"`
+		} `json:"outbounds"`
+	}
+	if err := json.Unmarshal(raw, &rendered); err != nil {
+		t.Fatal(err)
+	}
+	for _, outbound := range rendered.Outbounds {
+		if outbound.Tag == exits.GamingOutboundTag(node.ID) && outbound.Protocol == "hysteria" {
+			return
+		}
+	}
+	t.Fatal("gaming verification config omitted Hysteria2 outbound for the new exit")
 }
 
 type failedAnsibleConfigurer struct{}
