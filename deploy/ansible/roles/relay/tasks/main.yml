@@ -213,6 +213,9 @@
       ansible.builtin.package:
         name: nginx
         state: present
+    - name: Raise Nginx worker capacity on the Exit
+      ansible.builtin.include_role:
+        name: nginx_capacity
     - name: Install managed Exit Nginx configuration
       ansible.builtin.template:
         src: exit-front-door.conf.j2

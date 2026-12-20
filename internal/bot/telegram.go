@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"unicode/utf8"
 )
@@ -103,8 +104,43 @@ type telegramSendMessage struct {
 	ReplyMarkup any    `json:"reply_markup,omitempty"`
 }
 
+type telegramSetChatMenuButton struct {
+	MenuButton telegramMenuButton `json:"menu_button"`
+}
+
+type telegramMenuButton struct {
+	Type   string         `json:"type"`
+	Text   string         `json:"text"`
+	WebApp telegramWebApp `json:"web_app"`
+}
+
+type telegramWebApp struct {
+	URL string `json:"url"`
+}
+
 func newTelegramMessage(chatID int64, text string) telegramSendMessage {
 	return telegramSendMessage{ChatID: chatID, Text: text}
+}
+
+func (b *Bot) setMiniAppMenuButton(ctx context.Context) error {
+	if strings.TrimSpace(b.miniAppURL) == "" {
+		return nil
+	}
+	request := telegramSetChatMenuButton{
+		MenuButton: telegramMenuButton{
+			Type:   "web_app",
+			Text:   "Открыть приложение",
+			WebApp: telegramWebApp{URL: strings.TrimRight(b.miniAppURL, "/") + "/app"},
+		},
+	}
+	var ok bool
+	if err := b.telegramJSON(ctx, "setChatMenuButton", request, &ok); err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("telegram menu button was not set")
+	}
+	return nil
 }
 
 func (b *Bot) sendMessage(ctx context.Context, message telegramSendMessage) (telegramMessage, error) {

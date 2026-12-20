@@ -127,6 +127,13 @@ func (r *acceptanceRunner) ProbeExit(ctx context.Context, n exits.Node, targets 
 	r.healthMu.Unlock()
 	return h
 }
+func (r *acceptanceRunner) ProbeGamingExit(ctx context.Context, n exits.Node, targets []string) exits.Health {
+	h := r.Runner.ProbeGamingExit(ctx, n, targets)
+	r.healthMu.Lock()
+	r.health[n.ID] = h
+	r.healthMu.Unlock()
+	return h
+}
 func (r *acceptanceRunner) diagnostics(t *testing.T, nodes []exits.Node) {
 	t.Helper()
 	r.healthMu.Lock()

@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -105,6 +107,81 @@ func TestReplacementPingEffectivePolicy(t *testing.T) {
 	}
 }
 
+func TestReplacementPingFailureCleanupReleasesOnlyAfterVerifiedRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failMode  string
+		wantError string
+		wantCalls []string
+	}{
+		{name: "verified rollback", wantCalls: []string{"stop-stage:0", "disable:0", "rollback:1", "rollback:0", "release"}},
+		{name: "stage stop uncertain", failMode: "stop-stage:0", wantError: "replacement_exit_ping_stage_stop_unverified", wantCalls: []string{"stop-stage:0"}},
+		{name: "disable uncertain", failMode: "disable:0", wantError: "replacement_exit_ping_disable_unverified", wantCalls: []string{"stop-stage:0", "disable:0"}},
+		{name: "rollback uncertain", failMode: "rollback:1", wantError: "replacement_exit_ping_rollback_unverified", wantCalls: []string{"stop-stage:0", "disable:0", "rollback:1"}},
+		{name: "release uncertain", failMode: "release", wantError: "replacement_exit_ping_lease_release_unverified", wantCalls: []string{"stop-stage:0", "disable:0", "rollback:1", "rollback:0", "release"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			err := releaseReplacementPingAfterRollback(
+				[]int{0, 1},
+				func(mode string, index int) error {
+					call := mode + ":" + string(rune('0'+index))
+					calls = append(calls, call)
+					if call == tc.failMode {
+						return errors.New("injected failure")
+					}
+					return nil
+				},
+				func() error {
+					calls = append(calls, "release")
+					if tc.failMode == "release" {
+						return errors.New("injected failure")
+					}
+					return nil
+				},
+			)
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatalf("cleanup failed: %v", err)
+				}
+			} else if err == nil || err.Error() != tc.wantError {
+				t.Fatalf("cleanup error = %v, want %s", err, tc.wantError)
+			}
+			if !reflect.DeepEqual(calls, tc.wantCalls) {
+				t.Fatalf("calls = %v, want %v", calls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestReplacementPingProbeReasonIsBounded(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		valid  bool
+	}{
+		{reason: "probe_xray_start_failed", valid: true},
+		{reason: "probe_unreachable", valid: true},
+		{reason: "", valid: false},
+		{reason: "private-host-or-secret", valid: false},
+	} {
+		if got := safeReplacementPingProbeReason(tc.reason); got != tc.valid {
+			t.Errorf("safeReplacementPingProbeReason(%q) = %t, want %t", tc.reason, got, tc.valid)
+		}
+	}
+	binding := strings.Repeat("a", 64)
+	if err := replacementPingProbeReceiptError([]byte(`{"binding":"`+binding+`","verified":false,"reason":"probe_unreachable"}`), binding); err == nil ||
+		err.Error() != "replacement_exit_ping_probe_failed: probe_unreachable" {
+		t.Fatalf("failed probe receipt error = %v", err)
+	}
+	if err := replacementPingProbeReceiptError([]byte(`{"binding":"`+binding+`","verified":false,"reason":"raw host value"}`), binding); err == nil ||
+		err.Error() != "replacement_exit_ping_probe_failed: probe_failed" {
+		t.Fatalf("unsafe probe receipt error = %v", err)
+	}
+	if err := replacementPingProbeReceiptError([]byte(`{"binding":"`+binding+`","verified":true}`), binding); err != nil {
+		t.Fatalf("verified probe receipt error = %v", err)
+	}
+}
+
 func TestReplacementPingRestorePinsPreservesIdentity(t *testing.T) {
 	programJSON, _ := json.Marshal(replacementPingBridgeProgram)
 	fixture := `import json,sys,os,types
@@ -132,7 +209,7 @@ assert failed and p.read_text()=='foreign'
 }
 
 func TestReplacementPingPythonProgramsCompile(t *testing.T) {
-	for name, program := range map[string]string{"capture": replacementPingCaptureProgram, "exit": replacementPingExitProgram, "dispatch": replacementPingExitDispatch, "bridge": replacementPingBridgeProgram, "publication": replacementPingPublicationProgram, "release": replacementPingReleaseProgram} {
+	for name, program := range map[string]string{"capture": replacementPingCaptureProgram, "exit": replacementPingExitProgram, "dispatch": replacementPingExitDispatch, "bridge": replacementPingBridgeProgram, "publication": replacementPingPublicationProgram, "status": replacementPingUnitStatusProgram, "release": replacementPingReleaseProgram} {
 		t.Run(name, func(t *testing.T) {
 			command := exec.Command("python3", "-c", "import sys;compile(sys.stdin.read(),'fixture','exec')")
 			command.Stdin = strings.NewReader(program)

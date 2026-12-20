@@ -268,7 +268,7 @@ func (c *Collector) checkpoint(ctx context.Context, full bool) error {
 				batch.Samples,
 				runtimestate.Sample{
 					AccountID:     account,
-					ExitID:        strings.TrimPrefix(tag, "to-exit-"),
+					ExitID:        exitIDFromOutboundTag(tag),
 					ExitTag:       tag,
 					Period:        at.Format("2006-01"),
 					UplinkBytes:   n[0],
@@ -288,6 +288,13 @@ func (c *Collector) checkpoint(ctx context.Context, full bool) error {
 		return err
 	}
 	return nil
+}
+
+func exitIDFromOutboundTag(tag string) string {
+	if id := strings.TrimPrefix(tag, "to-exit-"); id != tag {
+		return id
+	}
+	return strings.TrimPrefix(tag, "gaming-to-exit-")
 }
 func (c *Collector) Replay(ctx context.Context) error {
 	c.replayMu.Lock()

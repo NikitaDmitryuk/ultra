@@ -223,6 +223,7 @@ test-ansible:
 	python3 scripts/test-ansible-forward.py
 	python3 scripts/test-ansible-exit-pin-rebind.py
 	python3 scripts/test-ansible-age.py
+	python3 scripts/test-ansible-nginx-capacity.py
 	ANSIBLE_CONFIG="$(CURDIR)/deploy/ansible/ansible.cfg" ansible-lint --offline deploy/ansible/playbooks deploy/ansible/roles
 
 # Disposable container: real SSH/Ansible with a simulated service manager.

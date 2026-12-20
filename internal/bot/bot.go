@@ -92,6 +92,7 @@ func (b *Bot) RunPolling(ctx context.Context) error {
 		var self telegramUser
 		if err := b.telegramJSON(ctx, "getMe", nil, &self); err == nil {
 			b.self.Store(&self)
+			go b.retryMiniAppMenuButton(ctx)
 			if b.subscriptionCache != nil && validBotUsername(self.UserName) {
 				if err := b.subscriptionCache.setBotUsername(self.UserName); err != nil {
 					b.log.Warn("bot username cache unavailable")
@@ -104,6 +105,34 @@ func (b *Bot) RunPolling(ctx context.Context) error {
 		}
 	}
 	return ctx.Err()
+}
+
+func (b *Bot) retryMiniAppMenuButton(ctx context.Context) {
+	retryMiniAppMenuButton(ctx, b.setMiniAppMenuButton, waitTelegramRetry, func() {
+		b.log.Warn("mini app menu button update failed")
+	})
+}
+
+func retryMiniAppMenuButton(
+	ctx context.Context,
+	set func(context.Context) error,
+	wait func(context.Context, time.Duration) bool,
+	logFailure func(),
+) {
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		err := set(ctx)
+		if err == nil {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		retryAfter, terminal := telegramFailure(err)
+		logFailure()
+		if terminal || !wait(ctx, retryDelay(attempt, retryAfter)) {
+			return
+		}
+	}
 }
 
 func (b *Bot) telegramSelf() telegramUser {

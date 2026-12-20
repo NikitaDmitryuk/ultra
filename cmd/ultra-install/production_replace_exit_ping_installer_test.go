@@ -27,7 +27,7 @@ real_run=subprocess.run
 def run(args,**kwargs):
  args=list(args);args[0]=str(root/args[0].lstrip('/'))
  return real_run(args,**kwargs)
-ns={'subprocess':types.SimpleNamespace(run=run),'binding':'a'*64,'r':{'installer':expected,'installer_sha256':hashlib.sha256(executable.read_bytes()).hexdigest()},'request':root/'probe.json','installer':expected,'remaining':35,'sys':types.SimpleNamespace(argv=['release','a'*64])}
+ns={'dispatchlock':0,'subprocess':types.SimpleNamespace(run=run),'binding':'a'*64,'r':{'installer':expected,'installer_sha256':hashlib.sha256(executable.read_bytes()).hexdigest()},'request':root/'probe.json','installer':expected,'remaining':35,'sys':types.SimpleNamespace(argv=['release','a'*64])}
 ns['verified_installer']=lambda path,sha:path
 ns['scoped_installer']=lambda binding:expected
 for action,source in programs.items():

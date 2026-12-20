@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/hex"
 	"net"
+	"sort"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
@@ -71,8 +72,12 @@ func buildBridgeExitOutbounds(
 func buildGamingExitOutbounds(spec *Spec, exitNodes []exits.Node, users []auth.User) ([]any, map[string]string) {
 	needed := map[string]bool{}
 	for _, u := range users {
-		if u.RoutePurpose == auth.RouteGaming && u.EffectiveExitID != "" && u.EffectiveExitID != auth.BlockedExit {
-			needed[u.EffectiveExitID] = true
+		// Gaming credentials are fixed to their assigned location. Keep that
+		// outbound present even while health temporarily blocks routing to it;
+		// otherwise an eligibility transition changes Xray's outbound topology
+		// and forces a full core restart that drops every user's streams.
+		if u.RoutePurpose == auth.RouteGaming && u.FixedExit && u.PreferredExitID != nil && *u.PreferredExitID != "" {
+			needed[*u.PreferredExitID] = true
 		}
 	}
 	byID := map[string]exits.Node{}
@@ -81,7 +86,12 @@ func buildGamingExitOutbounds(spec *Spec, exitNodes []exits.Node, users []auth.U
 	}
 	out := make([]any, 0, len(needed))
 	tags := make(map[string]string, len(needed))
+	ids := make([]string, 0, len(needed))
 	for id := range needed {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
 		n, ok := byID[id]
 		if !ok || n.TunnelUUID == "" {
 			continue
