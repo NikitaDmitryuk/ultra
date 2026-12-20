@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db"
@@ -33,6 +34,12 @@ type exitAlertState struct {
 	upStreak          int
 	pendingActiveID   string
 	pendingActiveHits int
+}
+
+type exitAlertNode struct {
+	ID          string `json:"id"`
+	CountryName string `json:"country_name"`
+	CountryCode string `json:"country_code"`
 }
 
 func (b *Bot) StartWorkers(ctx context.Context) {
@@ -81,11 +88,13 @@ func (b *Bot) probeExitAlerts(ctx context.Context, st *exitAlertState) {
 	var h struct {
 		ActiveExitID string `json:"active_exit_id"`
 		Exit         struct {
-			ID         string `json:"id"`
-			Name       string `json:"name"`
-			Reachable  bool   `json:"reachable"`
-			InternetOK *bool  `json:"internet_ok"`
+			ID          string `json:"id"`
+			CountryName string `json:"country_name"`
+			CountryCode string `json:"country_code"`
+			Reachable   bool   `json:"reachable"`
+			InternetOK  *bool  `json:"internet_ok"`
 		} `json:"exit"`
+		Exits []exitAlertNode `json:"exits"`
 	}
 	if err := json.Unmarshal(body, &h); err != nil {
 		b.log.Warn("alerts: decode /v1/health", "err", err)
@@ -95,10 +104,7 @@ func (b *Bot) probeExitAlerts(ctx context.Context, st *exitAlertState) {
 	if activeID == "" {
 		activeID = h.Exit.ID
 	}
-	exitName := h.Exit.Name
-	if exitName == "" {
-		exitName = "exit"
-	}
+	exitName := exitAlertLabel(activeID, h.Exits, h.Exit.ID, h.Exit.CountryName, h.Exit.CountryCode)
 	reachable := h.Exit.Reachable
 	if h.Exit.InternetOK != nil {
 		reachable = *h.Exit.InternetOK
@@ -125,8 +131,10 @@ func (b *Bot) probeExitAlerts(ctx context.Context, st *exitAlertState) {
 			st.pendingActiveHits = 1
 		}
 		if st.pendingActiveHits >= exitFailoverConfirmHits {
+			fromName := exitAlertLabel(st.activeID, h.Exits, h.Exit.ID, h.Exit.CountryName, h.Exit.CountryCode)
+			toName := exitAlertLabel(activeID, h.Exits, h.Exit.ID, h.Exit.CountryName, h.Exit.CountryCode)
 			payload := map[string]any{
-				"text": fmt.Sprintf("Active exit переключена: %s → %s.", st.activeID, activeID),
+				"text": fmt.Sprintf("Автоматический маршрут переключён: «%s» → «%s».", fromName, toName),
 				"from": st.activeID,
 				"to":   activeID,
 			}
@@ -204,6 +212,34 @@ func (b *Bot) probeExitAlerts(ctx context.Context, st *exitAlertState) {
 	st.reachable = true
 	st.upStreak = 0
 	b.saveExitAlertState(ctx, st)
+}
+
+func exitAlertLabel(id string, exits []exitAlertNode, currentID, currentCountryName, currentCountryCode string) string {
+	if id == currentID {
+		if label := strings.TrimSpace(currentCountryName); label != "" {
+			return label
+		}
+		if label := strings.TrimSpace(currentCountryCode); label != "" {
+			return label
+		}
+	}
+	for _, exit := range exits {
+		if exit.ID == id {
+			if label := strings.TrimSpace(exit.CountryName); label != "" {
+				return label
+			}
+			if label := strings.TrimSpace(exit.CountryCode); label != "" {
+				return label
+			}
+		}
+	}
+	if len(id) > 8 {
+		id = id[:8] + "…"
+	}
+	if id == "" {
+		return "неизвестный выход"
+	}
+	return "выход " + id
 }
 
 func (b *Bot) initExitAlertState(ctx context.Context, st *exitAlertState, activeID string) {
@@ -431,7 +467,7 @@ func formatNotificationText(n db.Notification) string {
 	case "exit_up":
 		return "Exit-нода снова доступна."
 	case "exit_failover":
-		return "Active exit переключена на резервную."
+		return "Автоматический маршрут переключён."
 	case "traffic_spike":
 		return "Обнаружен резкий рост трафика."
 	case "token_leak":

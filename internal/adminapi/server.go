@@ -661,6 +661,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	type nodeHealth struct {
 		ID                string              `json:"id,omitempty"`
 		Name              string              `json:"name,omitempty"`
+		CountryCode       string              `json:"country_code,omitempty"`
+		CountryName       string              `json:"country_name,omitempty"`
 		Reachable         bool                `json:"reachable"`
 		InternetOK        bool                `json:"internet_ok"`
 		InternetLatencyMS int64               `json:"internet_latency_ms,omitempty"`
@@ -703,14 +705,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 	if s.exits != nil && len(s.exits.ListEnabled()) > 0 {
 		allNodes := s.exits.List()
-		nameByID := make(map[string]string, len(allNodes))
+		nodeByID := make(map[string]exits.Node, len(allNodes))
 		for _, n := range allNodes {
-			nameByID[n.ID] = n.Name
+			nodeByID[n.ID] = n
 		}
 		for _, h := range exitsHealth {
+			n := nodeByID[h.ID]
 			res.Exits = append(res.Exits, nodeHealth{
 				ID:                h.ID,
-				Name:              nameByID[h.ID],
+				Name:              n.Name,
+				CountryCode:       n.CountryCode,
+				CountryName:       n.CountryName,
 				Reachable:         h.Reachable,
 				InternetOK:        h.InternetOK,
 				InternetLatencyMS: h.InternetLatencyMS,
@@ -720,10 +725,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 		if active.ID != "" {
 			res.Exit = nodeHealth{
-				ID:         active.ID,
-				Name:       active.Name,
-				Reachable:  false,
-				InternetOK: false,
+				ID:          active.ID,
+				Name:        active.Name,
+				CountryCode: active.CountryCode,
+				CountryName: active.CountryName,
+				Reachable:   false,
+				InternetOK:  false,
 			}
 			for _, h := range exitsHealth {
 				if h.ID == active.ID {
