@@ -554,3 +554,89 @@ func TestReplacementFailedSSHPreparationReservationCanBeReclaimed(t *testing.T) 
 		t.Fatal(err)
 	}
 }
+
+func TestFailedExecutionScopeAuthenticatesDirectSSHPerHost(t *testing.T) {
+	for _, mode := range []string{"valid", "valid-prior", "legacy", "interface", "helper-path", "host", "helper-content"} {
+		t.Run(mode, func(t *testing.T) {
+			f := replacementFailedFixture(t)
+			files, _, _ := githubFixture(t)
+			release := retentionReleaseFixture(t, t.TempDir(), "v2.5.0", files)
+			f.plan.Automation.ReleaseDir = release
+			f.plan.Automation.Version = "v2.5.0"
+			f.plan.SSH.ManualUpdateDirectInterface = "eth0"
+			f.plan.SSH.ManualUpdateDirectSource = "192.0.2.100"
+			manifest, err := verifyAutomationRelease(release, "v2.5.0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = admitProductionDirectSSH(f.plan, manifest); err != nil {
+				t.Fatal(err)
+			}
+			requestPath := filepath.Join(f.fence.JobDirectory, "request.json")
+			var request map[string]any
+			raw, err := os.ReadFile(requestPath)
+			if err != nil || json.Unmarshal(raw, &request) != nil {
+				t.Fatal("read fixture request", err)
+			}
+			all := request["inventory"].(map[string]any)["all"].(map[string]any)
+			commonArgs := "-F /dev/null -o ControlMaster=no -o ControlPath=none -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + shellQuote(f.plan.Automation.KnownHostsFile)
+			all["vars"].(map[string]any)["ansible_ssh_common_args"] = commonArgs
+			for groupName, group := range all["children"].(map[string]any) {
+				for _, value := range group.(map[string]any)["hosts"].(map[string]any) {
+					host := value.(map[string]any)
+					address := host["ansible_host"].(string)
+					args := bootstrapDirectSSHArgs(f.plan, address, commonArgs)
+					if groupName == "bridge" {
+						switch mode {
+						case "interface":
+							args = strings.ReplaceAll(args, "eth0", "eth9")
+						case "helper-path":
+							args = strings.ReplaceAll(args, "ssh-direct-socket.py", "different-helper.py")
+						case "host":
+							args = bootstrapDirectSSHArgs(f.plan, f.plan.Database.PrimaryHost, commonArgs)
+						}
+					}
+					if mode != "legacy" {
+						host["ansible_ssh_common_args"] = args
+					}
+				}
+			}
+			f.fence.RequestSHA256 = digestSHA256(writeExecutionFixtureJSON(t, requestPath, request))
+			current := *f.plan
+			plans := []*installplan.InstallPlan{&current}
+			if mode == "valid-prior" {
+				current.SSH.ManualUpdateDirectInterface = "eth1"
+				plans = append(plans, f.plan)
+			}
+			if mode == "helper-content" {
+				helper := filepath.Join(release, "ssh-direct-socket.py")
+				if err := os.Chmod(helper, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(helper, []byte("modified"), 0400); err != nil {
+					t.Fatal(err)
+				}
+			}
+			scope, err := validateReplacementExecutionScope(f.fence, &current, plans)
+			if mode == "valid" || mode == "valid-prior" || mode == "legacy" {
+				if err != nil {
+					t.Fatal("authenticated exact transport rejected", err)
+				}
+				// The retirement proof must also notice a helper changed after
+				// admission, before it can permit destructive cleanup.
+				helper := filepath.Join(release, "ssh-direct-socket.py")
+				if err := os.Chmod(helper, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(helper, []byte("changed after admission"), 0400); err != nil {
+					t.Fatal(err)
+				}
+				if scope.unchanged() == nil {
+					t.Fatal("helper changed after admission was accepted")
+				}
+			} else if err == nil {
+				t.Fatal("modified direct transport accepted")
+			}
+		})
+	}
+}
