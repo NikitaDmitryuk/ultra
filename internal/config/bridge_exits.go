@@ -1,6 +1,10 @@
 package config
 
 import (
+	"encoding/hex"
+	"net"
+
+	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 )
 
@@ -64,6 +68,51 @@ func buildBridgeExitOutbounds(
 	return out
 }
 
+func buildGamingExitOutbounds(spec *Spec, exitNodes []exits.Node, users []auth.User) ([]any, map[string]string) {
+	needed := map[string]bool{}
+	for _, u := range users {
+		if u.RoutePurpose == auth.RouteGaming && u.EffectiveExitID != "" && u.EffectiveExitID != auth.BlockedExit {
+			needed[u.EffectiveExitID] = true
+		}
+	}
+	byID := map[string]exits.Node{}
+	for _, n := range exits.FilterEnabled(exitNodes) {
+		byID[n.ID] = n
+	}
+	out := make([]any, 0, len(needed))
+	tags := make(map[string]string, len(needed))
+	for id := range needed {
+		n, ok := byID[id]
+		if !ok || n.TunnelUUID == "" {
+			continue
+		}
+		tag := exits.GamingOutboundTag(id)
+		provision := spec.TunnelTLSProvision
+		serverName := spec.SplitHTTPTLS.ServerName
+		pin, pinErr := hex.DecodeString(normalizeCertSHA256(n.PinnedPeerCertSHA256))
+		if net.ParseIP(n.Address) != nil && pinErr == nil && len(pin) == 32 {
+			provision = TunnelTLSSelfSigned
+			serverName = ""
+		} else if serverName == "" {
+			serverName = n.Address
+		}
+		tls := map[string]any{"serverName": serverName, "alpn": []string{"h3"}, "fingerprint": "chrome"}
+		if provision == TunnelTLSSelfSigned {
+			applySelfSignedTunnelTLSClient(tls, provision, n.PinnedPeerCertSHA256)
+		}
+		out = append(out, map[string]any{
+			"tag": tag, "protocol": "hysteria",
+			"settings": map[string]any{"version": 2, "address": n.Address, "port": n.Port},
+			"streamSettings": map[string]any{
+				"network": "hysteria", "security": "tls", "tlsSettings": tls,
+				"hysteriaSettings": map[string]any{"version": 2, "auth": n.TunnelUUID},
+			},
+		})
+		tags[id] = tag
+	}
+	return out, tags
+}
+
 func bridgeExitVLESSOutbound(
 	tag, address string,
 	port int,
@@ -75,18 +124,10 @@ func bridgeExitVLESSOutbound(
 		"tag":      tag,
 		"protocol": "vless",
 		"settings": map[string]any{
-			"vnext": []any{
-				map[string]any{
-					"address": address,
-					"port":    port,
-					"users": []any{
-						map[string]any{
-							"id":         tunnelUUID,
-							"encryption": w.VLESSEncryption,
-						},
-					},
-				},
-			},
+			"address":    address,
+			"port":       port,
+			"id":         tunnelUUID,
+			"encryption": w.VLESSEncryption,
 		},
 		"streamSettings": outStream,
 	}

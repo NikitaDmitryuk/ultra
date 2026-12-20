@@ -93,6 +93,15 @@ func (s *Spec) validatePrimaryIngress() error {
 		if err := check(p.BackendPort); err != nil {
 			return err
 		}
+		if p.BackendPort > 65533 {
+			return fmt.Errorf("primary ingress internal port is out of range")
+		}
+		if err := check(p.BackendPort + 1); err != nil {
+			return err
+		}
+		if err := check(p.BackendPort + 2); err != nil {
+			return err
+		}
 	}
 	if s.GatewayVLESSPort > 0 {
 		return check(s.GatewayVLESSPort)

@@ -11,6 +11,7 @@ const LegacySocksUserUUID = "_legacy_socks"
 
 // User is a single client identity.
 type RouteCredential struct {
+	Purpose    string
 	UUID       string
 	LocationID string
 	Name       string
@@ -18,7 +19,13 @@ type RouteCredential struct {
 	Published  bool
 }
 
+const (
+	RouteOrdinary = "ordinary"
+	RouteGaming   = "gaming"
+)
+
 type User struct {
+	RoutePurpose   string   `json:"-"`
 	ServiceTargets []string `json:"-"`
 	// AccountID is the stable accounting owner; credentials may rotate independently.
 	AccountID            string            `json:"-"`
@@ -65,10 +72,15 @@ var ErrInvalidUserKind = errors.New("auth: invalid user kind")
 func ExpandRoutes(users []User) []User {
 	out := make([]User, 0, len(users))
 	for _, u := range users {
+		u.RoutePurpose = RouteOrdinary
 		out = append(out, u)
 		for _, route := range u.Routes {
 			alias := u
 			alias.UUID = route.UUID
+			alias.RoutePurpose = route.Purpose
+			if alias.RoutePurpose == "" {
+				alias.RoutePurpose = RouteOrdinary
+			}
 			alias.Routes = nil
 			alias.PreferredExitID = route.ExitID
 			alias.FixedExit = true

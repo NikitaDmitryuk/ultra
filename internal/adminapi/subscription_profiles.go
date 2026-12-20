@@ -17,6 +17,7 @@ const (
 	automaticProfileName        = "🌐 Автоматически"
 	automaticProfileDescription = "Автовыбор доступного выхода"
 	countryProfileDescription   = "Приоритет страны с резервом"
+	gamingProfileDescription    = "Игровой маршрут"
 )
 
 // Subscription choices are intentionally smaller than the compatible /client export.
@@ -34,7 +35,11 @@ func subscriptionURIs(
 		if err != nil {
 			return err
 		}
-		uri, err := url.Parse(exp.VLESSURI)
+		rawURI := exp.VLESSURI
+		if exp.HysteriaURI != "" {
+			rawURI = exp.HysteriaURI
+		}
+		uri, err := url.Parse(rawURI)
 		if err != nil {
 			return err
 		}
@@ -90,15 +95,44 @@ func eachSubscriptionProfile(
 			continue
 		}
 		for _, route := range user.Routes {
-			if !route.Published || route.ExitID == nil || *route.ExitID != n.ID {
+			if !route.Published || route.Purpose == auth.RouteGaming || route.ExitID == nil || *route.ExitID != n.ID {
 				continue
 			}
 			alias := user
 			alias.UUID = route.UUID
+			alias.RoutePurpose = route.Purpose
 			if err := add(alias, subscriptionCountryProfileName(n), countryProfileDescription); err != nil {
 				return err
 			}
 			seen[code] = true
+			break
+		}
+	}
+	for _, route := range user.Routes {
+		if !route.Published || route.Purpose != auth.RouteGaming || route.ExitID == nil {
+			continue
+		}
+		for _, n := range nodes {
+			if !n.Enabled || n.ID != *route.ExitID {
+				continue
+			}
+			alias := user
+			alias.UUID = route.UUID
+			alias.RoutePurpose = auth.RouteGaming
+			country := subscriptionCountryName(n)
+			if country == "" {
+				country = strings.TrimSpace(n.CountryCode)
+				if country == "" {
+					country = "Unknown"
+				}
+			}
+			gameName := "🎮 Gaming · " + country
+			if flag := countryFlag(n.CountryCode); flag != "" {
+				gameName = flag + " " + gameName
+			}
+			if err := add(alias, gameName, gamingProfileDescription); err != nil {
+				return err
+			}
 			break
 		}
 	}

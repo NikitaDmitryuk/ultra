@@ -66,12 +66,14 @@ func buildXHTTPTLSExport(s *Spec, u auth.User, host string, t *PublicXHTTPTLSSpe
 	child.PublicXHTTPTLS = t
 	s = &child
 	w := fixedXrayProfile()
+	settings := map[string]any{"address": host, "port": t.Port}
+	for key, value := range vlessUserFieldsNoFlow(s, u.UUID) {
+		settings[key] = value
+	}
 	outbound := map[string]any{
-		"tag":      w.ClientOutboundTag,
-		"protocol": "vless",
-		"settings": map[string]any{
-			"vnext": []any{map[string]any{"address": host, "port": t.Port, "users": []any{vlessUserFieldsNoFlow(s, u.UUID)}}},
-		},
+		"tag":            w.ClientOutboundTag,
+		"protocol":       "vless",
+		"settings":       settings,
 		"streamSettings": publicTLSStream(s, false),
 	}
 	extra, _ := json.Marshal(publicTLSSettings(s.PublicXHTTPTLS, false))

@@ -33,6 +33,13 @@ func TestAccountingSchemaMigrationCompatibility(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			d := openTestDB(t)
 			ctx := context.Background()
+			id := uuid.NewString()
+			if _, err := d.Pool.Exec(ctx, `INSERT INTO users(uuid,name) VALUES($1,'migration-fixture')`, id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.Pool.Exec(ctx, `INSERT INTO daily_route_traffic(user_uuid,day,exit_tag,uplink_bytes,downlink_bytes) VALUES($1,CURRENT_DATE,'to-exit-history',123,456)`, id); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := d.Pool.Exec(ctx, `DROP TABLE service_access; DELETE FROM schema_migrations WHERE version=24`); err != nil {
 				t.Fatal(err)
 			}
@@ -61,13 +68,6 @@ func TestAccountingSchemaMigrationCompatibility(t *testing.T) {
 				if err := d.ValidateAccountingSchema(ctx); !errors.Is(err, ErrAccountingSchema) {
 					t.Fatalf("guard accepted incompatible extension: %v", err)
 				}
-			}
-			id := uuid.NewString()
-			if _, err := d.Pool.Exec(ctx, `INSERT INTO users(uuid,name) VALUES($1,'migration-fixture')`, id); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := d.Pool.Exec(ctx, `INSERT INTO daily_route_traffic(user_uuid,day,exit_tag,uplink_bytes,downlink_bytes) VALUES($1,CURRENT_DATE,'to-exit-history',123,456)`, id); err != nil {
-				t.Fatal(err)
 			}
 			if kind == "ours22" {
 				if _, err := d.Pool.Exec(ctx, `INSERT INTO account_exit_usage(account_id,exit_id,period,charged_bytes) SELECT account_id,'history','2026-10',512 FROM users WHERE uuid=$1`, id); err != nil {
@@ -117,7 +117,7 @@ func TestAccountingSchemaMigrationCompatibility(t *testing.T) {
 				t.Fatalf("repeat migration: %v", err)
 			}
 			var maximum int
-			if err = d.Pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&maximum); err != nil || maximum != 28 {
+			if err = d.Pool.QueryRow(ctx, `SELECT max(version) FROM schema_migrations`).Scan(&maximum); err != nil || maximum != 29 {
 				t.Fatalf("migration version %d %v", maximum, err)
 			}
 		})

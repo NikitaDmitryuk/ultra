@@ -128,6 +128,11 @@ class Host:
 
 
 class FenceTests(unittest.TestCase):
+    def test_deploy_hook_reloads_nginx_before_relay_restart(self):
+        hook = TEMPLATE.read_text()
+        self.assertLess(hook.index('nginx -t'), hook.index('systemctl reload nginx.service'))
+        self.assertLess(hook.index('systemctl reload nginx.service'), hook.index('systemctl restart ultra-relay.service'))
+
     @unittest.skipUnless(shutil.which('openssl'), 'openssl unavailable')
     def test_real_crypto_validation_uses_private_copies_and_public_ca_hostname(self):
         with tempfile.TemporaryDirectory() as tmp:

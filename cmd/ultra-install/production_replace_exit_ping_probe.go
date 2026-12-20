@@ -165,13 +165,10 @@ func probeReplacementPing(ctx context.Context, spec *config.Spec, node replaceme
 				map[string]any{
 					"protocol": "vless",
 					"settings": map[string]any{
-						"vnext": []any{
-							map[string]any{
-								"address": "127.0.0.1",
-								"port":    port,
-								"users":   []any{map[string]any{"id": user.UUID, "encryption": "none"}},
-							},
-						},
+						"address":    "127.0.0.1",
+						"port":       port,
+						"id":         user.UUID,
+						"encryption": "none",
 					},
 					"streamSettings": map[string]any{"network": "tcp", "security": "none"},
 				},

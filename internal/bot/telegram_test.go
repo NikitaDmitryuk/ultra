@@ -54,7 +54,7 @@ func TestTelegramLegacySendsUseJSONAndContext(t *testing.T) {
 	type marker struct{}
 	ctx = context.WithValue(ctx, marker{}, "caller")
 	var messages []telegramSendMessage
-	b := &Bot{botToken: "synthetic", miniAppURL: "https://example.com/app", adminRepo: &fakeAdminLister{}, log: slog.Default()}
+	b := &Bot{botToken: "synthetic", miniAppURL: "https://example.com", adminRepo: &fakeAdminLister{}, log: slog.Default()}
 	b.api = &http.Client{Transport: reliabilityRoundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.Method != "POST" || r.URL.Path != "/botsynthetic/sendMessage" || r.Header.Get("Content-Type") != "application/json" {
 			t.Fatal("wrong send method")
@@ -85,10 +85,10 @@ func TestTelegramLegacySendsUseJSONAndContext(t *testing.T) {
 	if messages[0].Text != "hello" || messages[0].ParseMode != "" || messages[0].ReplyMarkup != nil {
 		t.Fatal("plain reply changed")
 	}
-	for i, suffix := range []string{"", "/member"} {
+	for i, suffix := range []string{"/app", "/member"} {
 		markup := messages[i+1].ReplyMarkup.(map[string]any)
 		button := markup["inline_keyboard"].([]any)[0].([]any)[0].(map[string]any)
-		if button["web_app"].(map[string]any)["url"] != "https://example.com/app"+suffix {
+		if button["web_app"].(map[string]any)["url"] != "https://example.com"+suffix {
 			t.Fatal("WebApp destination changed")
 		}
 	}

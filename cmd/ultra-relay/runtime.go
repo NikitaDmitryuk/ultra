@@ -113,6 +113,13 @@ type runtimeRunner interface {
 	Close() error
 }
 
+func reportListenerFailure(ch chan<- error, err error) {
+	select {
+	case ch <- err:
+	default:
+	}
+}
+
 type bridgeRuntime struct {
 	mu              sync.RWMutex
 	applyMu         sync.Mutex // local work only; never held across PostgreSQL/network calls
@@ -136,6 +143,7 @@ type bridgeRuntime struct {
 	spec            *config.Spec
 	logLevel        string
 	selector        *exits.Selector
+	admission       *proxy.XHTTPAdmission
 	applications    *auth.RouteApplications
 	collector       *stats.Collector
 	log             *slog.Logger
@@ -237,6 +245,9 @@ func (r *bridgeRuntime) applyLocked(reason string, force bool) (err error) {
 	r.mu.RUnlock()
 	if fault || confirmed.IsZero() || !r.now().Before(confirmed.Add(runtimeLease)) || confirmed.After(r.now().Add(time.Minute)) {
 		_ = r.runner.Close()
+		if r.admission != nil {
+			r.admission.ReplaceCredentials(nil)
+		}
 		r.mu.Lock()
 		r.appliedRevision = 0
 		r.mu.Unlock()
@@ -303,6 +314,15 @@ func (r *bridgeRuntime) applyLocked(reason string, force bool) (err error) {
 	r.lastApplied = users
 	r.lastNodes = nodes
 	r.lastActive = active
+	if r.admission != nil {
+		credentials := make([]string, 0, len(users))
+		for _, user := range users {
+			if user.RoutePurpose != auth.RouteGaming && (user.Kind == "" || user.Kind == "vless") {
+				credentials = append(credentials, user.UUID)
+			}
+		}
+		r.admission.ReplaceCredentials(credentials)
+	}
 	r.mu.Lock()
 	r.appliedRevision = r.revision
 	r.mu.Unlock()
@@ -654,6 +674,56 @@ func runBridge(
 		applications: &auth.RouteApplications{},
 		cacheOnly:    opts.CacheOnly,
 	}
+	child, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	listenerFailure := make(chan error, 1)
+	var landingServer *http.Server
+	var admissionServer *http.Server
+	defer func() {
+		cancel()
+		if landingServer != nil {
+			_ = landingServer.Close()
+		}
+		if admissionServer != nil {
+			_ = admissionServer.Close()
+		}
+		wg.Wait()
+	}()
+	if spec.PrimaryXHTTPIsPublished() {
+		var landingListener net.Listener
+		landingServer, landingListener, err = makeLandingServer(spec.PrimaryXHTTP.BackendPort + 2)
+		if err != nil {
+			cancel()
+			return errors.New("landing listener unavailable")
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := landingServer.Serve(landingListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("landing listener failed", "code", "landing_listener_failed")
+				reportListenerFailure(listenerFailure, errors.New("landing listener failed"))
+				cancel()
+			}
+		}()
+		closeServerWhenDone(child, landingServer)
+	}
+	admission, admissionServer, admissionListener, admissionErr := makeXHTTPAdmission(spec)
+	if admissionErr != nil {
+		return errors.New("XHTTP admission listener unavailable")
+	}
+	r.admission = admission
+	if admissionServer != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := admissionServer.Serve(admissionListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("XHTTP admission listener failed", "code", "xhttp_admission_listener_failed")
+				reportListenerFailure(listenerFailure, errors.New("XHTTP admission listener failed"))
+				cancel()
+			}
+		}()
+		closeServerWhenDone(child, admissionServer)
+	}
 	r.selector = exits.NewSelector(func(c context.Context, n exits.Node) exits.Health {
 		return runner.ProbeExit(c, n, spec.HealthTargets())
 	})
@@ -679,10 +749,6 @@ func runBridge(
 	r.collector = stats.NewDurable(runner, nil, r, state, log)
 	r.collector.Start()
 	defer r.collector.Close()
-	child, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var wg sync.WaitGroup
-	listenerFailure := make(chan error, 1)
 	handler := &runtimeHTTP{token: sha256.Sum256([]byte(token)), runtime: r}
 	if token != "" {
 		host, _, e := net.SplitHostPort(spec.AdminListen)
@@ -759,6 +825,13 @@ func runBridge(
 	default:
 	}
 	return nil
+}
+
+func closeServerWhenDone(ctx context.Context, server *http.Server) {
+	go func() {
+		<-ctx.Done()
+		_ = server.Close()
+	}()
 }
 
 // Never replace an unreadable accounting DB with an empty one: doing so would

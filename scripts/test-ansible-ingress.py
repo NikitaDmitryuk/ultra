@@ -35,6 +35,7 @@ plan_argument = captured_spec['plan']
 assert plan_argument.get('no_log') is not True
 def serialized_profile(argument, input_plan):
     original_stdin = sys.stdin
+    received_profile = {}
     sys.stdin = io.TextIOWrapper(io.BytesIO(json.dumps(
         {'ANSIBLE_MODULE_ARGS': {'plan': input_plan}}).encode()))
     output = io.StringIO()
@@ -42,20 +43,20 @@ def serialized_profile(argument, input_plan):
         with redirect_stdout(output):
             module = state.AnsibleModule({'plan': argument})
             try:
-                module.exit_json(profile=module.params['plan'])
+                received_profile['value'] = module.params['plan']
+                module.exit_json(profile=received_profile['value'])
             except SystemExit:
                 pass
     finally:
         sys.stdin = original_stdin
-    return json.loads(output.getvalue())
+    return json.loads(output.getvalue()), received_profile['value']
 
 # Module JSON carries the downstream profile plus secret-tracker metadata;
 # Ansible's task-level no_log guard controls whether the executor displays it.
 secret = 'synthetic-ingress-secret-7d9c'
 nested_plan = {'server_name': plan['domain'], 'credential': secret}
-masked_result = serialized_profile({**plan_argument, 'no_log': True}, nested_plan)
-assert masked_result['profile']['server_name'] == nested_plan['server_name']
-assert masked_result['profile']['credential'] == nested_plan['credential']
+masked_result, received_profile = serialized_profile({**plan_argument, 'no_log': True}, nested_plan)
+assert received_profile == nested_plan
 assert {plan['domain'], secret} <= set(masked_result['_ansible_new_secrets'])
 main_tasks = yaml.safe_load((source.parents[1] / 'roles/ingress/tasks/main.yml').read_text())
 def flatten_tasks(tasks):
@@ -64,6 +65,41 @@ def flatten_tasks(tasks):
         for section in ('block', 'rescue', 'always'):
             yield from flatten_tasks(task.get(section, []))
 all_tasks = list(flatten_tasks(main_tasks))
+landing_task = next(task for task in all_tasks if task.get('name') == 'Install private developer workspace landing page')
+assert landing_task['ansible.builtin.copy']['dest'] == '/var/www/ultra-site/index.html'
+assert "../../files/landing.html" in landing_task['ansible.builtin.copy']['content']
+landing_path = source.parents[1] / 'files/landing.html'
+assert landing_path.read_bytes() == (source.parents[3] / 'internal/config/landing.html').read_bytes()
+bundle_builder = (source.parents[3] / 'scripts/build-ansible-bundle.py').read_text()
+assert "'module_utils', 'files'" in bundle_builder
+landing_page = landing_path.read_text()
+assert '<title>Workbench — Private developer workspace</title>' in landing_page
+assert 'Access is restricted' in landing_page
+assert '<form' not in landing_page.lower() and '<input' not in landing_page.lower()
+assert '<script' not in landing_page.lower() and 'fetch(' not in landing_page.lower()
+exit_front = (source.parents[1] / 'roles/relay/templates/exit-front-door.conf.j2').read_text()
+assert 'listen {{ ultra_spec.vless_port | int }} ssl http2;' in exit_front
+assert 'grpc_pass grpc://127.0.0.1:{{ (ultra_spec.vless_port | int) + 3 }};' in exit_front
+assert 'proxy_pass http://127.0.0.1:{{ (ultra_spec.vless_port | int) + 2 }};' in exit_front
+assert 'error_page 400 404 405 =200 /index.html;' in exit_front
+subscription_front = (source.parents[1] / 'roles/ingress/templates/subscription.conf.j2').read_text()
+assert 'proxy_pass https://127.0.0.1:{{ ultra_bot_port }};' in subscription_front
+assert 'location / {' in subscription_front
+relay_tasks = yaml.safe_load((source.parents[1] / 'roles/relay/tasks/main.yml').read_text())
+exit_install = next(task for task in relay_tasks if task.get('name') == 'Install and configure the Exit Nginx front door')
+assert exit_install['when'] == "ultra_spec.role == 'exit'"
+bridge_gaming_certificate = next(task for task in relay_tasks if task.get('name') ==
+                                 'Copy the public ingress certificate for bridge Gaming Hysteria')
+assert "ultra_spec.primary_xhttp.published | default(true) | bool" in bridge_gaming_certificate['when']
+assert "relay_bridge_ingress_fullchain.stat.exists | default(false)" in bridge_gaming_certificate['when']
+assert "relay_bridge_ingress_privkey.stat.exists | default(false)" in bridge_gaming_certificate['when']
+bridge_receipt = next(task for task in all_tasks if task.get('name') == 'Append the checked Admission ingress contract receipt')
+assert "ingress-contract.json" in bridge_receipt['ansible.builtin.set_fact']['ingress_owned_files']
+assert "config_sha256" in bridge_receipt['ansible.builtin.set_fact']['ingress_owned_files']
+assert "ingress_action in ['activate', 'cutover']" in str(bridge_receipt['when'])
+ensure_relay = next(i for i, task in enumerate(relay_tasks) if task.get('name') == 'Ensure the relay is enabled and running')
+ensure_exit_nginx = next(i for i, task in enumerate(relay_tasks) if task.get('name') == 'Ensure Nginx is enabled and running after the relay')
+assert ensure_relay < ensure_exit_nginx
 for task_name in ('Prepare durable specification transition before infrastructure changes',
                   'Commit checked relay specification', 'Restore relay specification before image'):
     task = next(task for task in all_tasks if task.get('name') == task_name)
@@ -252,9 +288,12 @@ with tempfile.TemporaryDirectory() as temporary:
         # necessarily loaded the new certificate. Activation must wait for the
         # authenticated target, just as adoption does, before rolling back.
         main_tasks = yaml.safe_load((role / 'tasks/main.yml').read_text())
-        transaction = next(task for task in main_tasks if task['name'] ==
-                           'Apply validated ingress transaction')['block']
+        apply_transaction = next(task for task in main_tasks if task['name'] ==
+                                 'Apply validated ingress transaction')
+        transaction = apply_transaction['block']
         install_owned = next(task for task in transaction if task['name'] == 'Install owned ingress configuration')
+        gaming_cert_index = next(index for index, task in enumerate(transaction)
+                                 if task.get('name') == 'Install current bridge Gaming certificate before relay activation')
         commit_spec = next(task for task in transaction if task['name'] == 'Commit checked relay specification')
         assert 'notify' not in install_owned and 'notify' not in commit_spec
         relay_restart = next(index for index, task in enumerate(transaction)
@@ -268,6 +307,20 @@ with tempfile.TemporaryDirectory() as temporary:
         activation_tls = next(task for task in transaction if task['name'] ==
                               'Verify primary HTTPS handshake with authenticated SNI')
         tls_index = transaction.index(activation_tls)
+        assert transaction.index(install_owned) < gaming_cert_index < transaction.index(commit_spec) < relay_restart
+        assert transaction[gaming_cert_index]['loop'] == [
+            {'src': 'fullchain.pem', 'dest': 'fullchain.pem'},
+            {'src': 'privkey.pem', 'dest': 'privkey.pem'}]
+        assert "ingress_action in ['activate', 'cutover', 'rollback']" in str(
+            transaction[gaming_cert_index]['when'])
+        rescue = apply_transaction['rescue']
+        restore_spec_index = next(index for index, task in enumerate(rescue)
+                                  if task.get('name') == 'Restore relay specification before image')
+        restore_cert_index = next(index for index, task in enumerate(rescue)
+                                  if task.get('name') == 'Restore bridge Gaming certificate matching the restored specification')
+        restore_relay_index = next(index for index, task in enumerate(rescue)
+                                   if task.get('name') == 'Restore working relay')
+        assert restore_spec_index < restore_cert_index < restore_relay_index
         assert relay_restart < relay_readiness < transaction.index(bot_restart) < nginx_reload < tls_index
         assert transaction[relay_restart]['ansible.builtin.systemd_service'] == {
             'name': 'ultra-relay.service', 'state': 'restarted'}

@@ -76,6 +76,7 @@ result=job/'result.json';result.write_text(json.dumps({'verified':True}));result
 				SSH:        installplan.SSHConfig{Identity: filepath.Join(root, "identity")},
 				Bot:        installplan.BotConfig{Enabled: true},
 			}
+			p.Automation.KnownHostsFile = pins
 			if _, _, err = inspectBootstrap(ctx, p, filepath.Join(directory, "post-gate"), python, stub, root); err != nil {
 				t.Fatal(err)
 			}

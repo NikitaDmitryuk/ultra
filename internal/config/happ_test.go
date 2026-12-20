@@ -42,8 +42,8 @@ func TestHappProfilePublicBridges(t *testing.T) {
 		if out["tag"] != "bridge-"+b.ID {
 			t.Fatal("unstable bridge tag")
 		}
-		server := out["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)
-		if server["address"] != b.Host || server["port"] != b.Port || server["users"].([]any)[0].(map[string]any)["id"] != u.UUID {
+		server := out["settings"].(map[string]any)
+		if server["address"] != b.Host || server["port"] != b.Port || server["id"] != u.UUID {
 			t.Fatal("wrong endpoint or credential")
 		}
 	}
@@ -114,8 +114,8 @@ func TestHappTLSOnlyEndpoints(t *testing.T) {
 		if stream["security"] != "tls" {
 			t.Fatal("wrong transport", stream)
 		}
-		next := endpoint["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)
-		if next["users"].([]any)[0].(map[string]any)["id"] != user.UUID {
+		settings := endpoint["settings"].(map[string]any)
+		if settings["id"] != user.UUID {
 			t.Fatal("credentials changed between transports")
 		}
 	}
@@ -161,7 +161,7 @@ func TestHappFaultPreviewPreservesBalancerAndIsolation(t *testing.T) {
 		}
 		out := p["outbounds"].([]any)
 		for j := 0; j < 2; j++ {
-			address := out[j+1].(map[string]any)["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)["address"].(string)
+			address := out[j+1].(map[string]any)["settings"].(map[string]any)["address"].(string)
 			down := (j == 0 && (i == 1 || i == 3)) || (j == 1 && (i == 2 || i == 3))
 			if strings.HasSuffix(address, ".invalid") != down {
 				t.Fatal("wrong fault injection", i, j, address)

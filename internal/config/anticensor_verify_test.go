@@ -8,6 +8,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
+	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 )
 
 func bridgeSpecForAntiCensorTest() *Spec {
@@ -181,12 +182,18 @@ func TestWARPExitConfig(t *testing.T) {
 		t.Errorf("exit direct outbound protocol = %v, want socks (WARP)", direct["protocol"])
 	}
 	settings := direct["settings"].(map[string]any)
-	servers := settings["servers"].([]any)
-	srv := servers[0].(map[string]any)
-	if srv["address"] != "127.0.0.1" || srv["port"].(float64) != 40000 {
-		t.Errorf("WARP socks server = %v:%v, want 127.0.0.1:40000", srv["address"], srv["port"])
+	if settings["address"] != "127.0.0.1" || settings["port"].(float64) != 40000 {
+		t.Errorf("WARP socks server = %v:%v, want 127.0.0.1:40000", settings["address"], settings["port"])
 	}
-	t.Log("WARP outbound correct:", direct["protocol"], srv["address"], srv["port"])
+	validationJSON, err := json.Marshal(map[string]any{"outbounds": []any{direct}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runner proxy.Runner
+	if err := runner.ValidateJSON(validationJSON); err != nil {
+		t.Fatalf("ValidateJSON rejected generated WARP exit config: %v", err)
+	}
+	t.Log("WARP outbound correct:", direct["protocol"], settings["address"], settings["port"])
 }
 
 func TestPaddingFixedToCompatibilityDefault(t *testing.T) {

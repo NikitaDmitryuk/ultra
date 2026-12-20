@@ -6,6 +6,7 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
+	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 )
 
 func TestBuildBridgeDevJSON(t *testing.T) {
@@ -32,6 +33,10 @@ func TestBuildBridgeDevJSON(t *testing.T) {
 	}
 	if root["inbounds"] == nil || root["outbounds"] == nil {
 		t.Fatal(root)
+	}
+	var runner proxy.Runner
+	if err := runner.ValidateJSON(b); err != nil {
+		t.Fatalf("ValidateJSON rejected generated bridge config: %v", err)
 	}
 }
 
@@ -71,7 +76,7 @@ func TestBuildClientExportDev(t *testing.T) {
 	spec := &Spec{
 		Role:       RoleBridge,
 		VLESSPort:  443,
-		PublicHost: "edge.example.com",
+		PublicHost: "127.0.0.1",
 		DevMode:    true,
 	}
 	exp, err := BuildClientExport(spec, auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", Name: "x"})
@@ -80,6 +85,14 @@ func TestBuildClientExportDev(t *testing.T) {
 	}
 	if exp.VLESSURI == "" || exp.XRayOutboundJSON == nil {
 		t.Fatal(exp)
+	}
+	data, err := json.Marshal(map[string]any{"outbounds": []any{exp.XRayOutboundJSON}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runner proxy.Runner
+	if err := runner.ValidateJSON(data); err != nil {
+		t.Fatalf("ValidateJSON rejected generated dev client outbound: %v", err)
 	}
 }
 

@@ -111,7 +111,7 @@ func primaryInteractiveFixture(t *testing.T, nginx bool) {
 			"",
 			http.StatusOK,
 		)
-		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodGet, "/missing-page", "", http.StatusNotFound)
+		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodGet, "/missing-page", "", http.StatusOK)
 		assertNginxWebsiteResponse(
 			t,
 			spec.PrimaryXHTTP.Port,
@@ -236,6 +236,17 @@ func nginxInteractiveFrontend(t *testing.T, primary *PrimaryXHTTPIngress, cert, 
 		t.Fatal("official Nginx image required")
 	}
 	fixture := t.TempDir()
+	siteListener, e := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", primary.BackendPort+2))
+	if e != nil {
+		t.Fatal(e)
+	}
+	siteServer := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Server", "nginx")
+		_, _ = io.WriteString(w, LandingHTML())
+	})}
+	go func() { _ = siteServer.Serve(siteListener) }()
+	t.Cleanup(func() { _ = siteServer.Close() })
 	if e := os.Mkdir(filepath.Join(fixture, "site"), 0700); e != nil {
 		t.Fatal(e)
 	}
@@ -257,7 +268,7 @@ func nginxInteractiveFrontend(t *testing.T, primary *PrimaryXHTTPIngress, cert, 
 		t.Fatal(e)
 	}
 	data = []byte(
-		strings.NewReplacer("{{ ultra_ingress.domain }}", "example.com", "{{ ultra_ingress.path }}", "/interactive", "{{ ultra_ingress.backend_port }}", fmt.Sprint(primary.BackendPort), "{{ ingress_public_port }}", fmt.Sprint(primary.Port), "/var/www/ultra-site", "/fixtures/site").
+		strings.NewReplacer("{{ ultra_ingress.domain }}", "example.com", "{{ ultra_ingress.path }}", "/interactive", "{{ ultra_ingress.backend_port }}", fmt.Sprint(primary.BackendPort), "{{ (ultra_ingress.backend_port | int) + 1 }}", fmt.Sprint(primary.BackendPort), "{{ (ultra_ingress.backend_port | int) + 2 }}", fmt.Sprint(primary.BackendPort+2), "{{ ingress_public_port }}", fmt.Sprint(primary.Port), "/var/www/ultra-site", "/fixtures/site").
 			Replace(string(data)),
 	)
 	conf := string(data)
@@ -335,7 +346,7 @@ func assertNginxWebsiteResponse(t *testing.T, port int, method, path, body strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != wantStatus || (method != http.MethodHead && !strings.Contains(string(responseBody), "Service available.")) ||
+	if response.StatusCode != wantStatus || (method != http.MethodHead && !strings.Contains(string(responseBody), "Access is restricted")) ||
 		!strings.Contains(response.Header.Get("Content-Type"), "text/html") {
 		t.Fatalf("Nginx probe %s %s: status=%d headers=%v body=%q",
 			method, path, response.StatusCode, response.Header, responseBody)

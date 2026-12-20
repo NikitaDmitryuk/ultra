@@ -125,7 +125,7 @@ func TestRunnerRestoresAfterListenerFailure(t *testing.T) {
 
 func TestRunnerEquivalentXHTTPHeaders(t *testing.T) {
 	data := []byte(
-		`{"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":1,"users":[{"id":"2784871e-d8a9-4e1f-b831-3d86aa8653ee","encryption":"none"}]}]},"streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{"path":"/test","headers":{"User-Agent":"test","Accept":"text/plain","X-Test":"test","Origin":"https://example.com"}}}}]}`,
+		`{"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"127.0.0.1","port":1,"id":"2784871e-d8a9-4e1f-b831-3d86aa8653ee","encryption":"none"},"streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{"path":"/test","headers":{"User-Agent":"test","Accept":"text/plain","X-Test":"test","Origin":"https://example.com"}}}}]}`,
 	)
 	var r Runner
 	if err := r.StartJSON(data); err != nil {

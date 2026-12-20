@@ -659,7 +659,7 @@ const phases = {
   cancel_cleanup: "Очистка ресурсов после отмены",
 };
 function operationCardHTML(o, capacity) {
-  return `<div class="card" data-op-card="${esc(o.id)}"><div class="row"><h2>${esc(o.offer.region.city)}</h2><span class="badge ${o.state === "ready" ? "good" : o.state === "failed" || o.state === "unknown" ? "bad" : "wait"}" data-op-status>${esc(serverStateLabel(o, capacity))}</span></div><p>${esc(o.offer.plan.id)} · $${o.offer.price.monthly_cost}/месяц</p><div data-op-details>${cloudOperationDetailsHTML(o)}</div><button class="btn secondary" data-events="${esc(o.id)}">Журнал операции</button></div>`;
+  return `<div class="card" data-op-card="${esc(o.id)}"><div class="row"><h2>${esc(o.offer.region.city)}</h2><span class="badge ${o.state === "ready" ? "good" : o.state === "failed" || o.state === "unknown" ? "bad" : "wait"}" data-op-status>${esc(serverStateLabel(o, capacity))}</span></div><p>${esc(o.offer.plan.id)} · $${o.offer.price.monthly_cost}/месяц</p>${o.offer.gaming_enabled ? '<p class="muted">🎮 Игровой профиль включён</p>' : ""}<div data-op-details>${cloudOperationDetailsHTML(o)}</div><button class="btn secondary" data-events="${esc(o.id)}">Журнал операции</button></div>`;
 }
 function cloudOperationsHTML(ops, unavailable, capacity) {
   return `${unavailable ? '<div class="card" data-cloud-unavailable><h2>Vultr пока не настроен</h2><p>Для автоматизации нужны серверный API-ключ, SSH-ключ и настройки исполнителя.</p></div>' : '<button class="btn" id="create-server">Создать exit</button>'}${ops
@@ -792,20 +792,22 @@ async function service(preserveOperations = false) {
       refreshOperationCards(version);
     }, 5000);
 }
-async function serverOffer(replace) {
+async function serverOffer(replace, gamingEnabled = false) {
   const c = await api("/api/cloud/catalog");
+  const gamingReady = c.gaming_ready === true;
   modal(
-    `<h2>${replace ? "Сменить регион" : "Новый exit Vultr"}</h2><label for="region">Регион</label><select id="region">${c.regions.map((r) => `<option value="${esc(r.id)}" ${r.id === "fra" ? "selected" : ""}>${esc(r.city)} · ${esc(r.country)}</option>`).join("")}</select><p>Тариф: 1 vCPU, 1 ГБ RAM, 25 ГБ SSD. Наличие и региональную цену проверим перед подтверждением.</p><button class="btn" id="quote">Проверить цену</button>`,
+    `<h2>${replace ? "Сменить регион" : "Новый exit Vultr"}</h2><label for="region">Регион</label><select id="region">${c.regions.map((r) => `<option value="${esc(r.id)}" ${r.id === "fra" ? "selected" : ""}>${esc(r.city)} · ${esc(r.country)}</option>`).join("")}</select><label class="check-row"><input id="gaming-enabled" type="checkbox" ${gamingEnabled ? "checked" : ""} ${gamingReady ? "" : "disabled"}>🎮 Поддерживать игровой профиль</label><p class="muted">${gamingReady ? "Обычный профиль будет включён в любом случае. Игровой профиль использует Hysteria 2." : "Gaming пока недоступен: серверная поддержка маршрута ещё не готова."}</p><p>Тариф: 1 vCPU, 1 ГБ RAM, 25 ГБ SSD. Наличие и региональную цену проверим перед подтверждением.</p><button class="btn" id="quote">Проверить цену</button>`,
   );
   button("quote", async () => {
     const offer = await api("/api/cloud/offers", "POST", {
       region: document.querySelector("#region").value,
       plan: "vc2-1c-1gb",
       replace_id: replace,
+      gaming_enabled: document.querySelector("#gaming-enabled").checked,
     });
     dialog.close();
     modal(
-      `<h2>Подтвердите покупку</h2><p>${esc(offer.region.city)} · ${esc(offer.plan.id)}</p><p><strong>$${offer.price.monthly_cost}/месяц · $${offer.price.hourly_cost}/час</strong></p><p>Трафик тарифа: ${offer.plan.bandwidth} ГБ. Квота начисляется по правилам Vultr; налоги и перерасход оплачиваются отдельно.</p><p class="muted">Предложение действует 5 минут. ${replace ? "Новый сервер занимает дополнительный слот; старый удалим только после проверки и переключения." : ""}</p><button class="btn" id="buy">Подтвердить создание платного VPS</button>`,
+      `<h2>Подтвердите покупку</h2><p>${esc(offer.region.city)} · ${esc(offer.plan.id)}</p><p>${offer.gaming_enabled ? "🎮 Игровой профиль будет включён после проверки узла" : "Обычный профиль"}</p><p><strong>$${offer.price.monthly_cost}/месяц · $${offer.price.hourly_cost}/час</strong></p><p>Трафик тарифа: ${offer.plan.bandwidth} ГБ. Квота начисляется по правилам Vultr; налоги и перерасход оплачиваются отдельно.</p><p class="muted">Предложение действует 5 минут. ${replace ? "Новый сервер занимает дополнительный слот; старый удалим только после проверки и переключения." : ""}</p><button class="btn" id="buy">Подтвердить создание платного VPS</button>`,
     );
     button("buy", async () => {
       await api(`/api/cloud/offers/${offer.id}/confirm`, "POST", {});
@@ -1176,7 +1178,7 @@ function serverStateLabel(o, capacity) {
   return phases[o.phase] || "Создание сервера";
 }
 function cloudOperationDetailsHTML(o) {
-  return `<p class="muted">${esc(serverBillingLabel(o))}</p>${o.error ? `<p class="bad">${esc(o.error_message || o.error)}</p>` : ""}${o.state === "ready" && !o.serves_subscription_ingress ? `<button class="btn secondary" data-replace="${esc(o.id)}">Сменить регион</button>` : ""}${o.state === "failed" && o.phase === "verify" && o.exit_id === o.id && !o.serves_subscription_ingress ? `<button class="btn secondary" data-action="reinstall" data-op="${esc(o.id)}">Переустановить на этом VPS</button>` : ""}${o.state === "failed" ? `<button class="btn secondary" data-action="retry" data-op="${esc(o.id)}">Продолжить этап</button>` : ""}${o.serves_subscription_ingress ? "<p>Обслуживает подписки · перед удалением или заменой перенесите HTTPS-вход</p>" : o.instance_id ? `<button class="btn danger" data-action="delete" data-op="${esc(o.id)}">Удалить сервер</button>` : o.phase === "prepare" ? `<button class="btn secondary" data-action="cancel" data-op="${esc(o.id)}">Отменить создание</button>` : ""}`;
+  return `<p class="muted">${esc(serverBillingLabel(o))}</p>${o.error ? `<p class="bad">${esc(o.error_message || o.error)}</p>` : ""}${o.state === "ready" && !o.serves_subscription_ingress ? `<button class="btn secondary" data-replace="${esc(o.id)}" data-gaming-enabled="${o.offer?.gaming_enabled === true}">Сменить регион</button>` : ""}${o.state === "failed" && o.phase === "verify" && o.exit_id === o.id && !o.serves_subscription_ingress ? `<button class="btn secondary" data-action="reinstall" data-op="${esc(o.id)}">Переустановить на этом VPS</button>` : ""}${o.state === "failed" ? `<button class="btn secondary" data-action="retry" data-op="${esc(o.id)}">Продолжить этап</button>` : ""}${o.serves_subscription_ingress ? "<p>Обслуживает подписки · перед удалением или заменой перенесите HTTPS-вход</p>" : o.instance_id ? `<button class="btn danger" data-action="delete" data-op="${esc(o.id)}">Удалить сервер</button>` : o.phase === "prepare" ? `<button class="btn secondary" data-action="cancel" data-op="${esc(o.id)}">Отменить создание</button>` : ""}`;
 }
 
 function bindCloudOperationControls() {
@@ -1190,7 +1192,7 @@ function bindCloudOperationControls() {
   document.querySelectorAll("[data-replace]").forEach(
     (el) =>
       (el.onclick = () =>
-        serverOffer(el.dataset.replace).catch((e) => notice(e.message))),
+        serverOffer(el.dataset.replace, el.dataset.gamingEnabled === "true").catch((e) => notice(e.message))),
   );
   document.querySelectorAll("[data-op]").forEach(
     (el) =>

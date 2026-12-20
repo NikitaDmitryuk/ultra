@@ -50,6 +50,8 @@ func BuildBridgeXRayJSON(
 
 	w := fixedXrayProfile()
 	xhttpClients := make([]map[string]any, 0, len(users))
+	gamingClients := make([]map[string]any, 0, len(users))
+	gamingOutbounds, gamingTags := buildGamingExitOutbounds(spec, exitNodes, users)
 	userExitTags := make(map[string]string)
 	for _, u := range users {
 		if u.UUID == "" {
@@ -59,14 +61,20 @@ func BuildBridgeXRayJSON(
 			continue
 		}
 		email := u.UUID
-		xhttpClients = append(xhttpClients, map[string]any{
-			"id":    u.UUID,
-			"email": email,
-		})
-		if u.EffectiveExitID == auth.BlockedExit {
-			userExitTags[u.UUID] = w.OutboundBlockTag
-		} else if u.EffectiveExitID != "" && u.EffectiveExitID != activeExitID {
-			userExitTags[u.UUID] = exits.OutboundTag(u.EffectiveExitID)
+		if u.RoutePurpose == auth.RouteGaming {
+			gamingClients = append(gamingClients, map[string]any{"auth": u.UUID, "email": email})
+			if tag := gamingTags[u.EffectiveExitID]; tag != "" {
+				userExitTags[u.UUID] = tag
+			} else {
+				userExitTags[u.UUID] = w.OutboundBlockTag
+			}
+		} else {
+			xhttpClients = append(xhttpClients, map[string]any{"id": u.UUID, "email": email})
+			if u.EffectiveExitID == auth.BlockedExit {
+				userExitTags[u.UUID] = w.OutboundBlockTag
+			} else if u.EffectiveExitID != "" && u.EffectiveExitID != activeExitID {
+				userExitTags[u.UUID] = exits.OutboundTag(u.EffectiveExitID)
+			}
 		}
 	}
 
@@ -99,6 +107,15 @@ func BuildBridgeXRayJSON(
 	}
 	pingRules = append(pingRules, exitPingBlockRule())
 	serviceRules := serviceRouting(users, resolveActiveExitTag(activeExitID, w), w.OutboundBlockTag)
+	gamingRules := make([]any, 0, len(gamingClients))
+	for _, client := range gamingClients {
+		user, _ := client["email"].(string)
+		if tag := userExitTags[user]; user != "" && tag != "" {
+			gamingRules = append(gamingRules, map[string]any{
+				"type": "field", "user": []string{user}, "network": "tcp,udp", "outboundTag": tag,
+			})
+		}
+	}
 	needsBlock := BridgeNeedsBlockOutbound(spec) || len(serviceRules) > 0
 	for _, tag := range userExitTags {
 		if tag == w.OutboundBlockTag {
@@ -137,6 +154,7 @@ func BuildBridgeXRayJSON(
 
 	// Credential restrictions also precede the synthetic probe; reserve its
 	// address before inbound-specific forwarding (including the local bot SOCKS).
+	routeRules = append(gamingRules, routeRules...)
 	routeRules = append(pingRules, routeRules...)
 	routeRules = append(serviceRules, routeRules...)
 	routing := map[string]any{
@@ -192,6 +210,23 @@ func BuildBridgeXRayJSON(
 				"protocol": "vless", "settings": map[string]any{"clients": xhttpClients, "decryption": w.VLESSEncryption}, "streamSettings": stream},
 		)
 	}
+	if p := spec.PrimaryXHTTP; len(gamingClients) > 0 && p != nil && spec.PrimaryXHTTPIsPublished() {
+		inbounds = append(inbounds, map[string]any{
+			"tag": w.InboundVLESSTag + "-gaming-hysteria", "listen": spec.ListenAddress, "port": p.Port,
+			"protocol": "hysteria", "settings": map[string]any{"version": 2, "users": gamingClients},
+			"streamSettings": map[string]any{
+				"network": "hysteria", "security": "tls",
+				"tlsSettings": map[string]any{
+					"alpn": []string{"h3"},
+					"certificates": []any{map[string]any{
+						"oneTimeLoading": true, "certificateFile": "/etc/ultra-relay/ingress-fullchain.pem",
+						"keyFile": "/etc/ultra-relay/ingress-privkey.pem",
+					}},
+				},
+				"hysteriaSettings": map[string]any{"version": 2, "masquerade": hysteriaMasquerade(bridgeLandingPort(spec))},
+			},
+		})
+	}
 	if spec.GatewayVLESSPort > 0 {
 		inbounds = append(
 			inbounds,
@@ -242,6 +277,7 @@ func BuildBridgeXRayJSON(
 	}
 
 	outbounds := buildBridgeExitOutbounds(spec, exitNodes, w, buildOutStream)
+	outbounds = append(outbounds, gamingOutbounds...)
 	outbounds = append(outbounds, exitPingBlackhole())
 	outbounds = append(outbounds,
 		map[string]any{

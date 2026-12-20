@@ -151,7 +151,7 @@ func (b *Bot) sendAppButton(ctx context.Context, chatID int64) {
 		return
 	}
 	msg := newTelegramMessage(chatID, "Панель управления Ultra:")
-	msg.ReplyMarkup = webAppMarkup("Открыть панель управления", b.miniAppURL)
+	msg.ReplyMarkup = webAppMarkup("Открыть панель управления", strings.TrimRight(b.miniAppURL, "/")+"/app")
 	if _, err := b.sendMessage(ctx, msg); err != nil {
 		b.log.Error("send app button", "err", err)
 	}
