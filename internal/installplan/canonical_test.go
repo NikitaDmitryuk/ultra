@@ -251,6 +251,15 @@ func TestCanonicalRejectsPrivateSigningMaterialButAllowsPublicPolicy(t *testing.
 }
 
 func TestCanonicalIngressPorts(t *testing.T) {
+	defaults := canonicalFixture()
+	defaultPlan, err := CanonicalValuesToPlan(defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateAutomation(defaultPlan); err != nil || defaultPlan.Automation.Ingress.BackendPort != 19080 {
+		t.Fatalf("default ingress backend range must avoid the bridge gateway listener: %v", err)
+	}
+
 	values := canonicalFixture()
 	values["ULTRA_INGRESS_BACKEND_PORT"] = "19080"
 	values["ULTRA_INGRESS_GATEWAY_PORT"] = "19081"
