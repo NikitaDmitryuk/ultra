@@ -391,6 +391,13 @@ func BuildHysteriaClientExport(spec *Spec, user auth.User) (*ClientExport, error
 		},
 	}
 	query := url.Values{"sni": {serverName}}
-	uri := "hysteria2://" + url.User(user.UUID).String() + "@" + net.JoinHostPort(host, strconv.Itoa(port)) + "/?" + query.Encode() + "#" + url.PathEscape(user.Name)
+	uri := "hysteria2://" + url.User(user.UUID).
+		String() +
+		"@" + net.JoinHostPort(
+		host,
+		strconv.Itoa(port),
+	) + "/?" + query.Encode() + "#" + url.PathEscape(
+		user.Name,
+	)
 	return &ClientExport{XRayOutboundJSON: outbound, HysteriaURI: uri}, nil
 }

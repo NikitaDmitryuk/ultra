@@ -308,7 +308,8 @@ func (v *Vultr) EnsureFirewall(ctx context.Context, operation, bridgeIP string, 
 	for _, want := range allowed {
 		found := false
 		for _, r := range rules {
-			if r.IPType == want.IPType && r.Protocol == want.Protocol && r.Subnet == want.Subnet && r.Size == want.Size && r.Port == want.Port {
+			if r.IPType == want.IPType && r.Protocol == want.Protocol && r.Subnet == want.Subnet && r.Size == want.Size &&
+				r.Port == want.Port {
 				found = true
 			}
 		}

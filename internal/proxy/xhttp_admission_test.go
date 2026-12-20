@@ -474,6 +474,49 @@ type admissionDeadlineRecorder struct {
 
 func (admissionDeadlineRecorder) SetReadDeadline(time.Time) error { return nil }
 
+type admissionExpiredBody struct {
+	cancel context.CancelFunc
+}
+
+func (body admissionExpiredBody) Read([]byte) (int, error) {
+	body.cancel()
+	return 0, context.DeadlineExceeded
+}
+
+func TestXHTTPAdmissionBodyDeadlineStillRendersWebsiteAfterContextCancellation(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodGet} {
+		t.Run(method, func(t *testing.T) {
+			site := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, "<p>Workbench</p>")
+			})
+			a := NewXHTTPAdmission("/connect", time.Second, 2, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Fatal("expired body reached upstream")
+			}), site)
+			// Simulate net/http canceling the request context as its body read
+			// deadline expires. Both cancellation and rejection are ready before
+			// the admission wait; repeated requests exercise either select case.
+			for range 64 {
+				ctx, cancel := context.WithCancel(context.Background())
+				request := httptest.NewRequest(method, "/connect/"+uuid.NewString(), nil).WithContext(ctx)
+				request.Body = io.NopCloser(admissionExpiredBody{cancel: cancel})
+				request.ContentLength = 17
+				recorder := admissionDeadlineRecorder{httptest.NewRecorder()}
+				a.ServeHTTP(recorder, request)
+				cancel()
+				assertAdmissionSite(t, recorder.Result())
+			}
+			a.mu.Lock()
+			remaining := len(a.sessions)
+			a.mu.Unlock()
+			if remaining != 0 {
+				t.Fatalf("expired bodies left %d pending admission sessions", remaining)
+			}
+		})
+	}
+}
+
 func TestXHTTPAdmissionRevokesActiveCredential(t *testing.T) {
 	credential := uuid.New()
 	entered := make(chan *http.Request, 2)

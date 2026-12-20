@@ -125,6 +125,42 @@ class BenchmarkDirectSSHTests(unittest.TestCase):
         self.assertNotIn('TCP (${host}:${port})', source)
         self.assertNotIn('best_label, best_host', source)
 
+    def test_warp_enabled_value_matches_install_config_boolean_values(self):
+        source = SCRIPT.read_text()
+        start = source.index("warp_enabled_value() {")
+        end = source.index("\n}", start) + 2
+        function = source[start:end]
+
+        for value in ("1", "true", "TRUE", "yes", "Y", "on"):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    ["bash", "-c", function + '\nwarp_enabled_value "$1"', "--", value],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "true")
+
+        for value in ("", "0", "false", "no", "n", "off", "unknown"):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    ["bash", "-c", function + '\nwarp_enabled_value "$1"', "--", value],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "false")
+
+    def test_warp_probe_and_recommendation_are_gated_by_config(self):
+        source = SCRIPT.read_text()
+        self.assertIn('if [[ "$warp_enabled" == true ]]; then', source)
+        self.assertIn("warp_probe=skipped reason=disabled_by_config", source)
+        self.assertIn('if [[ "$WARP_ENABLED" == true ]]; then\n\tscore_exit', source)
+        self.assertIn('exit recommendation=skipped reason=WARP_ENABLE=false', source)
+        self.assertIn('measure warp -x "socks5h://127.0.0.1:${warp_port}"', source)
+
 
 if __name__ == "__main__":
     unittest.main()

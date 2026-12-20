@@ -162,15 +162,24 @@ func BuildExitXRayJSONWithPingPort(spec *Spec, xrayLogLevel string, pingPort int
 		gamingStream := map[string]any{
 			"network": "hysteria", "security": "tls",
 			"tlsSettings": map[string]any{
-				"alpn":         []string{"h3"},
-				"certificates": []any{map[string]any{"oneTimeLoading": true, "certificateFile": spec.ExitCertPaths.CertFile, "keyFile": spec.ExitCertPaths.KeyFile}},
+				"alpn": []string{"h3"},
+				"certificates": []any{
+					map[string]any{
+						"oneTimeLoading":  true,
+						"certificateFile": spec.ExitCertPaths.CertFile,
+						"keyFile":         spec.ExitCertPaths.KeyFile,
+					},
+				},
 			},
 			"hysteriaSettings": map[string]any{"version": 2, "masquerade": hysteriaMasquerade(exitLandingPort(spec))},
 		}
 		cfg["inbounds"] = append(cfg["inbounds"].([]any), map[string]any{
 			"tag": w.ExitInboundTunnelTag + "-gaming", "listen": spec.ListenAddress, "port": spec.VLESSPort,
-			"protocol":       "hysteria",
-			"settings":       map[string]any{"version": 2, "users": []any{map[string]any{"auth": spec.Exit.TunnelUUID, "email": w.ExitTunnelUserLabel}}},
+			"protocol": "hysteria",
+			"settings": map[string]any{
+				"version": 2,
+				"users":   []any{map[string]any{"auth": spec.Exit.TunnelUUID, "email": w.ExitTunnelUserLabel}},
+			},
 			"streamSettings": gamingStream,
 		})
 	}
