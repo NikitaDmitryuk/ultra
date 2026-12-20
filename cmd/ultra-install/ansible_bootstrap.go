@@ -66,6 +66,9 @@ func bootstrapInventoryWithNativeAttestation(
 	directory string,
 	attest func(*installplan.InstallPlan) (string, error),
 ) (map[string]any, error) {
+	if (p.SSH.ManualUpdateDirectInterface != "" || p.SSH.ManualUpdateDirectSource != "") && p.SSH.ManualUpdateDirectHelper == "" {
+		return nil, fmt.Errorf("production_direct_ssh_not_admitted")
+	}
 	sshTimeout := p.SSH.ConnectTimeoutSec
 	if sshTimeout == 0 {
 		sshTimeout = 10
@@ -119,7 +122,9 @@ func bootstrapInventoryWithNativeAttestation(
 		"ultra_remote_dir":  p.Bridge.RemoteDir,
 		"ultra_inspect_dir": filepath.Join(directory, "inspection"),
 	}
-	bridge := map[string]any{"ansible_host": p.Bridge.SSHHost}
+	commonSSH := common["ansible_ssh_common_args"].(string)
+	bridge := map[string]any{"ansible_host": p.Bridge.SSHHost,
+		"ansible_ssh_common_args": bootstrapDirectSSHArgs(p, p.Bridge.SSHHost, commonSSH)}
 	if p.BridgeNative {
 		if _, err := attest(p); err != nil {
 			return nil, err
@@ -138,7 +143,8 @@ func bootstrapInventoryWithNativeAttestation(
 		if err != nil {
 			return nil, err
 		}
-		nodes["exit_"+strconv.Itoa(n)] = map[string]any{"ansible_host": ex.SSHHost, "ansible_ssh_private_key_file": exitIdentity}
+		nodes["exit_"+strconv.Itoa(n)] = map[string]any{"ansible_host": ex.SSHHost, "ansible_ssh_private_key_file": exitIdentity,
+			"ansible_ssh_common_args": bootstrapDirectSSHArgs(p, ex.SSHHost, commonSSH)}
 	}
 	db := map[string]any{}
 	if p.Database.Enabled {
@@ -165,6 +171,7 @@ func bootstrapInventoryWithNativeAttestation(
 			"ansible_user":                 dbUser,
 			"ansible_become":               dbUser != "root",
 			"ansible_ssh_private_key_file": dbIdentity,
+			"ansible_ssh_common_args":      bootstrapDirectSSHArgs(p, p.Database.PrimaryHost, commonSSH),
 		}
 		common["ultra_db_tunnel_host"] = p.Database.PrimaryHost
 		common["ultra_db_tunnel_known_hosts_source"] = pins
