@@ -6,7 +6,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -31,6 +33,12 @@ func installInterfaceDialer(name, dnsServer string) error {
 		if err := validateDNSServer(dnsServer); err != nil {
 			return err
 		}
+	} else {
+		var err error
+		dnsServer, err = discoverBoundDNSServer("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf")
+		if err != nil {
+			return err
+		}
 	}
 	// Xray's localhost DNS client calls net.LookupIP directly. Replace the
 	// process resolver before starting the core so this path cannot escape via
@@ -39,6 +47,43 @@ func installInterfaceDialer(name, dnsServer string) error {
 	net.DefaultResolver = dialer.resolver()
 	internet.UseAlternativeSystemDialer(dialer)
 	return nil
+}
+
+// discoverBoundDNSServer selects an upstream resolver for sockets bound to a
+// physical interface. /etc/resolv.conf can point at a loopback stub such as
+// systemd-resolved; that stub is unreachable when SO_BINDTODEVICE is set to a
+// physical NIC. In that case, use systemd-resolved's upstream resolv.conf.
+func discoverBoundDNSServer(resolvConf, systemdUpstream string) (string, error) {
+	if servers, err := readNameServers(resolvConf); err == nil {
+		for _, server := range servers {
+			if ip := net.ParseIP(server); ip != nil && !ip.IsLoopback() {
+				return net.JoinHostPort(ip.String(), "53"), nil
+			}
+		}
+	}
+	if servers, err := readNameServers(systemdUpstream); err == nil {
+		for _, server := range servers {
+			if ip := net.ParseIP(server); ip != nil && !ip.IsLoopback() {
+				return net.JoinHostPort(ip.String(), "53"), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("interface-bound client has no non-loopback DNS resolver; specify -dns-server IP:port")
+}
+
+func readNameServers(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var servers []string
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(strings.SplitN(line, "#", 2)[0])
+		if len(fields) == 2 && fields[0] == "nameserver" {
+			servers = append(servers, fields[1])
+		}
+	}
+	return servers, nil
 }
 
 type boundSystemDialer struct {

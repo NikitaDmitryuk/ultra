@@ -579,7 +579,9 @@ func TestFailedExecutionScopeAuthenticatesDirectSSHPerHost(t *testing.T) {
 				t.Fatal("read fixture request", err)
 			}
 			all := request["inventory"].(map[string]any)["all"].(map[string]any)
-			commonArgs := "-F /dev/null -o ControlMaster=no -o ControlPath=none -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + shellQuote(f.plan.Automation.KnownHostsFile)
+			commonArgs := "-F /dev/null -o ControlMaster=no -o ControlPath=none -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + shellQuote(
+				f.plan.Automation.KnownHostsFile,
+			)
 			all["vars"].(map[string]any)["ansible_ssh_common_args"] = commonArgs
 			for groupName, group := range all["children"].(map[string]any) {
 				for _, value := range group.(map[string]any)["hosts"].(map[string]any) {

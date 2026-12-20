@@ -132,6 +132,13 @@ split_csv() {
 	IFS=$old_ifs
 }
 
+warp_enabled_value() {
+	case "${1:-false}" in
+		1 | true | TRUE | yes | YES | y | Y | on | ON) printf 'true\n' ;;
+		*) printf 'false\n' ;;
+	esac
+}
+
 curl_download_line() {
 	local label=$1
 	shift
@@ -179,6 +186,8 @@ if [[ -z "${BRIDGE// }" || -z "${EXIT// }" ]]; then
 	echo "benchmark-relay: BRIDGE and EXIT are required (install.config or env)." >&2
 	exit 1
 fi
+
+WARP_ENABLED="$(warp_enabled_value "${WARP_ENABLE:-false}")"
 
 SSH_EXPLICIT_IDENTITY=${SSH_EXTRA[1]:-}
 if [[ -n "${BRIDGE_SSH_IDENTITY:-}" && ${#SSH_EXTRA[@]} -eq 0 ]]; then
@@ -293,7 +302,7 @@ else
 	echo "bridge spec: unavailable or jq missing remotely"
 fi
 
-echo "--- local client via bridge→exit→WARP ---"
+echo "--- local client via bridge→exit ---"
 remote_curl_api "/v1/users" >"$USERS_JSON"
 UUID="${BENCH_USER_UUID:-}"
 if [[ -z "$UUID" ]]; then
@@ -402,21 +411,30 @@ remote_exit_bench() {
 	local host_proxy_command
 	host_proxy_command=$(direct_socket_proxy_command "$host_interface" "$host_source")
 	local host_ssh_options=("${SSH_DIRECT_OPTIONS[@]}" -o "ProxyCommand=$host_proxy_command")
-	echo "--- exit ${label} direct-vs-WARP (address redacted) ---"
-	ssh "${host_ssh_options[@]}" "${host_ssh_extra[@]}" "${SSH_USER}@${host}" bash -s "$DOWNLOAD_URL" "$WARP_PORT" <<'EOS'
+	if [[ "$WARP_ENABLED" == true ]]; then
+		echo "--- exit ${label} direct-vs-WARP (address redacted) ---"
+	else
+		echo "--- exit ${label} direct (WARP disabled by config; address redacted) ---"
+	fi
+	ssh "${host_ssh_options[@]}" "${host_ssh_extra[@]}" "${SSH_USER}@${host}" bash -s "$DOWNLOAD_URL" "$WARP_PORT" "$WARP_ENABLED" <<'EOS'
 set -euo pipefail
 url=${1:?}
 warp_port=${2:?}
+warp_enabled=${3:-false}
 printf 'service='
 systemctl is-active ultra-relay 2>/dev/null || true
 printf 'iperf3='
 if command -v iperf3 >/dev/null 2>&1; then echo available; else echo missing; fi
-printf 'warp_status='
-if command -v warp-cli >/dev/null 2>&1; then
-	warp_status=$(warp-cli status 2>&1 || true)
-	printf '%s' "${warp_status:-empty}" | tr '\n' ';'
+if [[ "$warp_enabled" == true ]]; then
+	printf 'warp_status='
+	if command -v warp-cli >/dev/null 2>&1; then
+		warp_status=$(warp-cli status 2>&1 || true)
+		printf '%s' "${warp_status:-empty}" | tr '\n' ';'
+	else
+		printf 'warp-cli-missing'
+	fi
 else
-	printf 'warp-cli-missing'
+	printf 'warp_status=disabled_by_config'
 fi
 echo
 measure() {
@@ -437,7 +455,11 @@ measure() {
 	fi
 }
 measure direct
-measure warp -x "socks5h://127.0.0.1:${warp_port}"
+if [[ "$warp_enabled" == true ]]; then
+	measure warp -x "socks5h://127.0.0.1:${warp_port}"
+else
+	echo 'warp_probe=skipped reason=disabled_by_config'
+fi
 EOS
 }
 
@@ -505,17 +527,27 @@ bridge_direct_bench "$DOWNLOAD_URL"
 primary_tcp_out="$(bridge_tcp_probe "${EXIT_DIAL:-$EXIT}" "$TUNNEL_PORT_REMOTE" "primary")"
 printf '%s\n' "$primary_tcp_out" | grep -v '^SCORE_' || true
 primary_tcp_ms="$(printf '%s\n' "$primary_tcp_out" | sed -n 's/^SCORE_TCP_MS=//p' | tail -1)"
-score_exit "$EXIT" "primary" "$primary_tcp_ms"
+if [[ "$WARP_ENABLED" == true ]]; then
+	score_exit "$EXIT" "primary" "$primary_tcp_ms"
+else
+	remote_exit_bench "$EXIT" "primary"
+fi
 
 if [[ -n "${EXIT2:-}" ]]; then
 	backup_tcp_out="$(bridge_tcp_probe "${EXIT2_DIAL:-$EXIT2}" "$TUNNEL_PORT_REMOTE" "backup")"
 	printf '%s\n' "$backup_tcp_out" | grep -v '^SCORE_' || true
 	backup_tcp_ms="$(printf '%s\n' "$backup_tcp_out" | sed -n 's/^SCORE_TCP_MS=//p' | tail -1)"
-	score_exit "$EXIT2" "backup" "$backup_tcp_ms"
+	if [[ "$WARP_ENABLED" == true ]]; then
+		score_exit "$EXIT2" "backup" "$backup_tcp_ms"
+	else
+		remote_exit_bench "$EXIT2" "backup"
+	fi
 fi
 
 echo "--- diagnostic recommendation ---"
-if [[ -s "$SCORES" ]]; then
+if [[ "$WARP_ENABLED" != true ]]; then
+	echo "exit recommendation=skipped reason=WARP_ENABLE=false"
+elif [[ -s "$SCORES" ]]; then
 	awk -F '\t' -v warn_warp_mbps="$WARN_WARP_MBPS" '
 		{
 			mbps=($2*8)/1000000

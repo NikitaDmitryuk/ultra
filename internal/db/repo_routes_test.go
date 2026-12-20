@@ -129,7 +129,8 @@ func TestConcurrentUnpublishAndUserCreationCannotRetainGamingRoute(t *testing.T)
 		}
 	}
 	var retained int
-	if err := d.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM vpn_route_credentials WHERE location_id=$1 AND purpose='gaming'`, locationID).Scan(&retained); err != nil || retained != 0 {
+	if err := d.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM vpn_route_credentials WHERE location_id=$1 AND purpose='gaming'`, locationID).Scan(&retained); err != nil ||
+		retained != 0 {
 		t.Fatalf("unpublish left %d gaming credentials: %v", retained, err)
 	}
 }

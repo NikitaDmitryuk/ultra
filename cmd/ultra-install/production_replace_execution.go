@@ -156,7 +156,8 @@ func validateReplacementExecutionScope(
 			manifestPath := filepath.Join(plan.Automation.ReleaseDir, "release-manifest.json")
 			manifestRaw, err := readRebuildInput(manifestPath, false)
 			var recordedManifest automationRelease
-			if err != nil || retainedReconcileUniqueJSON(manifestRaw) != nil || json.Unmarshal(manifestRaw, &recordedManifest) != nil || !reflect.DeepEqual(manifest, &recordedManifest) {
+			if err != nil || retainedReconcileUniqueJSON(manifestRaw) != nil || json.Unmarshal(manifestRaw, &recordedManifest) != nil ||
+				!reflect.DeepEqual(manifest, &recordedManifest) {
 				return nil, errors.New("replacement_failed_execution_direct_release_changed")
 			}
 			scope.releaseFiles[manifestPath] = digestSHA256(manifestRaw)
@@ -167,7 +168,9 @@ func validateReplacementExecutionScope(
 				return nil, errors.New("replacement_failed_execution_direct_helper_changed")
 			}
 			scope.releaseFiles[helper] = asset.SHA
-			commonArgs := "-F /dev/null -o ControlMaster=no -o ControlPath=none -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + shellQuote(plan.Automation.KnownHostsFile)
+			commonArgs := "-F /dev/null -o ControlMaster=no -o ControlPath=none -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + shellQuote(
+				plan.Automation.KnownHostsFile,
+			)
 			addresses := []string{plan.Bridge.SSHHost, plan.Database.PrimaryHost}
 			for _, exit := range plan.Exits {
 				addresses = append(addresses, exit.SSHHost)
@@ -220,7 +223,8 @@ func validateReplacementExecutionScope(
 			if !ok {
 				args = common["ansible_ssh_common_args"]
 			}
-			if address == "" || seen[address] || user != "root" || !(pinnedArgs[stringValue(args)] || directArgs[address][stringValue(args)]) {
+			if address == "" || seen[address] || user != "root" ||
+				(!pinnedArgs[stringValue(args)] && !directArgs[address][stringValue(args)]) {
 				return nil, errors.New("replacement_failed_execution_host_scope_invalid")
 			}
 			if value, ok := host["ansible_connection"]; ok && value != "ssh" {

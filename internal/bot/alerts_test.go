@@ -165,7 +165,14 @@ func TestExitFailoverAlertUsesCountryNames(t *testing.T) {
 	const oldID = "11111111-1111-4111-8111-111111111111"
 	const newID = "22222222-2222-4222-8222-222222222222"
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"active_exit_id":%q,"exit":{"id":%q,"country_name":"Poland","country_code":"PL","reachable":true},"exits":[{"id":%q,"country_name":"Netherlands","country_code":"NL"},{"id":%q,"country_name":"Poland","country_code":"PL"}]}`, newID, newID, oldID, newID)
+		_, _ = fmt.Fprintf(
+			w,
+			`{"active_exit_id":%q,"exit":{"id":%q,"country_name":"Poland","country_code":"PL","reachable":true},"exits":[{"id":%q,"country_name":"Netherlands","country_code":"NL"},{"id":%q,"country_name":"Poland","country_code":"PL"}]}`,
+			newID,
+			newID,
+			oldID,
+			newID,
+		)
 	}))
 	defer ts.Close()
 	b := &Bot{adminRepo: adm, alertsTele: tele, adminAPIURL: ts.URL}
@@ -190,7 +197,14 @@ func TestExitFailoverAlertUsesCountryCodesWhenNamesMissing(t *testing.T) {
 	const oldID = "11111111-1111-4111-8111-111111111111"
 	const newID = "22222222-2222-4222-8222-222222222222"
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"active_exit_id":%q,"exit":{"id":%q,"country_code":"PL","reachable":true},"exits":[{"id":%q,"country_code":"NL"},{"id":%q,"country_code":"PL"}]}`, newID, newID, oldID, newID)
+		_, _ = fmt.Fprintf(
+			w,
+			`{"active_exit_id":%q,"exit":{"id":%q,"country_code":"PL","reachable":true},"exits":[{"id":%q,"country_code":"NL"},{"id":%q,"country_code":"PL"}]}`,
+			newID,
+			newID,
+			oldID,
+			newID,
+		)
 	}))
 	defer ts.Close()
 	b := &Bot{adminRepo: adm, alertsTele: tele, adminAPIURL: ts.URL}
@@ -212,7 +226,14 @@ func TestExitFailoverAlertShortensIDsWhenNamesMissing(t *testing.T) {
 	const oldID = "11111111-1111-4111-8111-111111111111"
 	const newID = "22222222-2222-4222-8222-222222222222"
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"active_exit_id":%q,"exit":{"id":%q,"reachable":true},"exits":[{"id":%q},{"id":%q}]}`, newID, newID, oldID, newID)
+		_, _ = fmt.Fprintf(
+			w,
+			`{"active_exit_id":%q,"exit":{"id":%q,"reachable":true},"exits":[{"id":%q},{"id":%q}]}`,
+			newID,
+			newID,
+			oldID,
+			newID,
+		)
 	}))
 	defer ts.Close()
 	b := &Bot{adminRepo: adm, alertsTele: tele, adminAPIURL: ts.URL}

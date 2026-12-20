@@ -61,7 +61,12 @@ func TestPrimaryIngressBackendRangeAvoidsGatewayVLESSPort(t *testing.T) {
 		VLESSPort:        24443,
 		AdminListen:      "127.0.0.1:8443",
 		GatewayVLESSPort: 18081,
-		PrimaryXHTTP:     &PrimaryXHTTPIngress{Host: "bridge.example", BackendPort: 18080, Published: BoolPtr(true), PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: 443, ServerName: "bridge.example", Path: "/connect"}},
+		PrimaryXHTTP: &PrimaryXHTTPIngress{
+			Host:               "bridge.example",
+			BackendPort:        18080,
+			Published:          BoolPtr(true),
+			PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: 443, ServerName: "bridge.example", Path: "/connect"},
+		},
 	}
 	if err := s.validatePrimaryIngress(); err == nil || err.Error() != "ingress backend port conflict" {
 		t.Fatalf("overlapping ingress backend range accepted: %v", err)

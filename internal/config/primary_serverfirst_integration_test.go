@@ -346,7 +346,8 @@ func assertNginxWebsiteResponse(t *testing.T, port int, method, path, body strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != wantStatus || (method != http.MethodHead && !strings.Contains(string(responseBody), "Access is restricted")) ||
+	if response.StatusCode != wantStatus ||
+		(method != http.MethodHead && !strings.Contains(string(responseBody), "Access is restricted")) ||
 		!strings.Contains(response.Header.Get("Content-Type"), "text/html") {
 		t.Fatalf("Nginx probe %s %s: status=%d headers=%v body=%q",
 			method, path, response.StatusCode, response.Header, responseBody)

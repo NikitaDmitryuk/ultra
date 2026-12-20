@@ -189,8 +189,15 @@ func (a *XHTTPAdmission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	select {
 	case <-s.done:
 	case <-r.Context().Done():
-		a.resolve(s, false)
-		return
+		// A request-body read deadline also cancels the HTTP/1 request
+		// context. If that read already rejected the session, still render
+		// its website response rather than racing into an empty HTTP 200.
+		select {
+		case <-s.done:
+		default:
+			a.resolve(s, false)
+			return
+		}
 	}
 	if !s.accepted {
 		a.serveWebsite(w, r)

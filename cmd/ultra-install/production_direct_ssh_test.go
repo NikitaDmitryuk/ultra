@@ -18,7 +18,11 @@ func TestProductionDirectSSHAuthenticatesReleaseHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest := &automationRelease{}
-	raw, _ := json.Marshal(map[string]any{"assets": []map[string]any{{"name": "ssh-direct-socket.py", "sha256": digestSHA256(contents), "size": len(contents)}}})
+	raw, _ := json.Marshal(
+		map[string]any{
+			"assets": []map[string]any{{"name": "ssh-direct-socket.py", "sha256": digestSHA256(contents), "size": len(contents)}},
+		},
+	)
 	if err := json.Unmarshal(raw, manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +100,9 @@ assert proxy[1]==args['helper']
 for key,value in [('--interface','eth0'),('--source','192.0.2.10'),('--host',args['address'])]:
  assert proxy[proxy.index(key)+1]==value
 `
-		input, _ := json.Marshal(map[string]string{"args": args, "address": host["ansible_host"].(string), "helper": p.SSH.ManualUpdateDirectHelper})
+		input, _ := json.Marshal(
+			map[string]string{"args": args, "address": host["ansible_host"].(string), "helper": p.SSH.ManualUpdateDirectHelper},
+		)
 		command := exec.Command("python3", "-c", python)
 		command.Stdin = strings.NewReader(string(input))
 		if out, err := command.CombinedOutput(); err != nil {

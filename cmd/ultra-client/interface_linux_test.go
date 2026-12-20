@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,6 +88,53 @@ func TestValidateBoundDNSServer(t *testing.T) {
 	}
 	if err := installInterfaceDialer("", "127.0.0.53:53"); err == nil {
 		t.Fatal("explicit DNS server without interface accepted")
+	}
+}
+
+func TestDiscoverBoundDNSServerUsesSystemdUpstreamForLoopbackStub(t *testing.T) {
+	dir := t.TempDir()
+	resolv := filepath.Join(dir, "resolv.conf")
+	upstream := filepath.Join(dir, "systemd-resolv.conf")
+	if err := os.WriteFile(resolv, []byte("nameserver 127.0.0.53\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upstream, []byte("nameserver 192.0.2.53\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := discoverBoundDNSServer(resolv, upstream)
+	if err != nil || server != "192.0.2.53:53" {
+		t.Fatalf("upstream resolver = %q, err=%v", server, err)
+	}
+}
+
+func TestDiscoverBoundDNSServerPrefersNonLoopbackSystemResolver(t *testing.T) {
+	dir := t.TempDir()
+	resolv := filepath.Join(dir, "resolv.conf")
+	upstream := filepath.Join(dir, "systemd-resolv.conf")
+	if err := os.WriteFile(resolv, []byte("nameserver 127.0.0.53\nnameserver 192.0.2.54\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upstream, []byte("nameserver 192.0.2.53\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := discoverBoundDNSServer(resolv, upstream)
+	if err != nil || server != "192.0.2.54:53" {
+		t.Fatalf("configured resolver = %q, err=%v", server, err)
+	}
+}
+
+func TestDiscoverBoundDNSServerFailsClearlyWithoutReachableResolver(t *testing.T) {
+	dir := t.TempDir()
+	resolv := filepath.Join(dir, "resolv.conf")
+	upstream := filepath.Join(dir, "systemd-resolv.conf")
+	if err := os.WriteFile(resolv, []byte("nameserver 127.0.0.53\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upstream, []byte("nameserver ::1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := discoverBoundDNSServer(resolv, upstream); err == nil || !strings.Contains(err.Error(), "specify -dns-server IP:port") {
+		t.Fatalf("missing resolver error = %v", err)
 	}
 }
 
