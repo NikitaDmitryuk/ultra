@@ -435,6 +435,9 @@ def main():
         worker = None
         worker_stderr = tempfile.TemporaryFile(mode='w+b')
         try:
+            nofile = run(['docker', 'exec', container, 'systemctl', 'show',
+                          '--property=LimitNOFILE', '--value', 'nginx.service'])
+            assert nofile == 'infinity' or (nofile.isdecimal() and int(nofile) > 0), 'fixture Nginx nofile query failed'
             if arguments.runtime:
                 run(['docker', 'cp', arguments.runtime, container + ':/tmp/runtime.tar.gz'])
                 run(['docker', 'exec', container, 'mkdir', '-p', '/tmp/runtime'])
