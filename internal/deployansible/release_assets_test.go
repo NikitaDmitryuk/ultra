@@ -49,8 +49,12 @@ func TestRunLocalExportsVerifiedReleaseAge(t *testing.T) {
 	members := map[string]string{
 		"roles/age/files/age-v1.4.0-linux-amd64.tar.gz": "amd64 fixture",
 		"roles/age/files/age-v1.4.0-linux-arm64.tar.gz": "arm64 fixture",
-		"controller.py": "must not replace embedded source",
-		"../../escape":  "must not extract unrelated paths",
+		"controller.py":                "must not replace embedded source",
+		"../../escape":                 "must not extract unrelated paths",
+		"../attempt/escape":            "must not extract relative traversal",
+		"roles/age/files/../../escape": "must not normalize traversal",
+		`roles\age\files\age-v1.4.0-linux-amd64.tar.gz`: "must not accept backslash aliases",
+		"/tmp/ultra-release-escape":                     "must not extract absolute paths",
 	}
 	archive, digest := ageReleaseFixture(t, members)
 	root := t.TempDir()
