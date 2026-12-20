@@ -50,6 +50,10 @@ nmcli device modify "$OPERATOR_UPLINK" -ipv4.routes "$ROUTES"
 ```
 
 Проверенные SSH host keys по-прежнему обязательны.
+Bootstrap отключает system-wide known hosts: доверие идёт только из pinned
+`UserKnownHostsFile`. OpenSSH `ConnectionAttempts=3` повторяет TCP connect до
+запуска удалённой команды; он не повторяет Ansible task и не покрывает сбой SSH
+banner/key exchange после установки TCP.
 [Руководство NetworkManager](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/nmcli.html).
 
 ## Граница базы данных

@@ -79,7 +79,8 @@ func TestBootstrapInventoryProjectsBoundedSSHTimeout(t *testing.T) {
 				t.Fatal("early SSH liveness/multiplex policy missing")
 			}
 			args := serialized.All.Vars["ansible_ssh_common_args"].(string)
-			if !strings.Contains(args, "StrictHostKeyChecking=yes") || !strings.Contains(args, "ControlMaster=no") {
+			if !strings.Contains(args, "StrictHostKeyChecking=yes") || !strings.Contains(args, "ControlMaster=no") ||
+				!strings.Contains(args, "GlobalKnownHostsFile=/dev/null") {
 				t.Fatal("pinned transport changed")
 			}
 			// Ansible is installed in the dedicated integration job, not the Go job.
@@ -100,9 +101,11 @@ for name in ('bridge','exit_0','database'):
  values=variables.get_vars(host=manager.get_host(name))
  assert values['ansible_ssh_timeout']==int(sys.argv[2]),(name,values.get('ansible_ssh_timeout'))
  assert 'StrictHostKeyChecking=yes' in values['ansible_ssh_common_args']
+ assert 'GlobalKnownHostsFile=/dev/null' in values['ansible_ssh_common_args']
  assert 'ControlMaster=no' in values['ansible_ssh_common_args']
  assert 'ServerAliveInterval=5' in values['ansible_ssh_args']
  assert 'ServerAliveCountMax=2' in values['ansible_ssh_args']
+ assert 'ConnectionAttempts=3' in values['ansible_ssh_args']
  from ansible.playbook.play_context import PlayContext
  from ansible.plugins.loader import connection_loader
  import subprocess
@@ -117,8 +120,10 @@ for name in ('bridge','exit_0','database'):
  assert effective.get('controlpath','none')=='none',effective.get('controlpath')
  assert effective['serveraliveinterval']=='5',effective['serveraliveinterval']
  assert effective['serveralivecountmax']=='2',effective['serveralivecountmax']
+ assert effective['connectionattempts']=='3',effective['connectionattempts']
  assert b'-C' in command or '-C' in command,command
  assert effective['stricthostkeychecking']=='true',effective['stricthostkeychecking']
+ assert effective['globalknownhostsfile']=='/dev/null',effective['globalknownhostsfile']
 
 `
 				command := exec.Command("python3", "-c", python, filepath.Join(directory, "inventory.json"), strconv.Itoa(want))
