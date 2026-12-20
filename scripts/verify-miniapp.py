@@ -24,6 +24,7 @@ def addresses(bridge, domain, port, public_url, ingress):
 
 def probe(host, port, target=None):
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     conn = http.client.HTTPSConnection(host, port, timeout=15, context=context)
     try:
         if target:

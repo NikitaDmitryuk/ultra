@@ -30,7 +30,7 @@ func TestTunnelSNIAutomaticPerPinnedPeer(t *testing.T) {
 			continue
 		}
 		tls := stream["tlsSettings"].(map[string]any)
-		peer := out["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)["address"]
+		peer := out["settings"].(map[string]any)["address"]
 		omitted := peer == "192.0.2.1"
 		if (tls["serverName"] == "") != omitted {
 			t.Fatalf("%s SNI omission does not follow pin policy", out["tag"])

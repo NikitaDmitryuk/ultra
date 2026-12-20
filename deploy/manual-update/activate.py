@@ -5,6 +5,7 @@ import argparse
 import copy
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,9 @@ BIN = Path("/usr/local/bin")
 SPEC = "/etc/ultra-relay/spec.json"
 JOURNAL = "/var/lib/ultra-relay/runtime.db"
 ENVIRONMENT = "/etc/ultra-relay/environment"
+INGRESS_CONTRACT = Path("/etc/ultra-relay/ingress-contract.json")
+INGRESS_CONFIG = {"bridge": "/etc/nginx/conf.d/ultra-vpn.conf",
+                  "exit": "/etc/nginx/conf.d/ultra-exit-front-door.conf"}
 
 
 class UpdateError(Exception):
@@ -281,6 +285,101 @@ class Transaction:
             str(binary), "-spec", SPEC, *action,
         ], timeout=120)
 
+    def validate_ingress(self, spec=None):
+        """Require the deployed Admission layout before a binary-only change."""
+        try:
+            if spec is None:
+                spec = json.loads(Path(SPEC).read_text())
+            role = self.manifest["role"]
+            if spec.get("role") != role:
+                raise UpdateError("ingress role differs from installed spec")
+            regular(INGRESS_CONTRACT)
+            raw = INGRESS_CONTRACT.read_bytes()
+            receipt = json.loads(raw)
+            config = Path(INGRESS_CONFIG[role])
+            if (not isinstance(receipt, dict) or set(receipt) != {"version", "role", "config_path", "config_sha256"}
+                    or type(receipt["version"]) is not int or receipt["version"] != 1
+                    or receipt["role"] != role or receipt["config_path"] != str(config)):
+                raise UpdateError("invalid ingress receipt")
+            regular(config)
+            config_hash = digest(config)
+            if receipt["config_sha256"] != config_hash:
+                raise UpdateError("ingress configuration differs from receipt")
+            command(["systemctl", "is-active", "--quiet", "nginx.service"], 15)
+            command(["/usr/sbin/nginx", "-t"], 15)
+            effective = command(["/usr/sbin/nginx", "-T"], 15).decode()
+            marker = "# configuration file " + str(config) + ":\n"
+            if effective.count(marker) != 1:
+                raise UpdateError("ingress configuration is not loaded")
+            loaded = effective.split(marker, 1)[1].split("\n# configuration file ", 1)[0].strip()
+            if loaded != config.read_text().strip():
+                raise UpdateError("loaded ingress configuration differs")
+            if role == "bridge":
+                endpoint = spec["primary_xhttp"]
+                if endpoint.get("published") is not True:
+                    raise UpdateError("primary XHTTP ingress is not published")
+                base, path = endpoint["backend_port"], endpoint["path"]
+                listen_port = endpoint["port"]
+                admission, landing = base + 1, base + 2
+                server_name = endpoint["server_name"]
+            else:
+                base, path = spec["vless_port"], spec.get("splithttp_path") or "/xhttp"
+                listen_port = base
+                admission, landing = base + 3, base + 2
+                server_name = ""
+            if (type(base) is not int or base < 1 or type(listen_port) is not int or not 1 <= listen_port <= 65535
+                    or max(admission, landing) > 65535
+                    or not isinstance(path, str) or not path.startswith("/")
+                    or any(char in path for char in "{};\r\n")):
+                raise UpdateError("unsupported ingress endpoint")
+            active = re.sub(r"#[^\n]*", "", loaded)
+            required = [r"listen\s+" + str(listen_port) + r"\s+ssl\s+http2\s*;",
+                        r"location\s+\^~\s+" + re.escape(path.rstrip("/") + "/") + r"\s*\{",
+                        r"location\s+=\s+" + re.escape(path) + r"\s*\{",
+                        r"proxy_pass\s+http://127\.0\.0\.1:" + str(landing) + r"\s*;",
+                        r"grpc_set_header\s+X-Ultra-Proxy\s+1\s*;",
+                        r"grpc_set_header\s+X-Forwarded-For\s+\$remote_addr\s*;"]
+            if role == "bridge":
+                required.extend([r"server_name\s+" + re.escape(server_name) + r"\s*;",
+                                 r"ssl_certificate\s+/etc/letsencrypt/live/" + re.escape(server_name) + r"/fullchain\.pem\s*;",
+                                 r"ssl_certificate_key\s+/etc/letsencrypt/live/" + re.escape(server_name) + r"/privkey\.pem\s*;"])
+            else:
+                required.extend([r"ssl_certificate\s+/etc/ultra-relay/fullchain\.pem\s*;",
+                                 r"ssl_certificate_key\s+/etc/ultra-relay/privkey\.pem\s*;"])
+            if (not all(re.search(pattern, active) for pattern in required)
+                    or re.findall(r"grpc_pass\s+([^;\s]+)\s*;", active)
+                    != ["grpc://127.0.0.1:" + str(admission)] * 2):
+                raise UpdateError("ingress does not route through Admission")
+            responses = []
+            for port, target in [(landing, "/"), (admission, path.rstrip("/") + "/" + "0" * 32)]:
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    connection.request("GET", target)
+                    response = connection.getresponse()
+                    body = response.read(65537)
+                    if len(body) > 65536:
+                        raise UpdateError("oversized ingress fallback")
+                    responses.append((response.status, response.getheader("Content-Type"),
+                                      response.getheader("Server"), body))
+                finally:
+                    connection.close()
+            expected = responses[0]
+            if (expected[0] != 200 or expected[1] != "text/html; charset=utf-8" or expected[2] != "nginx"
+                    or b"Workbench" not in expected[3] or responses[1] != expected):
+                raise UpdateError("Admission fallback differs from the website")
+            regular(INGRESS_CONTRACT)
+            regular(config)
+            if INGRESS_CONTRACT.read_bytes() != raw or digest(config) != config_hash:
+                raise UpdateError("ingress changed during validation")
+            return hashlib.sha256(raw + b"\0" + config_hash.encode()).hexdigest()
+        except (OSError, ValueError, KeyError, TypeError, UnicodeError, http.client.HTTPException, UpdateError) as error:
+            raise UpdateError("ingress migration required: run the full deployment before a binary-only update") from error
+
+    def validate_prepared_ingress(self):
+        fingerprint = self.validate_ingress()
+        if self.state.get("ingress_fingerprint") != fingerprint:
+            raise UpdateError("ingress migration required: ingress changed after prepare")
+
     def prepare(self, identity):
         if not isinstance(identity, dict) or identity.get("role") != self.manifest["role"]:
             raise UpdateError("unverified node identity")
@@ -297,6 +396,7 @@ class Transaction:
             if self.state.get("migrate_retired_spec", False) != migrate:
                 raise UpdateError("spec conversion acknowledgement differs from prepared transaction")
             if self.state["phase"] == "activated":
+                self.validate_prepared_ingress()
                 self.validate_running()
                 if digest(Path(SPEC)) != self.state["candidate_spec_sha256"]:
                     raise UpdateError("relay spec differs from completed transaction")
@@ -307,9 +407,11 @@ class Transaction:
             if self.state["phase"] != "prepared":
                 raise UpdateError("transaction already started; inspect status")
             self.validate_originals()
+            self.validate_prepared_ingress()
             self.validate_running()
             return
         spec = current_schema_candidate(installed) if migrate else copy.deepcopy(installed)
+        ingress_fingerprint = self.validate_ingress(installed)
         self.validate_running()
         # Stage is root-private. systemd-run's service user must be able to
         # execute a check without weakening its directory permissions.
@@ -350,7 +452,7 @@ class Transaction:
         self.state = {"manifest": self.manifest, "previous": hashes,
                       "spec_sha256": hashlib.sha256(original).hexdigest(),
                       "candidate_spec_sha256": digest(next_spec), "phase": "prepared",
-                      "migrate_retired_spec": migrate}
+                      "migrate_retired_spec": migrate, "ingress_fingerprint": ingress_fingerprint}
         self.phase("prepared")
 
     def validate_originals(self):
@@ -399,6 +501,7 @@ class Transaction:
             raise UpdateError("only a prepared transaction can activate; inspect status")
         self.validate_originals()
         self.validate_running()
+        self.validate_prepared_ingress()
         self.phase("stopping")
         try:
             self.stop()

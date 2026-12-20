@@ -323,13 +323,10 @@ func TestCacheOnlyRealStartupRestartFailoverAndJournal(t *testing.T) {
 				map[string]any{
 					"protocol": "vless",
 					"settings": map[string]any{
-						"vnext": []any{
-							map[string]any{
-								"address": "127.0.0.1",
-								"port":    spec.VLESSPort,
-								"users":   []any{map[string]any{"id": owner.Routes[0].UUID, "encryption": "none"}},
-							},
-						},
+						"address":    "127.0.0.1",
+						"port":       spec.VLESSPort,
+						"id":         owner.Routes[0].UUID,
+						"encryption": "none",
 					},
 					"streamSettings": map[string]any{"network": "tcp", "security": "none"},
 				},

@@ -24,7 +24,7 @@ func (fakeRawConn) Write(func(uintptr) bool) error { return nil }
 
 func TestRenderInterfaceBindsAllNetworkOutbounds(t *testing.T) {
 	input := []byte(`{"outbounds":[{"protocol":"freedom"},
-{"protocol":"socks","settings":{"servers":[{"address":"192.0.2.10","port":1080}]},"streamSettings":{"network":"tcp"}},
+{"protocol":"socks","settings":{"address":"192.0.2.10","port":1080},"streamSettings":{"network":"tcp"}},
 {"protocol":"blackhole"}]}`)
 	data, err := render(input, "primary_xhttp_tls", "127.0.0.1:10808", "127.0.0.1:10809", "lo")
 	if err != nil {

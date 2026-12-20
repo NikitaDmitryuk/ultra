@@ -6,7 +6,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/xtls/reality v0.0.0-20261108101329-4bb46b2afd8b
-	github.com/xtls/xray-core v1.260327.1-0.20261109052709-676eaf66f8f0
+	github.com/xtls/xray-core v1.260327.1-0.20261208203704-61fc41d27e4e
 	go.etcd.io/bbolt v1.5.1
 	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
@@ -19,7 +19,7 @@ require (
 )
 
 require (
-	github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e // indirect
+	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a // indirect
 	github.com/ghodss/yaml v1.0.1-0.20220118164431-d8423dcdf344 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/gorilla/websocket v1.5.3 // indirect

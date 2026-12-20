@@ -30,6 +30,7 @@ func (r *RouteRepo) Attach(ctx context.Context, users []auth.User) ([]auth.User,
 		byOwner[userUUID] = append(
 			byOwner[userUUID],
 			auth.RouteCredential{
+				Purpose:    row.Purpose,
 				UUID:       fromPGUUID(row.Uuid),
 				LocationID: fromPGUUID(row.LocationID),
 				Name:       row.Name,
@@ -73,6 +74,12 @@ func (r *RouteRepo) Attach(ctx context.Context, users []auth.User) ([]auth.User,
 	return users, nil
 }
 func (r *RouteRepo) Publish(ctx context.Context, region, name, exitID string) error {
+	return r.PublishWithGaming(ctx, region, name, exitID, false)
+}
+
+// PublishWithGaming publishes only capabilities already verified by provisioning.
+// Applied remains false until the bridge acknowledges the new credential set.
+func (r *RouteRepo) PublishWithGaming(ctx context.Context, region, name, exitID string, gaming bool) error {
 	tx, e := r.db.Pool.Begin(ctx)
 	if e != nil {
 		return e
@@ -91,9 +98,9 @@ func (r *RouteRepo) Publish(ctx context.Context, region, name, exitID string) er
 	if location != nil {
 		id = *location
 	}
-	_, e = tx.Exec(ctx, `INSERT INTO vpn_locations(id,provider_region,name,exit_id,published) VALUES($1,$2,$3,$4,true)
- ON CONFLICT(provider_region) DO UPDATE SET name=EXCLUDED.name,exit_id=EXCLUDED.exit_id,published=true,
- applied=CASE WHEN vpn_locations.exit_id IS NOT DISTINCT FROM EXCLUDED.exit_id AND vpn_locations.published THEN vpn_locations.applied ELSE false END`, id, region, name, exitID)
+	_, e = tx.Exec(ctx, `INSERT INTO vpn_locations(id,provider_region,name,exit_id,published,gaming_enabled) VALUES($1,$2,$3,$4,true,$5)
+ ON CONFLICT(provider_region) DO UPDATE SET name=EXCLUDED.name,exit_id=EXCLUDED.exit_id,published=true,gaming_enabled=EXCLUDED.gaming_enabled,
+ applied=CASE WHEN vpn_locations.exit_id IS NOT DISTINCT FROM EXCLUDED.exit_id AND vpn_locations.published AND vpn_locations.gaming_enabled=EXCLUDED.gaming_enabled THEN vpn_locations.applied ELSE false END`, id, region, name, exitID, gaming)
 	if e != nil {
 		return e
 	}
@@ -104,11 +111,20 @@ func (r *RouteRepo) Publish(ctx context.Context, region, name, exitID string) er
 	}
 	_, e = tx.Exec(
 		ctx,
-		`INSERT INTO vpn_route_credentials(uuid,user_uuid,location_id) SELECT gen_random_uuid(),uuid,$1 FROM users WHERE kind='vless' AND NOT EXISTS(SELECT 1 FROM service_access s WHERE s.account_id=users.account_id) ON CONFLICT DO NOTHING`,
-		id,
+		`INSERT INTO vpn_route_credentials(uuid,user_uuid,location_id,purpose)
+ SELECT gen_random_uuid(),u.uuid,$1,p.purpose FROM users u
+ CROSS JOIN (VALUES ('ordinary'),('gaming')) p(purpose)
+ WHERE u.kind='vless' AND (p.purpose='ordinary' OR $2)
+ AND NOT EXISTS(SELECT 1 FROM service_access s WHERE s.account_id=u.account_id) ON CONFLICT DO NOTHING`,
+		id, gaming,
 	)
 	if e != nil {
 		return e
+	}
+	if !gaming {
+		if _, e = tx.Exec(ctx, `DELETE FROM vpn_route_credentials WHERE location_id=$1 AND purpose='gaming'`, id); e != nil {
+			return e
+		}
 	}
 	return tx.Commit(ctx)
 }
@@ -127,7 +143,18 @@ func (r *RouteRepo) Unpublish(ctx context.Context, exitID string) error {
 	if err != nil {
 		return err
 	}
-	return r.db.Queries.UnpublishExitRoutes(ctx, id)
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(817365007)`); err != nil {
+		return err
+	}
+	if err = r.db.Queries.WithTx(tx).UnpublishExitRoutes(ctx, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 func (r *RouteRepo) SetPin(ctx context.Context, exitID, pin string) error {
 	id, err := toPGUUID(exitID)

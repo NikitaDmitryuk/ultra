@@ -502,6 +502,44 @@ test("reopened member polls a reissue even when access is not pending", async ()
   assert.ok(p.timers.length > 0);
   assert.match(p.el("#app").innerHTML, /Перевыпуск выполняется/);
 });
+test("new Vultr gaming option defaults off and is carried into price confirmation", async () => {
+  const p = page(false, {
+    "/api/me": { is_admin: true },
+    "/api/members": [],
+    "/api/cloud/catalog": { gaming_ready: true, regions: [{ id: "waw", city: "Warsaw", country: "PL" }] },
+    "/api/cloud/offers": {
+      id: "offer",
+      region: { city: "Warsaw" },
+      plan: { id: "vc2-1c-1gb", bandwidth: 1000 },
+      price: { monthly_cost: 5, hourly_cost: 0.007 },
+      gaming_enabled: true,
+    },
+  });
+  await flush();
+  await vm.runInContext('serverOffer("")', p.context);
+  const firstModal = p.el("#dialog").innerHTML;
+  assert.match(firstModal, /gaming-enabled/);
+  assert.doesNotMatch(firstModal, /gaming-enabled[^>]*checked/);
+  p.el("#region").value = "waw";
+  p.el("#gaming-enabled").checked = true;
+  await p.el("#quote").click();
+  const request = p.calls.find((call) => call.path === "/api/cloud/offers");
+  assert.equal(JSON.parse(request.options.body).gaming_enabled, true);
+  assert.match(p.el("#dialog").innerHTML, /Игровой профиль будет включён/);
+});
+
+test("new Vultr gaming option stays disabled until backend readiness is confirmed", async () => {
+  const p = page(false, {
+    "/api/me": { is_admin: true },
+    "/api/members": [],
+    "/api/cloud/catalog": { gaming_ready: false, regions: [{ id: "waw", city: "Warsaw", country: "PL" }] },
+  });
+  await flush();
+  await vm.runInContext('serverOffer("")', p.context);
+  assert.match(p.el("#dialog").innerHTML, /gaming-enabled[^>]*disabled/);
+  assert.match(p.el("#dialog").innerHTML, /Gaming пока недоступен/);
+});
+
 test("Vultr displays server DTO price and replica state", async () => {
   const p = page(false, {
     "/api/me": { is_admin: true },

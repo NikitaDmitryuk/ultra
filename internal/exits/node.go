@@ -30,6 +30,9 @@ func OutboundTag(id string) string {
 	return "to-exit-" + id
 }
 
+// GamingOutboundTag returns the dedicated QUIC transport tag for a gaming exit.
+func GamingOutboundTag(id string) string { return "gaming-to-exit-" + id }
+
 // DialAddr returns host:port for TCP probes.
 func (n Node) DialAddr() string {
 	return fmt.Sprintf("%s:%d", n.Address, n.Port)

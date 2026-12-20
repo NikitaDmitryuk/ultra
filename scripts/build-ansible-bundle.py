@@ -14,7 +14,7 @@ AGE_SHA256 = {
     'arm64': '2d6f8a8c3eb30f365103993601a71fce71e57eeccf6a4c43c42192f899eab436',
 }
 SOURCE_ROOTS = ['ansible.cfg', 'requirements.txt', 'controller.py', 'playbooks', 'roles',
-                'library', 'callback_plugins', 'module_utils']
+                'library', 'callback_plugins', 'module_utils', 'files']
 
 
 def age_name(architecture):

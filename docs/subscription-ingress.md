@@ -31,6 +31,14 @@ Nginx разделяет HTTPS на 443 по имени: один vhost пере
 фиксированная безопасная категория, не включая адрес или имя хоста.
 HTTP access logs подписок отключены: URL содержит токен доступа.
 
+Корневой HTTPS URL и fallback для неизвестных путей показывают одну нейтральную
+страницу закрытого developer workspace. XHTTP admission и Hysteria2 masquerade
+используют тот же локальный ответ для неверных учётных данных. Telegram Mini App
+и API остаются на отдельном subscription-vhost, который проксирует все пути в bot
+service; fallback ingress не перехватывает этот домен. Публичный корень обслуживает
+только workspace-страницу, Telegram открывает административную Mini App по `/app`,
+а личный кабинет остаётся на `/member`.
+
 ## Сохранённый отдельный вход
 
 `automation.ingress.forward_host`, формируемый из `BOT_INGRESS_IP`, сохраняет

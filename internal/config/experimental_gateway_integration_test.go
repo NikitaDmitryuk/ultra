@@ -87,8 +87,7 @@ func TestExperimentalGatewayTLSAuthAccountingAndRestart(t *testing.T) {
 		} else {
 			export, _ := BuildClientExport(spec, user)
 			outbound = export.XRayOutboundJSON
-			next := outbound["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)
-			next["port"] = spec.PrimaryXHTTP.BackendPort
+			outbound["settings"].(map[string]any)["port"] = spec.PrimaryXHTTP.BackendPort
 			stream := outbound["streamSettings"].(map[string]any)
 			stream["security"] = "none"
 			delete(stream, "tlsSettings")

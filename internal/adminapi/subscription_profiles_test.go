@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
@@ -107,6 +108,35 @@ func TestSubscriptionUsesSingleConfiguredXHTTPTransport(t *testing.T) {
 	}
 }
 
+func TestGamingSubscriptionUsesHysteriaAndCountryOnlyName(t *testing.T) {
+	spec := &config.Spec{
+		Role:       config.RoleBridge,
+		PublicHost: "bridge.example",
+		VLESSPort:  443,
+		PrimaryXHTTP: &config.PrimaryXHTTPIngress{
+			Host: "bridge.example", BackendPort: 18080, Published: config.BoolPtr(true),
+			PublicXHTTPTLSSpec: config.PublicXHTTPTLSSpec{Port: 443, ServerName: "bridge.example", Path: "/connect"},
+		},
+	}
+	exit := "gaming-exit"
+	user := auth.User{UUID: "owner", Routes: []auth.RouteCredential{{
+		UUID: "gaming-route", LocationID: "gaming-location", Name: "Warsaw, Poland",
+		ExitID: &exit, Published: true, Purpose: auth.RouteGaming,
+	}}}
+	nodes := []exits.Node{{ID: exit, Enabled: true, CountryCode: "PL", CountryName: "Poland", City: "Warsaw"}}
+	uris, err := subscriptionURIs(spec, user, nodes, nil, "")
+	if err != nil || len(uris) != 2 {
+		t.Fatalf("profiles=%d err=%v", len(uris), err)
+	}
+	uri, err := url.Parse(uris[1])
+	if err != nil || uri.Scheme != "hysteria2" || uri.User.Username() != "gaming-route" {
+		t.Fatalf("gaming profile URI=%q err=%v", uris[1], err)
+	}
+	if !strings.Contains(uri.Fragment, "Gaming · Польша") || strings.Contains(uri.Fragment, "Warsaw") {
+		t.Fatalf("gaming profile should show country only: %q", uri.Fragment)
+	}
+}
+
 func TestHappProfilesPreserveRouteCredentials(t *testing.T) {
 	spec := &config.Spec{DevMode: true, PublicHost: "primary.example", VLESSPort: 443, SubscriptionBridges: []config.SubscriptionBridge{
 		{ID: "a", Host: "a.example", Port: 443, ServerName: "a.example", Path: "/connect"},
@@ -140,7 +170,7 @@ func TestHappProfilesPreserveRouteCredentials(t *testing.T) {
 			if out["protocol"] != "vless" {
 				continue
 			}
-			credential := out["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)["users"].([]any)[0].(map[string]any)["id"]
+			credential := out["settings"].(map[string]any)["id"]
 			want := "owner"
 			if i == 1 {
 				want = "country"

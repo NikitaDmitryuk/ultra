@@ -61,6 +61,9 @@ install -o ultra-relay -g ultra-relay -m 0600 "$lineage/fullchain.pem" "$stage/f
 install -o ultra-relay -g ultra-relay -m 0600 "$lineage/privkey.pem" "$stage/privkey.pem"
 mv -f "$stage/fullchain.pem" /etc/ultra-relay/fullchain.pem
 mv -f "$stage/privkey.pem" /etc/ultra-relay/privkey.pem
+# The same pair terminates the public Exit TLS connection in Nginx.
+nginx -t
+systemctl reload nginx.service
 # Xray loads the pair once. No leaf pin is distributed: clients verify CA + name.
 if [ "${ULTRA_TUNNEL_BOOTSTRAP:-}" != 1 ] && systemctl is-active --quiet ultra-relay.service; then
     systemctl restart ultra-relay.service

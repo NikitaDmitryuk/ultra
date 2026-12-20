@@ -4,9 +4,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -23,6 +25,8 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 
 	_ "github.com/xtls/xray-core/main/distro/all"
+	_ "github.com/xtls/xray-core/proxy/hysteria"
+	_ "github.com/xtls/xray-core/transport/internet/hysteria"
 )
 
 func main() {
@@ -173,6 +177,10 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	var exitLandingServer *http.Server
+	var exitLandingDone chan error
+	var exitAdmissionServer *http.Server
+	var exitAdmissionDone chan error
 
 	switch spec.Role {
 	case config.RoleBridge:
@@ -182,6 +190,21 @@ func main() {
 		}
 
 	case config.RoleExit:
+		landingServer, landingListener, landingErr := makeLandingServer(spec.VLESSPort + 2)
+		if landingErr != nil {
+			log.Error("landing listener unavailable")
+			os.Exit(1)
+		}
+		exitLandingServer = landingServer
+		exitLandingDone = make(chan error, 1)
+		go func() {
+			err := landingServer.Serve(landingListener)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("landing listener failed", "code", "landing_listener_failed")
+				stop()
+			}
+			exitLandingDone <- err
+		}()
 		pingPort := 0
 		if spec.ExitPing {
 			responder, pingErr := exitping.Start()
@@ -201,6 +224,25 @@ func main() {
 			log.Error("start xray", "err", err)
 			os.Exit(1)
 		}
+		_, admissionServer, admissionListener, admissionErr := makeXHTTPAdmission(spec)
+		if admissionErr != nil {
+			log.Error("XHTTP admission listener unavailable")
+			_ = runner.Close()
+			_ = landingServer.Close()
+			os.Exit(1)
+		}
+		if admissionServer != nil {
+			exitAdmissionServer = admissionServer
+			exitAdmissionDone = make(chan error, 1)
+			go func() {
+				err := admissionServer.Serve(admissionListener)
+				if err != nil && !errors.Is(err, http.ErrServerClosed) {
+					log.Error("XHTTP admission listener failed", "code", "xhttp_admission_listener_failed")
+					stop()
+				}
+				exitAdmissionDone <- err
+			}()
+		}
 		log.Info("exit node xray started")
 
 	default:
@@ -209,6 +251,18 @@ func main() {
 	}
 
 	<-ctx.Done()
+	if exitAdmissionServer != nil {
+		_ = exitAdmissionServer.Close()
+		if err := <-exitAdmissionDone; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("XHTTP admission listener shutdown failed", "code", "xhttp_admission_listener_shutdown_failed")
+		}
+	}
+	if exitLandingServer != nil {
+		_ = exitLandingServer.Close()
+		if err := <-exitLandingDone; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("landing listener shutdown failed", "code", "landing_listener_shutdown_failed")
+		}
+	}
 	log.Info("shutting down")
 	_ = runner.Close()
 }

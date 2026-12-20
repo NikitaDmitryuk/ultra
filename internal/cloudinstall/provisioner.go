@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/cloud"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/db"
@@ -22,6 +23,7 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 	"github.com/NikitaDmitryuk/ultra/internal/install"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
+	"github.com/google/uuid"
 )
 
 type ExitConfigurer interface {
@@ -40,6 +42,20 @@ type Provisioner struct {
 	Apply                                func(context.Context) error
 	Refresh                              func(context.Context) error
 	RefreshQuota                         func(context.Context) error
+}
+
+func (p *Provisioner) GamingReady() bool {
+	if p == nil || p.Configurer == nil || p.API == nil || p.DB == nil || p.Bridge == nil || p.Routes == nil ||
+		!p.Bridge.PrimaryXHTTPIsPublished() {
+		return false
+	}
+	for _, path := range []string{"/etc/ultra-relay/ingress-fullchain.pem", "/etc/ultra-relay/ingress-privkey.pem"} {
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Provisioner) port() int {
@@ -108,7 +124,7 @@ func (p *Provisioner) Prepare(ctx context.Context, op *cloud.Operation) (cloud.C
 	if e != nil {
 		return cloud.CreateRequest{}, e
 	}
-	firewall, e := p.API.EnsureFirewall(ctx, op.ID, p.BridgeIP, p.port())
+	firewall, e := p.API.EnsureFirewall(ctx, op.ID, p.BridgeIP, p.port(), op.Offer.GamingEnabled)
 	if e != nil {
 		return cloud.CreateRequest{}, e
 	}
@@ -152,8 +168,10 @@ func (p *Provisioner) node(ctx context.Context, op *cloud.Operation, instance cl
 	return n, e
 }
 
-func (p *Provisioner) exitSpec(node exits.Node) config.Spec {
+func (p *Provisioner) exitSpec(node exits.Node, gaming ...bool) config.Spec {
+	gamingEnabled := len(gaming) > 0 && gaming[0]
 	spec := config.Spec{
+		GamingEnabled: gamingEnabled,
 		SchemaVersion: config.CurrentSpecSchemaVersion, Role: config.RoleExit,
 		ExitPing:      p.Bridge.ExitPing,
 		ListenAddress: "0.0.0.0", VLESSPort: node.Port,
@@ -286,7 +304,7 @@ func (p *Provisioner) reconcileReinstallFirewall(
 		op.FirewallID == "" {
 		return errors.New("reinstall firewall inputs invalid")
 	}
-	firewall, err := p.API.EnsureFirewall(ctx, op.ID, bridgeIPv4, node.Port)
+	firewall, err := p.API.EnsureFirewall(ctx, op.ID, bridgeIPv4, node.Port, op.Offer.GamingEnabled)
 	if err != nil {
 		return err
 	}
@@ -326,7 +344,7 @@ func (p *Provisioner) Install(ctx context.Context, op *cloud.Operation, instance
 		defer release()
 		request = deployansible.ExitRequest{
 			Host: instance.IP, User: "root", Identity: p.Identity, KnownHosts: remote.KnownHosts,
-			BridgeIPv4: p.BridgeIP, Spec: p.exitSpec(node),
+			BridgeIPv4: p.BridgeIP, Spec: p.exitSpec(node, op.Offer.GamingEnabled),
 		}
 		binary, request, e = p.reinstallInputs(op, request)
 		if e != nil {
@@ -380,7 +398,7 @@ func (p *Provisioner) Install(ctx context.Context, op *cloud.Operation, instance
 	if !op.Reinstall {
 		request = deployansible.ExitRequest{
 			Host: instance.IP, User: "root", Identity: p.Identity, KnownHosts: remote.KnownHosts,
-			BridgeIPv4: p.BridgeIP, Spec: p.exitSpec(node),
+			BridgeIPv4: p.BridgeIP, Spec: p.exitSpec(node, op.Offer.GamingEnabled),
 		}
 	}
 	if e = request.Spec.Validate(); e != nil {
@@ -557,7 +575,11 @@ func (p *Provisioner) Verify(ctx context.Context, op *cloud.Operation, instance 
 	node.Enabled = true
 	spec := *p.Bridge
 	spec.Stats = nil
-	data, e := config.BuildBridgeXRayJSON(&spec, nil, []exits.Node{node}, node.ID, "none")
+	users := []auth.User{}
+	if op.Offer.GamingEnabled {
+		users = append(users, auth.User{UUID: uuid.NewString(), Kind: "vless", RoutePurpose: auth.RouteGaming, EffectiveExitID: node.ID})
+	}
+	data, e := config.BuildBridgeXRayJSON(&spec, users, []exits.Node{node}, node.ID, "none")
 	if e != nil {
 		return e
 	}
@@ -579,6 +601,9 @@ func (p *Provisioner) Verify(ctx context.Context, op *cloud.Operation, instance 
 	}
 	defer runner.Close() //nolint:errcheck
 	return verifyTunnelWithRetry(ctx, func(probeCtx context.Context) exits.Health {
+		if op.Offer.GamingEnabled {
+			return runner.ProbeGamingExit(probeCtx, node, spec.HealthTargets())
+		}
 		return runner.ProbeExit(probeCtx, node, spec.HealthTargets())
 	})
 }
@@ -721,14 +746,8 @@ func (p *Provisioner) Publish(ctx context.Context, op *cloud.Operation) error {
 	if _, e := repo.Update(ctx, op.ExitID, exits.UpdatePatch{Enabled: &enabled}); e != nil {
 		return e
 	}
-	published, e := p.Routes.IsPublished(ctx, op.Offer.Region.ID, op.ExitID)
-	if e != nil {
+	if e := p.Routes.PublishWithGaming(ctx, op.Offer.Region.ID, op.Offer.Region.City+", "+op.Offer.Region.Country, op.ExitID, op.Offer.GamingEnabled); e != nil {
 		return e
-	}
-	if !published {
-		if e := p.Routes.Publish(ctx, op.Offer.Region.ID, op.Offer.Region.City+", "+op.Offer.Region.Country, op.ExitID); e != nil {
-			return e
-		}
 	}
 	if e := p.Exits.Refresh(ctx); e != nil {
 		return e

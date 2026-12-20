@@ -70,15 +70,13 @@
     - { path: /var/www/ultra-acme, mode: "0755" }
     - { path: /var/www/ultra-site, mode: "0755" }
     - { path: /etc/letsencrypt/renewal-hooks/deploy, mode: "0755" }
-- name: Install neutral ingress landing page
+- name: Install private developer workspace landing page
   ansible.builtin.copy:
-    content: |
-      <!doctype html><meta charset="utf-8"><title>Service</title><p>Service available.</p>
+    content: "{{ lookup('file', role_path ~ '/../../files/landing.html') }}"
     dest: /var/www/ultra-site/index.html
     owner: root
     group: root
     mode: "0644"
-    force: false
 - name: Reconcile owned DNS before certificate issuance
   ansible.builtin.include_role:
     name: dns
@@ -219,6 +217,14 @@
     - ingress_action in ['activate', 'cutover']
     - ultra_subscription_enabled | default(false) | bool
     - ultra_subscription_domain != ultra_ingress.domain
+- name: Append the checked Admission ingress contract receipt
+  ansible.builtin.set_fact:
+    ingress_owned_files: >-
+      {{ ingress_owned_files + [{'path': '/etc/ultra-relay/ingress-contract.json',
+         'content': {'version': 1, 'role': 'bridge', 'config_path': '/etc/nginx/conf.d/ultra-vpn.conf',
+                     'config_sha256': (lookup('template', 'primary.conf.j2') | hash('sha256'))} | to_nice_json,
+         'mode': '0600'}] }}
+  when: ingress_action in ['activate', 'cutover']
 - name: Read saved old primary listener for domain cutover
   ansible.builtin.slurp:
     src: "{{ ingress_transition.site_before }}"
@@ -281,6 +287,22 @@
       ansible.builtin.command:
         argv: [nginx, -t]
       changed_when: false
+    - name: Install current bridge Gaming certificate before relay activation
+      ansible.builtin.copy:
+        remote_src: true
+        src: "/etc/letsencrypt/live/{{ ingress_transition.profile.server_name }}/{{ item.src }}"
+        dest: "/etc/ultra-relay/ingress-{{ item.dest }}"
+        owner: ultra-relay
+        group: ultra-relay
+        mode: "0600"
+      loop:
+        - { src: fullchain.pem, dest: fullchain.pem }
+        - { src: privkey.pem, dest: privkey.pem }
+      when:
+        - ultra_spec.role == 'bridge'
+        - ingress_action in ['activate', 'cutover', 'rollback']
+      no_log: true
+      diff: false
     - name: Commit checked relay specification
       ultra_ingress_state:
         directory: "{{ ultra_ingress_transaction }}"
@@ -368,6 +390,32 @@
         action: "{{ ingress_action }}"
         phase: rollback
       no_log: true
+    - name: Read restored relay specification for certificate rollback
+      ansible.builtin.slurp:
+        src: /etc/ultra-relay/spec.json
+      register: ingress_restored_spec_raw
+      no_log: true
+    - name: Decode restored relay specification for certificate rollback
+      ansible.builtin.set_fact:
+        ingress_restored_spec: "{{ ingress_restored_spec_raw.content | b64decode | from_json }}"
+      no_log: true
+    - name: Restore bridge Gaming certificate matching the restored specification
+      ansible.builtin.copy:
+        remote_src: true
+        src: "/etc/letsencrypt/live/{{ ingress_restored_spec.primary_xhttp.server_name }}/{{ item.src }}"
+        dest: "/etc/ultra-relay/ingress-{{ item.dest }}"
+        owner: ultra-relay
+        group: ultra-relay
+        mode: "0600"
+      loop:
+        - { src: fullchain.pem, dest: fullchain.pem }
+        - { src: privkey.pem, dest: privkey.pem }
+      when:
+        - ingress_restored_spec.role == 'bridge'
+        - ingress_restored_spec.primary_xhttp is defined
+        - ingress_restored_spec.primary_xhttp.published | default(true) | bool
+      no_log: true
+      diff: false
     - name: Validate restored Nginx configuration
       ansible.builtin.command:
         argv: [nginx, -t]

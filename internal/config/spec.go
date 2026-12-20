@@ -85,6 +85,8 @@ type StatsSpec struct {
 
 // Spec is relay deployment configuration (JSON file: -spec flag).
 type Spec struct {
+	// GamingEnabled adds the private bridge-to-exit Hysteria2 transport on a managed gaming exit.
+	GamingEnabled bool `json:"gaming_enabled,omitempty"`
 	// ExitPing enables the synthetic HTTP probe through the user's effective exit.
 	ExitPing bool `json:"exit_ping,omitempty"`
 	// HappProviderID is a stable public provider identifier for Happ metadata.
@@ -382,6 +384,9 @@ func (s *Spec) Validate() error {
 	if s.Role != RoleBridge && s.Role != RoleExit {
 		return errors.New("config: role must be bridge or exit")
 	}
+	if s.GamingEnabled && s.Role != RoleExit {
+		return errors.New("config: gaming_enabled is only valid on exit role")
+	}
 	if s.TunnelTLSProvision != "" {
 		allowed := []TunnelTLSProvision{TunnelTLSACME, TunnelTLSUserProv, TunnelTLSSelfSigned}
 		if !slices.Contains(allowed, s.TunnelTLSProvision) {
@@ -393,7 +398,11 @@ func (s *Spec) Validate() error {
 			return errors.New("config: managed tunnel TLS requires aligned HTTP host and TLS server name")
 		}
 	}
-	if s.VLESSPort <= 0 || s.VLESSPort > 65535 {
+	maxVLESSPort := 65533
+	if s.Role == RoleExit && !s.DevMode {
+		maxVLESSPort = 65532
+	}
+	if s.VLESSPort <= 0 || s.VLESSPort > maxVLESSPort {
 		return errors.New("config: invalid vless_port")
 	}
 	if s.ListenAddress == "" {

@@ -366,8 +366,7 @@ func TestRenderDesiredStateReusePreservesBridgeMaterial(t *testing.T) {
 	}
 	for _, raw := range profile["outbounds"].([]any)[1:] {
 		out := raw.(map[string]any)
-		server := out["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)
-		credential := server["users"].([]any)[0].(map[string]any)["id"]
+		credential := out["settings"].(map[string]any)["id"]
 		if credential != user.UUID {
 			t.Fatal("rendered profile changed user credential")
 		}

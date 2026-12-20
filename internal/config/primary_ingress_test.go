@@ -17,7 +17,7 @@ func TestPrimaryIngressPublicationAndListeners(t *testing.T) {
 		BackendPort:        18080,
 		PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: 443, ServerName: "site.example", Path: "/connect"},
 	}
-	s.GatewayVLESSPort = 18081
+	s.GatewayVLESSPort = 18084
 	u := auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", IsActive: true}
 	exp, err := BuildSubscriptionExport(s, u, "")
 	if err != nil {

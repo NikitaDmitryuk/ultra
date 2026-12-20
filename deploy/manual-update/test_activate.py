@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -128,6 +129,7 @@ class ActivationTests(unittest.TestCase):
                     patch.object(activate, "JOURNAL", str(journal)), patch.object(activate, "regular"),
                     patch.object(activate.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=os.getuid())),
                     patch.object(tx, "validate_running"), patch.object(tx, "relay_command"),
+                    patch.object(tx, "validate_ingress", return_value="fixture-ingress"),
                     patch.object(tx, "stop") as stop, patch.object(tx, "start"),
                     patch.object(activate, "command", side_effect=check_candidate),
                     patch.object(activate, "copy_binary", side_effect=shutil.copy2),
@@ -141,6 +143,7 @@ class ActivationTests(unittest.TestCase):
                     self.assertEqual(original, spec.read_bytes())
                     self.assertEqual(original, (stage / "previous/spec.json").read_bytes())
                     self.assertTrue(tx.state["migrate_retired_spec"])
+                    self.assertEqual("fixture-ingress", tx.state["ingress_fingerprint"])
                     with self.assertRaisesRegex(activate.UpdateError, "acknowledgement differs"):
                         tx.prepare(identity)
                     tx.install_candidate_spec()
@@ -214,6 +217,7 @@ class ActivationTests(unittest.TestCase):
             with (
                 patch.object(activate, "SPEC", str(spec)),
                 patch.object(tx, "validate_running"),
+                patch.object(tx, "validate_ingress", return_value="fixture-ingress"),
                 patch.object(tx, "relay_command"),
                 patch.object(activate, "command", side_effect=reject_grpc_candidate) as command,
                 patch.object(activate, "copy_binary") as copy_binary,
@@ -282,6 +286,7 @@ class ActivationTests(unittest.TestCase):
             with (
                 patch.object(tx, "validate_originals"),
                 patch.object(tx, "validate_running"),
+                patch.object(tx, "validate_prepared_ingress"),
                 patch.object(tx, "stop"),
                 patch.object(tx, "relay_command"),
                 patch.object(tx, "start", side_effect=activate.UpdateError("bot failed")),
@@ -300,6 +305,7 @@ class ActivationTests(unittest.TestCase):
             with (
                 patch.object(tx, "validate_originals"),
                 patch.object(tx, "validate_running"),
+                patch.object(tx, "validate_prepared_ingress"),
                 patch.object(tx, "stop"),
                 patch.object(tx, "relay_command", side_effect=activate.UpdateError("drain failed")),
                 patch.object(tx, "restore") as restore,
@@ -307,6 +313,106 @@ class ActivationTests(unittest.TestCase):
                 with self.assertRaisesRegex(activate.UpdateError, "activation failed"):
                     tx.activate()
             restore.assert_called_once_with(drain=False)
+
+    @contextlib.contextmanager
+    def ingress_fixture(self, role):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "ingress.conf"
+            marker = root / "ingress-contract.json"
+            installed = self.legacy_spec(role)
+            base = 18080 if role == "bridge" else 443
+            path = "/public" if role == "bridge" else "/tunnel"
+            admission = base + (1 if role == "bridge" else 3)
+            listen_port = installed["primary_xhttp"]["port"] if role == "bridge" else base
+            server_name = installed["primary_xhttp"]["server_name"] if role == "bridge" else "_"
+            cert = ("/etc/letsencrypt/live/" + server_name if role == "bridge" else "/etc/ultra-relay")
+            config.write_text(
+                "server {\nlisten " + str(listen_port) + " ssl http2;\nserver_name " + server_name + ";\n"
+                "location ^~ " + path + "/ { grpc_pass grpc://127.0.0.1:" + str(admission) + "; }\n"
+                "location = " + path + " { grpc_pass grpc://127.0.0.1:" + str(admission) + "; }\n"
+                "location / { proxy_pass http://127.0.0.1:" + str(base + 2) + "; }\n"
+                "grpc_set_header X-Ultra-Proxy 1;\ngrpc_set_header X-Forwarded-For $remote_addr;\n"
+                "ssl_certificate " + cert + "/fullchain.pem;\n"
+                "ssl_certificate_key " + cert + "/privkey.pem;\n}\n")
+            marker.write_text(json.dumps({"version": 1, "role": role, "config_path": str(config),
+                                          "config_sha256": activate.digest(config)}))
+            spec = root / "spec.json"
+            spec.write_text(json.dumps(installed))
+            tx = activate.Transaction(root, {"role": role, "sha256": {"ultra-relay": ""}})
+            connections = []
+
+            def connection(host, port, timeout):
+                self.assertEqual("127.0.0.1", host)
+                self.assertEqual(3, timeout)
+                response = SimpleNamespace(status=200, read=lambda _: b"<html>Workbench</html>",
+                                           getheader=lambda name: {"Content-Type": "text/html; charset=utf-8", "Server": "nginx"}[name])
+                return SimpleNamespace(request=lambda method, target: connections.append((port, method, target)),
+                                       getresponse=lambda: response, close=lambda: None)
+
+            def command(args, timeout=90):
+                if args == ["/usr/sbin/nginx", "-T"]:
+                    return ("# configuration file " + str(config) + ":\n" + config.read_text()).encode()
+                return b""
+
+            def regular(path, executable=False):
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
+                    raise activate.UpdateError("unsafe fixture file")
+                return info
+
+            with (patch.object(activate, "INGRESS_CONTRACT", marker),
+                  patch.object(activate, "INGRESS_CONFIG", {role: str(config)}),
+                  patch.object(activate, "SPEC", str(spec)),
+                  patch.object(activate, "regular", side_effect=regular),
+                  patch.object(activate, "command", side_effect=command) as commands,
+                  patch.object(activate.http.client, "HTTPConnection", side_effect=connection)):
+                yield tx, marker, config, connections, commands
+
+    def test_migrated_ingress_checks_receipt_effective_nginx_and_live_admission(self):
+        for role in ("bridge", "exit"):
+            with self.subTest(role=role), self.ingress_fixture(role) as (tx, marker, config, connections, commands):
+                self.assertEqual(64, len(tx.validate_ingress()))
+                base = 18080 if role == "bridge" else 443
+                self.assertEqual([base + 2, base + (1 if role == "bridge" else 3)], [x[0] for x in connections])
+                self.assertEqual(["systemctl", "is-active", "--quiet", "nginx.service"], commands.call_args_list[0].args[0])
+                self.assertIn(unittest.mock.call(["/usr/sbin/nginx", "-t"], 15), commands.call_args_list)
+
+    def test_legacy_ingress_and_conversion_flag_cannot_prepare_or_stop(self):
+        for convert in (False, True):
+            with self.subTest(convert=convert), self.ingress_fixture("exit") as (tx, marker, config, connections, commands):
+                marker.unlink()
+                with patch.object(tx, "stop") as stop, patch.object(tx, "validate_running") as running:
+                    with self.assertRaisesRegex(activate.UpdateError, "ingress migration required"):
+                        tx.prepare({"role": "exit", "uuid": "wanted", "port": 443, "migrate_retired_spec": convert})
+                stop.assert_not_called()
+                running.assert_not_called()
+                commands.assert_not_called()
+                self.assertIsNone(tx.state)
+                self.assertFalse((tx.stage / "previous").exists())
+
+    def test_ingress_marker_or_config_drift_after_prepare_prevents_stop(self):
+        for changed in ("marker", "config"):
+            with self.subTest(changed=changed), self.ingress_fixture("exit") as (tx, marker, config, connections, commands):
+                tx.state = {"phase": "prepared", "ingress_fingerprint": tx.validate_ingress()}
+                target = marker if changed == "marker" else config
+                target.write_text(target.read_text() + "\n")
+                with (patch.object(tx, "validate_originals"), patch.object(tx, "validate_running"),
+                      patch.object(tx, "stop") as stop):
+                    with self.assertRaisesRegex(activate.UpdateError, "ingress migration required"):
+                        tx.activate()
+                stop.assert_not_called()
+                self.assertEqual("prepared", tx.state["phase"])
+
+    def test_receipt_cannot_authorize_legacy_direct_xray_config(self):
+        with self.ingress_fixture("exit") as (tx, marker, config, connections, commands):
+            config.write_text(config.read_text().replace("127.0.0.1:446", "127.0.0.1:444"))
+            receipt = json.loads(marker.read_text())
+            receipt["config_sha256"] = activate.digest(config)
+            marker.write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(activate.UpdateError, "ingress migration required"):
+                tx.validate_ingress()
+            self.assertEqual([], connections)
 
 
 if __name__ == "__main__":

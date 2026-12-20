@@ -124,15 +124,10 @@ func (c *happAcceptance) rewrite(body []byte) ([]byte, error) {
 			if !ok {
 				return nil, errors.New("invalid settings")
 			}
-			next, ok := settings["vnext"].([]any)
-			if !ok || len(next) != 1 {
-				return nil, errors.New("invalid destinations")
-			}
-			destination, ok := next[0].(map[string]any)
-			if !ok {
+			if _, ok := settings["address"].(string); !ok {
 				return nil, errors.New("invalid destination")
 			}
-			destination["port"] = port
+			settings["port"] = port
 		}
 		if primary != 1 || reserve != 1 {
 			return nil, errors.New("both transports required")

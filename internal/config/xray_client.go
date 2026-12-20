@@ -4,7 +4,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
@@ -14,6 +16,7 @@ import (
 type ClientExport struct {
 	XRayOutboundJSON map[string]any `json:"xray_client_json"`
 	VLESSURI         string         `json:"vless_uri"`
+	HysteriaURI      string         `json:"hysteria_uri,omitempty"`
 	ClientAPIBaseURL string         `json:"client_api_base_url,omitempty"`
 }
 
@@ -26,8 +29,10 @@ type ClientProfileExport struct {
 	ID               string         `json:"id"`
 	Name             string         `json:"name"`
 	Transport        string         `json:"transport"`
+	Protocol         string         `json:"protocol,omitempty"`
 	XRayOutboundJSON map[string]any `json:"xray_client_json"`
 	VLESSURI         string         `json:"vless_uri"`
+	HysteriaURI      string         `json:"hysteria_uri,omitempty"`
 	FullConfigBase64 string         `json:"full_xray_config_base64"`
 	ClientAPIBaseURL string         `json:"client_api_base_url,omitempty"`
 }
@@ -102,19 +107,13 @@ func BuildClientExport(spec *Spec, user auth.User) (*ClientExport, error) {
 	w := fixedXrayProfile()
 	enc := w.VLESSEncryption
 	if spec.DevMode {
+		settings := map[string]any{"address": spec.PublicHost, "port": spec.VLESSPort}
+		for key, value := range vlessUserFields(spec, user.UUID) {
+			settings[key] = value
+		}
 		frag := map[string]any{
 			"protocol": "vless",
-			"settings": map[string]any{
-				"vnext": []any{
-					map[string]any{
-						"address": spec.PublicHost,
-						"port":    spec.VLESSPort,
-						"users": []any{
-							vlessUserFields(spec, user.UUID),
-						},
-					},
-				},
-			},
+			"settings": settings,
 			"streamSettings": map[string]any{
 				"network":  "tcp",
 				"security": "none",
@@ -182,6 +181,21 @@ func FullClientXRayJSON(spec *Spec, user auth.User) (vlessURI string, jsonBytes 
 
 // BuildClientProfiles exports only configured XHTTP TLS listeners.
 func buildTransportProfiles(spec *Spec, user auth.User) ([]ClientProfileExport, error) {
+	if user.RoutePurpose == auth.RouteGaming {
+		export, err := BuildHysteriaClientExport(spec, user)
+		if err != nil {
+			return nil, err
+		}
+		full, err := fullClientXRayJSONForOutbound(spec, user, export.XRayOutboundJSON)
+		if err != nil {
+			return nil, err
+		}
+		return []ClientProfileExport{{
+			EntryID: "primary", ID: "primary_hysteria2", Name: user.Name, Transport: "hysteria2", Protocol: "hysteria2",
+			XRayOutboundJSON: export.XRayOutboundJSON, HysteriaURI: export.HysteriaURI,
+			FullConfigBase64: base64.StdEncoding.EncodeToString(full),
+		}}, nil
+	}
 	exportSpec := spec
 	if spec != nil && spec.PrimaryXHTTP != nil && !spec.PrimaryXHTTPIsPublished() && !spec.DevMode && spec.PublicXHTTPTLS != nil {
 		fallback := *spec
@@ -198,18 +212,26 @@ func buildTransportProfiles(spec *Spec, user auth.User) ([]ClientProfileExport, 
 		if err != nil {
 			return err
 		}
-		profiles = append(
-			profiles,
-			ClientProfileExport{
-				EntryID:          "primary",
-				ID:               id,
-				Name:             name,
-				Transport:        transport,
-				XRayOutboundJSON: exp.XRayOutboundJSON,
-				VLESSURI:         exp.VLESSURI,
-				FullConfigBase64: base64.StdEncoding.EncodeToString(full),
-			},
-		)
+		protocol := "vless"
+		uri := exp.VLESSURI
+		if exp.HysteriaURI != "" {
+			protocol, uri = "hysteria2", exp.HysteriaURI
+		}
+		profile := ClientProfileExport{
+			EntryID:          "primary",
+			ID:               id,
+			Name:             name,
+			Transport:        transport,
+			Protocol:         protocol,
+			XRayOutboundJSON: exp.XRayOutboundJSON,
+			FullConfigBase64: base64.StdEncoding.EncodeToString(full),
+		}
+		if protocol == "hysteria2" {
+			profile.HysteriaURI = uri
+		} else {
+			profile.VLESSURI = uri
+		}
+		profiles = append(profiles, profile)
 		return nil
 	}
 	if !spec.PrimaryXHTTPIsPublished() && (spec.PublicXHTTPTLS == nil || spec.DevMode) {
@@ -268,10 +290,18 @@ func BuildClientProfiles(spec *Spec, user auth.User) ([]ClientProfileExport, err
 	}
 	decorate := func(p *ClientProfileExport, prefix string) {
 		p.Name = prefix + " · " + p.Name
-		uri, err := url.Parse(p.VLESSURI)
+		rawURI := p.VLESSURI
+		if p.Protocol == "hysteria2" {
+			rawURI = p.HysteriaURI
+		}
+		uri, err := url.Parse(rawURI)
 		if err == nil {
 			uri.Fragment = p.Name
-			p.VLESSURI = uri.String()
+			if p.Protocol == "hysteria2" {
+				p.HysteriaURI = uri.String()
+			} else {
+				p.VLESSURI = uri.String()
+			}
 		}
 	}
 	for i := range base {
@@ -286,6 +316,7 @@ func BuildClientProfiles(spec *Spec, user auth.User) ([]ClientProfileExport, err
 		}
 		alias := user
 		alias.UUID = route.UUID
+		alias.RoutePurpose = route.Purpose
 		alias.Routes = nil
 		profiles, err := buildTransportProfiles(spec, alias)
 		if err != nil {
@@ -295,7 +326,12 @@ func BuildClientProfiles(spec *Spec, user auth.User) ([]ClientProfileExport, err
 			profiles[i].ID = "location/" + route.LocationID + "/" + profiles[i].ID
 			profiles[i].LocationID = route.LocationID
 			profiles[i].RouteID = route.LocationID
-			decorate(&profiles[i], route.Name)
+			name := route.Name
+			if route.Purpose == auth.RouteGaming {
+				parts := strings.Split(name, ",")
+				name = "🎮 Gaming · " + strings.TrimSpace(parts[len(parts)-1])
+			}
+			decorate(&profiles[i], name)
 		}
 		base = append(base, profiles...)
 	}
@@ -305,6 +341,9 @@ func BuildClientProfiles(spec *Spec, user auth.User) ([]ClientProfileExport, err
 // BuildSubscriptionExport selects one configured TLS transport without expanding routes
 // or rendering full client configs.
 func BuildSubscriptionExport(spec *Spec, user auth.User, transport string) (*ClientExport, error) {
+	if user.RoutePurpose == auth.RouteGaming {
+		return BuildHysteriaClientExport(spec, user)
+	}
 	if transport == "xhttp-tls" {
 		if spec.PrimaryXHTTPIsPublished() {
 			return buildXHTTPTLSExport(spec, user, spec.PrimaryXHTTP.Host, &spec.PrimaryXHTTP.PublicXHTTPTLSSpec), nil
@@ -324,4 +363,34 @@ func BuildSubscriptionExport(spec *Spec, user auth.User, transport string) (*Cli
 		return buildPublicTLSExport(spec, user), nil
 	}
 	return BuildClientExport(spec, user)
+}
+
+// BuildHysteriaClientExport renders the fixed public Hysteria2 route used by gaming credentials.
+func BuildHysteriaClientExport(spec *Spec, user auth.User) (*ClientExport, error) {
+	if spec == nil || user.UUID == "" {
+		return nil, fmt.Errorf("client: gaming route is not configured")
+	}
+	host, port, serverName := "", 0, ""
+	if spec.PrimaryXHTTPIsPublished() {
+		host, port, serverName = spec.PrimaryXHTTP.Host, spec.PrimaryXHTTP.Port, spec.PrimaryXHTTP.ServerName
+	} else if !spec.DevMode && spec.PublicXHTTPTLS != nil {
+		host, port, serverName = spec.PublicHost, spec.PublicXHTTPTLS.Port, spec.PublicXHTTPTLS.ServerName
+	} else {
+		return nil, fmt.Errorf("client: Hysteria2 ingress is not configured")
+	}
+	if host == "" || port < 1 || port > 65535 || serverName == "" {
+		return nil, fmt.Errorf("client: invalid Hysteria2 ingress")
+	}
+	settings := map[string]any{"version": 2, "address": host, "port": port}
+	outbound := map[string]any{
+		"tag": "gaming-bridge", "protocol": "hysteria", "settings": settings,
+		"streamSettings": map[string]any{
+			"network": "hysteria", "security": "tls",
+			"tlsSettings":      map[string]any{"serverName": serverName, "alpn": []string{"h3"}},
+			"hysteriaSettings": map[string]any{"version": 2, "auth": user.UUID},
+		},
+	}
+	query := url.Values{"sni": {serverName}}
+	uri := "hysteria2://" + url.User(user.UUID).String() + "@" + net.JoinHostPort(host, strconv.Itoa(port)) + "/?" + query.Encode() + "#" + url.PathEscape(user.Name)
+	return &ClientExport{XRayOutboundJSON: outbound, HysteriaURI: uri}, nil
 }

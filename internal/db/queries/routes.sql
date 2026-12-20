@@ -1,6 +1,6 @@
 -- name: AttachRouteCredentials :many
-SELECT c.user_uuid, c.uuid, l.id AS location_id, l.name, l.exit_id,
-       (l.published AND l.applied) AS published
+SELECT c.user_uuid, c.uuid, l.id AS location_id, l.name, l.exit_id, c.purpose,
+       (l.published AND l.applied AND (c.purpose='ordinary' OR l.gaming_enabled)) AS published
 FROM vpn_route_credentials AS c
 JOIN vpn_locations AS l ON l.id = c.location_id
 ORDER BY l.name, c.uuid;
@@ -16,7 +16,11 @@ WHERE COALESCE(q.blocked, true);
 SELECT exit_id FROM exit_traffic_budgets WHERE is_fallback;
 
 -- name: UnpublishExitRoutes :exec
-UPDATE vpn_locations SET published=false, exit_id=NULL WHERE exit_id=$1;
+WITH removed_gaming AS (
+ DELETE FROM vpn_route_credentials c USING vpn_locations l
+ WHERE c.location_id=l.id AND l.exit_id=$1 AND c.purpose='gaming'
+)
+UPDATE vpn_locations AS target SET published=false, applied=false, gaming_enabled=false, exit_id=NULL WHERE target.exit_id=$1;
 
 -- name: SetExitPin :exec
 UPDATE exit_nodes SET pinned_peer_cert_sha256=$2 WHERE id=$1;

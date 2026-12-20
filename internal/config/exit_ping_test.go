@@ -77,6 +77,7 @@ func TestExitPingRoutesRespectRestrictions(t *testing.T) {
 	}
 	for _, warp := range []bool{false, true} {
 		s.Role = RoleExit
+		s.GamingEnabled = true
 		s.Exit.TunnelUUID = users[0].UUID
 		s.ExitCertPaths.CertFile, s.ExitCertPaths.KeyFile = testCertificate(t)
 		s.AntiCensor = &AntiCensorSpec{WARPProxy: warp}
@@ -98,6 +99,12 @@ func TestExitPingRoutesRespectRestrictions(t *testing.T) {
 			}
 			if rules[0].(map[string]any)["outboundTag"] != tag {
 				t.Fatal("probe falls through to ordinary/WARP route")
+			}
+			if port > 0 {
+				inboundTags, ok := rules[0].(map[string]any)["inboundTag"].([]any)
+				if !ok || len(inboundTags) != 2 || inboundTags[1] != fixedXrayProfile().ExitInboundTunnelTag+"-gaming" {
+					t.Fatalf("gaming probe is not allowed to responder: %#v", rules[0])
+				}
 			}
 		}
 	}

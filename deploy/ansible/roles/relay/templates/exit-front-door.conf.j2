@@ -1,0 +1,49 @@
+server {
+    listen {{ ultra_spec.vless_port | int }} ssl http2;
+    server_name _;
+
+    ssl_certificate /etc/ultra-relay/fullchain.pem;
+    ssl_certificate_key /etc/ultra-relay/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    access_log off;
+    error_log /var/log/nginx/ultra-exit-error.log crit;
+    error_page 400 404 405 =200 /index.html;
+
+    location ^~ {{ ultra_spec.splithttp_path | default('/xhttp', true) }}/ {
+        grpc_pass grpc://127.0.0.1:{{ (ultra_spec.vless_port | int) + 3 }};
+        grpc_intercept_errors on;
+        grpc_pass_header Date;
+        grpc_pass_header Server;
+        grpc_set_header Host $host;
+        grpc_set_header X-Ultra-Proxy 1;
+        grpc_set_header X-Forwarded-For $remote_addr;
+        grpc_set_header Forwarded "";
+        grpc_read_timeout 3600s;
+        grpc_send_timeout 3600s;
+        client_body_timeout 3600s;
+        client_max_body_size 0;
+    }
+
+    location = {{ ultra_spec.splithttp_path | default('/xhttp', true) }} {
+        grpc_pass grpc://127.0.0.1:{{ (ultra_spec.vless_port | int) + 3 }};
+        grpc_intercept_errors on;
+        grpc_pass_header Date;
+        grpc_pass_header Server;
+        grpc_set_header Host $host;
+        grpc_set_header X-Ultra-Proxy 1;
+        grpc_set_header X-Forwarded-For $remote_addr;
+        grpc_set_header Forwarded "";
+        grpc_read_timeout 1h;
+        grpc_send_timeout 1h;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:{{ (ultra_spec.vless_port | int) + 2 }};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_pass_header Date;
+        proxy_pass_header Server;
+        proxy_read_timeout 10s;
+    }
+}

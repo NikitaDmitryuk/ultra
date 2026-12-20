@@ -356,6 +356,7 @@ type VpnLocation struct {
 	ExitID         pgtype.UUID `json:"exit_id"`
 	Published      bool        `json:"published"`
 	Applied        bool        `json:"applied"`
+	GamingEnabled  bool        `json:"gaming_enabled"`
 }
 
 type VpnMemberAudit struct {
@@ -382,4 +383,5 @@ type VpnRouteCredential struct {
 	Uuid       pgtype.UUID `json:"uuid"`
 	UserUuid   pgtype.UUID `json:"user_uuid"`
 	LocationID pgtype.UUID `json:"location_id"`
+	Purpose    string      `json:"purpose"`
 }

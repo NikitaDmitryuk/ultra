@@ -191,12 +191,12 @@ async function exportConfig(user) {
     ? data.profiles
     : [{ name: "Основной", vless_uri: data.vless_uri || data.VLESSURI }];
   modal(
-    `<h2>Конфигурация VLESS</h2><label for="export-profile">Профиль</label><select id="export-profile">${profiles.map((p, i) => `<option value="${i}">${esc(p.name || p.id || "Профиль")}</option>`).join("")}</select><div id="config-qr" class="qr-code"></div><p id="config-uri" class="secret"></p><button class="btn" id="copy-config-uri">Скопировать VLESS URI</button>`,
+    `<h2>Конфигурация VPN</h2><label for="export-profile">Профиль</label><select id="export-profile">${profiles.map((p, i) => `<option value="${i}">${esc(p.name || p.id || "Профиль")}</option>`).join("")}</select><div id="config-qr" class="qr-code"></div><p id="config-uri" class="secret"></p><button class="btn" id="copy-config-uri">Скопировать ссылку</button>`,
   );
   function render() {
-    const uri =
-      profiles[Number(document.querySelector("#export-profile").value) || 0]
-        ?.vless_uri || "";
+    const profile =
+      profiles[Number(document.querySelector("#export-profile").value) || 0];
+    const uri = profile?.hysteria_uri || profile?.vless_uri || "";
     document.querySelector("#config-uri").textContent =
       uri || "Профиль недоступен";
     const target = document.querySelector("#config-qr");
@@ -206,7 +206,7 @@ async function exportConfig(user) {
         const qr = qrcode(0, "M");
         qr.addData(uri);
         qr.make();
-        target.innerHTML = qr.createImgTag(4, 16, "QR-код конфигурации VLESS");
+        target.innerHTML = qr.createImgTag(4, 16, "QR-код конфигурации VPN");
       } catch {
         target.textContent = "QR-код недоступен. Скопируйте ссылку ниже.";
       }

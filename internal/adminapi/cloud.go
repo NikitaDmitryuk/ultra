@@ -198,7 +198,7 @@ func (s *Server) cloudCatalog(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	regions, plans, e := s.Cloud.Catalog(r.Context())
 	s.logCloudRequest("catalog", started, e)
-	cloudResult(w, map[string]any{"regions": regions, "plans": plans, "max_servers": cloud.MaxServers, "max_monthly_cost": 5}, e)
+	cloudResult(w, map[string]any{"regions": regions, "plans": plans, "max_servers": cloud.MaxServers, "max_monthly_cost": 5, "gaming_ready": s.Cloud.GamingReady()}, e)
 }
 func (s *Server) cloudOperations(w http.ResponseWriter, r *http.Request) {
 	if !s.requireCloud(w) {
@@ -215,16 +215,17 @@ func (s *Server) cloudOffer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Actor     int64  `json:"actor"`
-		Region    string `json:"region"`
-		Plan      string `json:"plan"`
-		ReplaceID string `json:"replace_id"`
+		Actor         int64  `json:"actor"`
+		Region        string `json:"region"`
+		Plan          string `json:"plan"`
+		ReplaceID     string `json:"replace_id"`
+		GamingEnabled bool   `json:"gaming_enabled"`
 	}
 	if !s.decodeAdminJSON(w, r, &body) {
 		return
 	}
 	started := time.Now()
-	offer, e := s.Cloud.Quote(r.Context(), body.Actor, body.Region, body.Plan, body.ReplaceID)
+	offer, e := s.Cloud.Quote(r.Context(), body.Actor, body.Region, body.Plan, body.ReplaceID, body.GamingEnabled)
 	s.logCloudRequest("quote", started, e)
 	cloudResult(w, offer, e)
 }

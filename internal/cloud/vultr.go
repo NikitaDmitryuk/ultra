@@ -261,7 +261,7 @@ func sameSSHKey(a, b string) bool {
 		bytes.Equal(left.Marshal(), right.Marshal())
 }
 
-func (v *Vultr) EnsureFirewall(ctx context.Context, operation, bridgeIP string, tunnelPort int) (string, error) {
+func (v *Vultr) EnsureFirewall(ctx context.Context, operation, bridgeIP string, tunnelPort int, gaming ...bool) (string, error) {
 	type group struct {
 		ID          string `json:"id"`
 		Description string `json:"description"`
@@ -300,15 +300,20 @@ func (v *Vultr) EnsureFirewall(ctx context.Context, operation, bridgeIP string, 
 	if e != nil {
 		return "", e
 	}
-	for _, port := range []string{"22", fmt.Sprint(tunnelPort)} {
+	allowed := []rule{{IPType: "v4", Protocol: "tcp", Subnet: bridgeIP, Size: 32, Port: "22"},
+		{IPType: "v4", Protocol: "tcp", Subnet: bridgeIP, Size: 32, Port: fmt.Sprint(tunnelPort)}}
+	if len(gaming) > 0 && gaming[0] {
+		allowed = append(allowed, rule{IPType: "v4", Protocol: "udp", Subnet: bridgeIP, Size: 32, Port: fmt.Sprint(tunnelPort)})
+	}
+	for _, want := range allowed {
 		found := false
 		for _, r := range rules {
-			if r.IPType == "v4" && r.Protocol == "tcp" && r.Subnet == bridgeIP && r.Size == 32 && r.Port == port {
+			if r.IPType == want.IPType && r.Protocol == want.Protocol && r.Subnet == want.Subnet && r.Size == want.Size && r.Port == want.Port {
 				found = true
 			}
 		}
 		if !found {
-			if e = v.request(ctx, "POST", "/firewalls/"+url.PathEscape(id)+"/rules", rule{IPType: "v4", Protocol: "tcp", Subnet: bridgeIP, Size: 32, Port: port}, nil); e != nil {
+			if e = v.request(ctx, "POST", "/firewalls/"+url.PathEscape(id)+"/rules", want, nil); e != nil {
 				return "", e
 			}
 		}

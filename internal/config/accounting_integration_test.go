@@ -149,8 +149,7 @@ func accountingFixture(t *testing.T, capacity int64, udp, direct bool) (*proxy.R
 	tlsSettings := export.XRayOutboundJSON["streamSettings"].(map[string]any)["tlsSettings"].(map[string]any)
 	tlsSettings["certificates"] = []any{map[string]any{"certificateFile": cert, "usage": "verify"}}
 	if udp {
-		outUsers := export.XRayOutboundJSON["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)["users"].([]any)
-		delete(outUsers[0].(map[string]any), "flow")
+		delete(export.XRayOutboundJSON["settings"].(map[string]any), "flow")
 	}
 	raw, e = json.Marshal(map[string]any{"log": map[string]any{"loglevel": "error"}, "outbounds": []any{export.XRayOutboundJSON}})
 	if e != nil {

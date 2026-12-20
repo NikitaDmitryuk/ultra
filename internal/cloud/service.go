@@ -15,15 +15,23 @@ const MaxServers = 5
 
 var ErrLimit = errors.New("cloud server slots already reserved")
 var ErrConflict = errors.New("operation cannot be changed in current state")
+var ErrGamingUnavailable = errors.New("gaming provisioning unavailable")
+
+// GamingProvisioner is implemented only after installation and readiness support
+// both gaming hops. A UI request cannot turn an ordinary exit into a gaming exit.
+type GamingProvisioner interface {
+	GamingReady() bool
+}
 
 type Offer struct {
-	ID        string    `json:"id"`
-	Actor     int64     `json:"actor"`
-	Region    Region    `json:"region"`
-	Plan      Plan      `json:"plan"`
-	Price     Cost      `json:"price"`
-	ExpiresAt time.Time `json:"expires_at"`
-	ReplaceID string    `json:"replace_id,omitempty"`
+	GamingEnabled bool      `json:"gaming_enabled"`
+	ID            string    `json:"id"`
+	Actor         int64     `json:"actor"`
+	Region        Region    `json:"region"`
+	Plan          Plan      `json:"plan"`
+	Price         Cost      `json:"price"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	ReplaceID     string    `json:"replace_id,omitempty"`
 }
 type Operation struct {
 	ServesSubscriptionIngress bool      `json:"serves_subscription_ingress"`
@@ -90,6 +98,14 @@ type Service struct {
 	Now               func() time.Time
 }
 
+func (s *Service) GamingReady() bool {
+	if s == nil {
+		return false
+	}
+	p, ok := s.Provisioner.(GamingProvisioner)
+	return ok && p.GamingReady()
+}
+
 // capacityLocker separates the short reservation gate from the worker lock.
 // Stores that do not provide it retain the old locking behavior for compatibility.
 type capacityLocker interface {
@@ -117,7 +133,15 @@ func (s *Service) Catalog(ctx context.Context) ([]Region, []Plan, error) {
 	p, e := s.API.Plans(ctx)
 	return r, p, e
 }
-func (s *Service) Quote(ctx context.Context, actor int64, region, plan, replace string) (Offer, error) {
+func (s *Service) Quote(ctx context.Context, actor int64, region, plan, replace string, gaming ...bool) (Offer, error) {
+	if len(gaming) > 1 {
+		return Offer{}, ErrConflict
+	}
+	if len(gaming) == 1 && gaming[0] {
+		if !s.GamingReady() {
+			return Offer{}, ErrGamingUnavailable
+		}
+	}
 	if actor <= 0 {
 		return Offer{}, ErrConflict
 	}
@@ -166,6 +190,9 @@ func (s *Service) Quote(ctx context.Context, actor int64, region, plan, replace 
 		ExpiresAt: s.now().Add(5 * time.Minute),
 		ReplaceID: replace,
 	}
+	if len(gaming) == 1 {
+		offer.GamingEnabled = gaming[0]
+	}
 	return offer, s.Store.SaveOffer(ctx, offer)
 }
 func (s *Service) checkOffer(ctx context.Context, o Offer) error {
@@ -178,6 +205,11 @@ func (s *Service) checkOffer(ctx context.Context, o Offer) error {
 // Confirmation consumes the quote lifetime. Queued, confirmed operations still
 // revalidate the approved price and current availability before buying a VPS.
 func (s *Service) checkPurchaseOffer(ctx context.Context, o Offer) error {
+	if o.GamingEnabled {
+		if !s.GamingReady() {
+			return ErrGamingUnavailable
+		}
+	}
 	if e := s.checkReplacement(ctx, o.ReplaceID); e != nil {
 		return e
 	}
