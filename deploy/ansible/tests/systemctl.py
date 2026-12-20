@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import subprocess
 import sys
@@ -38,9 +39,20 @@ def stop():
 
 
 if command == 'show':
-    print('LoadState=loaded\nActiveState=' + ('active' if state['active'] else 'inactive'))
-    print('UnitFileState=' + ('enabled' if state['enabled'] else 'disabled'))
-    print('CanReload=' + ('yes' if unit == 'nginx.service' else 'no') + '\nNeedDaemonReload=no')
+    properties = {
+        'LoadState': 'loaded',
+        'ActiveState': 'active' if state['active'] else 'inactive',
+        'UnitFileState': 'enabled' if state['enabled'] else 'disabled',
+        'CanReload': 'yes' if unit == 'nginx.service' else 'no',
+        'NeedDaemonReload': 'no',
+    }
+    nofile = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    properties['LimitNOFILE'] = 'infinity' if nofile == resource.RLIM_INFINITY else str(nofile)
+    selected = [value.split('=', 1)[1] for value in sys.argv[1:] if value.startswith('--property=')]
+    for name in selected or properties:
+        if name not in properties:
+            raise SystemExit('unsupported fixture property')
+        print(properties[name] if '--value' in sys.argv[1:] else name + '=' + properties[name])
 elif command == 'is-enabled':
     print('enabled' if state['enabled'] else 'disabled')
     raise SystemExit(0 if state['enabled'] else 1)
