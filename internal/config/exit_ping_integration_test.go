@@ -69,6 +69,7 @@ func TestExitPingActualUserTunnel(t *testing.T) {
 			if r.URL.Path != ExitPingPath {
 				t.Errorf("unexpected responder path: %s", r.URL.Path)
 			}
+			w.Header().Set("Connection", "close")
 			w.WriteHeader(http.StatusNoContent)
 		}))
 		defer targets[i].Close()
@@ -99,8 +100,8 @@ func TestExitPingActualUserTunnel(t *testing.T) {
 	}
 	var bridge proxy.Runner
 	defer func() { _ = bridge.Close() }()
-	apply := func() {
-		data, e := BuildBridgeXRayJSON(s, users, nodes, "primary", "error")
+	apply := func(active string, reason string) {
+		data, e := BuildBridgeXRayJSON(s, users, nodes, active, "error")
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -115,11 +116,11 @@ func TestExitPingActualUserTunnel(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if e = bridge.Reload(data); e != nil {
+		if e = bridge.ReloadReason(data, reason); e != nil {
 			t.Fatal(e)
 		}
 	}
-	apply()
+	apply("primary", "configuration")
 	clients := make([]*http.Client, len(users))
 	for i, u := range users {
 		export, e := BuildClientExport(s, u)
@@ -135,7 +136,7 @@ func TestExitPingActualUserTunnel(t *testing.T) {
 			t.Fatal(e)
 		}
 		defer func() { _ = c.Close() }()
-		tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		tr := &http.Transport{DisableKeepAlives: i != 0, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			d, e := xnet.ParseDestination(network + ":" + addr)
 			if e != nil {
 				return nil, e
@@ -183,19 +184,29 @@ func TestExitPingActualUserTunnel(t *testing.T) {
 	if counts[0].Load() != 1 || counts[1].Load() != 1 {
 		t.Fatalf("wrong effective exit: %d/%d", counts[0].Load(), counts[1].Load())
 	}
+	// Keep the Auto HTTP client and Xray core alive while routing rules change.
+	// Each successful ping must create a new routed stream for the new active exit.
+	apply("reserve", "exit health selection")
+	request(0, "GET", ExitPingURL, true)
+	apply("primary", "exit health selection")
+	request(0, "GET", ExitPingURL, true)
+	request(1, "HEAD", ExitPingURL, true) // The fixed reserve credential stays on reserve.
+	if counts[0].Load() != 2 || counts[1].Load() != 3 {
+		t.Fatalf("pings did not follow active routing across A→B→A: %d/%d", counts[0].Load(), counts[1].Load())
+	}
 	request(2, "GET", ExitPingURL, false)
 	request(3, "HEAD", ExitPingURL, false)
 	request(0, "GET", "http://"+ExitPingIPv4+":81"+ExitPingPath, false)
 	// The exact loopback exception must not permit direct access to that listener
 	// or to any other private address on the normal freedom outbound.
 	request(1, "GET", targets[1].URL+ExitPingPath, false)
-	if counts[0].Load() != 1 || counts[1].Load() != 1 {
+	if counts[0].Load() != 2 || counts[1].Load() != 3 {
 		t.Fatal("restricted credential or destination reached responder")
 	}
 	// Closing the selected endpoint must not retry against another exit or bridge.
 	targets[1].Close()
 	request(1, "GET", ExitPingURL, false)
-	if counts[0].Load() != 1 {
+	if counts[0].Load() != 2 {
 		t.Fatal("unavailable selected responder fell back to primary")
 	}
 	// Missing runtime responder and disabled exit both fail closed under WARP.
@@ -226,9 +237,9 @@ func TestExitPingActualUserTunnel(t *testing.T) {
 		t.Fatal(e)
 	}
 	s.ExitPing = false
-	apply()
+	apply("primary", "configuration")
 	request(0, "GET", ExitPingURL, false)
-	if counts[0].Load() != 1 {
+	if counts[0].Load() != 2 {
 		t.Fatal("disabled route reached responder")
 	}
 }
