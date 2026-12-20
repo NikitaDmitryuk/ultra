@@ -145,7 +145,7 @@ func TestFormatNotificationTextKnownTypes(t *testing.T) {
 	}{
 		{"exit_down", "Exit-нода недоступна."},
 		{"exit_up", "Exit-нода снова доступна."},
-		{"exit_failover", "Active exit переключена на резервную."},
+		{"exit_failover", "Автоматический маршрут переключён."},
 		{"traffic_spike", "Обнаружен резкий рост трафика."},
 		{"token_leak", "Обнаружена подозрительная активность по токену."},
 		{"test_alert", "Тестовое уведомление от Mini App."},
@@ -156,6 +156,79 @@ func TestFormatNotificationTextKnownTypes(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("type %q: got %q want %q", tc.typ, got, tc.want)
 		}
+	}
+}
+
+func TestExitFailoverAlertUsesCountryNames(t *testing.T) {
+	tele := &fakeAlertsTele{}
+	adm := &fakeAdminLister{admins: []db.BotAdmin{{TelegramID: 1}}}
+	const oldID = "11111111-1111-4111-8111-111111111111"
+	const newID = "22222222-2222-4222-8222-222222222222"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"active_exit_id":%q,"exit":{"id":%q,"country_name":"Poland","country_code":"PL","reachable":true},"exits":[{"id":%q,"country_name":"Netherlands","country_code":"NL"},{"id":%q,"country_name":"Poland","country_code":"PL"}]}`, newID, newID, oldID, newID)
+	}))
+	defer ts.Close()
+	b := &Bot{adminRepo: adm, alertsTele: tele, adminAPIURL: ts.URL}
+	st := exitAlertState{initialized: true, activeID: oldID, reachable: true}
+
+	b.probeExitAlerts(context.Background(), &st)
+	b.probeExitAlerts(context.Background(), &st)
+	if len(tele.rows) != 1 || tele.rows[0].Type != "exit_failover" {
+		t.Fatalf("expected one exit_failover alert, got %#v", tele.rows)
+	}
+	if got := tele.rows[0].Payload["text"]; got != "Автоматический маршрут переключён: «Netherlands» → «Poland»." {
+		t.Fatalf("notification text = %q", got)
+	}
+	if tele.rows[0].Payload["from"] != oldID || tele.rows[0].Payload["to"] != newID {
+		t.Fatal("failover payload lost machine-readable exit IDs")
+	}
+}
+
+func TestExitFailoverAlertUsesCountryCodesWhenNamesMissing(t *testing.T) {
+	tele := &fakeAlertsTele{}
+	adm := &fakeAdminLister{admins: []db.BotAdmin{{TelegramID: 1}}}
+	const oldID = "11111111-1111-4111-8111-111111111111"
+	const newID = "22222222-2222-4222-8222-222222222222"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"active_exit_id":%q,"exit":{"id":%q,"country_code":"PL","reachable":true},"exits":[{"id":%q,"country_code":"NL"},{"id":%q,"country_code":"PL"}]}`, newID, newID, oldID, newID)
+	}))
+	defer ts.Close()
+	b := &Bot{adminRepo: adm, alertsTele: tele, adminAPIURL: ts.URL}
+	st := exitAlertState{initialized: true, activeID: oldID, reachable: true}
+
+	b.probeExitAlerts(context.Background(), &st)
+	b.probeExitAlerts(context.Background(), &st)
+	if len(tele.rows) != 1 || tele.rows[0].Type != "exit_failover" {
+		t.Fatalf("expected one exit_failover alert, got %#v", tele.rows)
+	}
+	if got := tele.rows[0].Payload["text"]; got != "Автоматический маршрут переключён: «NL» → «PL»." {
+		t.Fatalf("notification text = %q", got)
+	}
+}
+
+func TestExitFailoverAlertShortensIDsWhenNamesMissing(t *testing.T) {
+	tele := &fakeAlertsTele{}
+	adm := &fakeAdminLister{admins: []db.BotAdmin{{TelegramID: 1}}}
+	const oldID = "11111111-1111-4111-8111-111111111111"
+	const newID = "22222222-2222-4222-8222-222222222222"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"active_exit_id":%q,"exit":{"id":%q,"reachable":true},"exits":[{"id":%q},{"id":%q}]}`, newID, newID, oldID, newID)
+	}))
+	defer ts.Close()
+	b := &Bot{adminRepo: adm, alertsTele: tele, adminAPIURL: ts.URL}
+	st := exitAlertState{initialized: true, activeID: oldID, reachable: true}
+
+	b.probeExitAlerts(context.Background(), &st)
+	b.probeExitAlerts(context.Background(), &st)
+	if len(tele.rows) != 1 || tele.rows[0].Type != "exit_failover" {
+		t.Fatalf("expected one exit_failover alert, got %#v", tele.rows)
+	}
+	want := "Автоматический маршрут переключён: «выход 11111111…» → «выход 22222222…»."
+	if got := tele.rows[0].Payload["text"]; got != want {
+		t.Fatalf("notification text = %q want %q", got, want)
+	}
+	if got := tele.rows[0].Payload["text"].(string); got == oldID || got == newID {
+		t.Fatal("notification leaked a full UUID")
 	}
 }
 

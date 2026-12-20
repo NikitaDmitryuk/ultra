@@ -114,17 +114,38 @@ func CanonicalValuesToPlan(v map[string]string) (*InstallPlan, error) {
 // CanonicalLifecycleValuesToPlan projects an existing deployment's configuration.
 // A bootstrap dump is never opened or carried into lifecycle plans or requests.
 func CanonicalLifecycleValuesToPlan(v map[string]string) (*InstallPlan, error) {
+	for key := range v {
+		if DisallowedDeploymentSecret(key) {
+			return nil, errors.New("secret key " + key + " belongs outside install.config")
+		}
+	}
 	values := make(map[string]string, len(v))
 	for key, value := range v {
-		if key != "DATABASE_DUMP" && key != "DB_TUNNEL_PRIVATE_KEY_FILE" {
-			values[key] = value
+		if key == "DATABASE_DUMP" || key == "DB_TUNNEL_PRIVATE_KEY_FILE" || lifecycleRetiredTransportKey(key) {
+			continue
 		}
+		values[key] = value
 	}
 	p, err := CanonicalValuesToPlan(values)
 	if err != nil {
 		return nil, err
 	}
 	return LifecycleProjection(p), nil
+}
+
+// lifecycleRetiredTransportKey drops only obsolete protocol policy from an
+// archived deployment snapshot. Lifecycle plans use these files to retain host
+// inventory during replacement; active bootstrap configs still reject them.
+func lifecycleRetiredTransportKey(key string) bool {
+	switch key {
+	case "TRANSPORT", "XRAY_WIRE", "SPLITHTTP_HOST", "SPLITHTTP_PATH",
+		"ANTI_CENSOR_PROFILE", "FRAGMENT_DISABLE", "SPLITHTTP_PADDING", "SPLITHTTP_MAX_CHUNK_KB",
+		"REALITY_DEST", "REALITY_SNI", "REALITY_FINGERPRINTS", "PUBLIC_XHTTP_PORT", "VLESS_FLOW", "DISABLE_VLESS_FLOW",
+		"PRESET":
+		return true
+	default:
+		return strings.HasPrefix(key, "ULTRA_AUTO_UPGRADE_")
+	}
 }
 
 // LifecycleProjection carries validation context across serialized lifecycle

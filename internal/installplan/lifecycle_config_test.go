@@ -124,3 +124,42 @@ func TestLifecycleLoaderAndBootstrapDigestStaySeparate(t *testing.T) {
 		t.Fatal("lifecycle accepted a bootstrap archive reference")
 	}
 }
+
+func TestLifecycleInventoryIgnoresRetiredTransportSettings(t *testing.T) {
+	values := lifecycleConfigFixture()
+	values["TRANSPORT"] = "splithttp"
+	values["REALITY_DEST"] = "example.com:443"
+	path := filepath.Join(t.TempDir(), "previous-install.config")
+	var text strings.Builder
+	for key, value := range values {
+		text.WriteString(key + "=" + value + "\n")
+	}
+	if err := os.WriteFile(path, []byte(text.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	lifecycle, err := LoadLifecycleConfig(path)
+	if err != nil || ValidatePlan(lifecycle) != nil {
+		t.Fatalf("previous inventory rejected retired transport settings: %v", err)
+	}
+	for _, key := range []string{"TRANSPORT", "REALITY_DEST"} {
+		if _, ok := lifecycle.SourceValues[key]; ok {
+			t.Fatalf("retired transport setting %s entered lifecycle plan", key)
+		}
+	}
+	if _, err = LoadConfig(path); err == nil {
+		t.Fatal("active bootstrap accepted retired transport settings")
+	}
+
+	values["BRIDGE"] = "192.0.2.99"
+	if _, err = CanonicalLifecycleValuesToPlan(values); err == nil {
+		t.Fatal("lifecycle inventory ignored a retired topology alias")
+	}
+	for _, key := range []string{"ULTRA_AUTO_UPGRADE_MINISIGN_PRIVATE_KEY", "ULTRA_AUTO_UPGRADE_PROVIDER_API_KEY"} {
+		withSecret := lifecycleConfigFixture()
+		withSecret[key] = "synthetic-private-value"
+		if _, err = CanonicalLifecycleValuesToPlan(withSecret); err == nil {
+			t.Fatalf("lifecycle inventory accepted forbidden secret key %s", key)
+		}
+	}
+}

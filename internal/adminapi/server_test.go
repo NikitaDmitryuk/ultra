@@ -2,6 +2,7 @@ package adminapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
+	"github.com/NikitaDmitryuk/ultra/internal/exits"
 )
 
 type fakeUserManager struct {
@@ -258,6 +260,57 @@ func TestHealthEndpointRespondsJSON(t *testing.T) {
 	if _, ok := exit["reachable"]; !ok {
 		t.Fatalf("expected exit.reachable field")
 	}
+}
+
+func TestHealthEndpointIncludesExitCountryWithoutCity(t *testing.T) {
+	mgr := newFakeUserManager()
+	nodes := []exits.Node{{
+		ID: "exit-pl", Name: "Warsaw exit", Enabled: true, Priority: 1,
+		CountryCode: "PL", CountryName: "Poland", City: "Warsaw",
+	}}
+	exitMgr, err := exits.NewManager(selectionExitRepo{nodes: nodes}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector := exits.NewSelector(func(_ context.Context, n exits.Node) exits.Health {
+		return exits.Health{Reachable: true, InternetOK: true, Eligible: true}
+	})
+	selector.ProbeAndSelect(context.Background(), nodes)
+	s, err := NewServer("127.0.0.1:0", "secret", mgr, nil, &config.Spec{}, exitMgr, selector, nil, slog.Default(), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	rec := httptest.NewRecorder()
+	s.authMiddleware(s.mux).ServeHTTP(rec, req)
+	body := rec.Body.Bytes()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status: got %d, body=%s", rec.Code, string(body))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("decode health: %v", err)
+	}
+	assertCountry := func(label string, value any) {
+		t.Helper()
+		item, ok := value.(map[string]any)
+		if !ok {
+			t.Fatalf("expected %s object, got %#v", label, value)
+		}
+		if item["country_code"] != "PL" || item["country_name"] != "Poland" {
+			t.Errorf("%s country fields = %#v", label, item)
+		}
+		if _, ok := item["city"]; ok {
+			t.Errorf("%s unexpectedly exposes city: %#v", label, item["city"])
+		}
+	}
+	assertCountry("exit", out["exit"])
+	allExits, ok := out["exits"].([]any)
+	if !ok || len(allExits) != 1 {
+		t.Fatalf("expected one exit, got %#v", out["exits"])
+	}
+	assertCountry("exits[0]", allExits[0])
 }
 
 func TestGetClientIncludesCurrentFieldsAndXHTTPProfiles(t *testing.T) {
