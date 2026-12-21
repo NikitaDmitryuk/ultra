@@ -350,7 +350,8 @@ class Transaction:
                     or re.findall(r"proxy_pass\s+http://127\.0\.0\.1:([^;\s]+)\s*;", active)
                     .count(str(admission)) != 2
                     or active.count("proxy_http_version 1.1;") < 2
-                    or active.count("proxy_buffering off;") < 2):
+                    or active.count("proxy_buffering off;") < 2
+                    or active.count("proxy_request_buffering off;") < 2):
                 raise UpdateError("ingress does not route through Admission")
             responses = []
             for port, target in [(landing, "/"), (admission, path.rstrip("/") + "/" + "0" * 32)]:

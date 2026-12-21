@@ -100,6 +100,7 @@ func primaryInteractiveFixture(t *testing.T, nginx bool) {
 	defer func() { _ = relay.Close() }()
 	cert, key := testCertificate(t)
 	if nginx {
+		startInteractiveAdmission(t, spec.PrimaryXHTTP, user.UUID)
 		spec.PrimaryXHTTP.Port = nginxInteractiveFrontend(t, spec.PrimaryXHTTP, cert, key)
 		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodGet, "/", "", http.StatusOK)
 		assertNginxWebsiteResponse(t, spec.PrimaryXHTTP.Port, http.MethodHead, "/", "", http.StatusOK)
@@ -229,6 +230,40 @@ func primaryInteractiveFixture(t *testing.T, nginx bool) {
 	}
 }
 
+func startInteractiveAdmission(t *testing.T, primary *PrimaryXHTTPIngress, credential string) {
+	t.Helper()
+	backend := fmt.Sprintf("127.0.0.1:%d", primary.BackendPort)
+	upstreamURL, err := url.Parse("http://" + backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	website := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Server", "nginx")
+		_, _ = io.WriteString(w, LandingHTML())
+	})
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	transport := &http.Transport{Protocols: protocols}
+	t.Cleanup(transport.CloseIdleConnections)
+	upstream := &httputil.ReverseProxy{Transport: transport, FlushInterval: -1, Rewrite: func(req *httputil.ProxyRequest) {
+		req.SetURL(upstreamURL)
+		req.Out.Host = req.In.Host
+	}}
+	admission := proxy.NewXHTTPAdmission(primary.Path, 700*time.Millisecond, 4096, upstream, website)
+	admission.ReplaceCredentials([]string{credential})
+	admission.SetSpliceDial(func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", backend)
+	})
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", primary.BackendPort+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: admission, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+}
+
 func nginxInteractiveFrontend(t *testing.T, primary *PrimaryXHTTPIngress, cert, key string) int {
 	t.Helper()
 	image := os.Getenv("ULTRA_TEST_NGINX_IMAGE")
@@ -268,7 +303,7 @@ func nginxInteractiveFrontend(t *testing.T, primary *PrimaryXHTTPIngress, cert, 
 		t.Fatal(e)
 	}
 	data = []byte(
-		strings.NewReplacer("{{ ultra_ingress.domain }}", "example.com", "{{ ultra_ingress.path }}", "/interactive", "{{ ultra_ingress.backend_port }}", fmt.Sprint(primary.BackendPort), "{{ (ultra_ingress.backend_port | int) + 1 }}", fmt.Sprint(primary.BackendPort), "{{ (ultra_ingress.backend_port | int) + 2 }}", fmt.Sprint(primary.BackendPort+2), "{{ ingress_public_port }}", fmt.Sprint(primary.Port), "/var/www/ultra-site", "/fixtures/site").
+		strings.NewReplacer("{{ ultra_ingress.domain }}", "example.com", "{{ ultra_ingress.path }}", "/interactive", "{{ ultra_ingress.backend_port }}", fmt.Sprint(primary.BackendPort), "{{ (ultra_ingress.backend_port | int) + 1 }}", fmt.Sprint(primary.BackendPort+1), "{{ (ultra_ingress.backend_port | int) + 2 }}", fmt.Sprint(primary.BackendPort+2), "{{ ingress_public_port }}", fmt.Sprint(primary.Port), "/var/www/ultra-site", "/fixtures/site").
 			Replace(string(data)),
 	)
 	conf := string(data)

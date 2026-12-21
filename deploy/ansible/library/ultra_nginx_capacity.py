@@ -217,8 +217,8 @@ def _atomic_write(path, content, info):
     os.replace(temporary, path)
 
 
-def transactional_apply(path, after, validate, reload):
-    """Validate and reload one owned file; restore and reload the prior file on error."""
+def transactional_apply(path, after, validate, activate):
+    """Validate one owned file and activate it if running; restore on error."""
     before = path.read_bytes()
     target = after.encode()
     if before == target:
@@ -226,17 +226,17 @@ def transactional_apply(path, after, validate, reload):
     info = path.stat()
     _atomic_write(path, target, info)
     try:
-        if not validate() or not reload():
+        if not validate() or not activate():
             raise ValueError('nginx_capacity_activation_failed')
     except Exception:
         _atomic_write(path, before, info)
         try:
             rollback_valid = validate()
-            rollback_reloaded = rollback_valid and reload()
+            rollback_activated = rollback_valid and activate()
         except Exception:
             rollback_valid = False
-            rollback_reloaded = False
-        if not rollback_valid or not rollback_reloaded:
+            rollback_activated = False
+        if not rollback_valid or not rollback_activated:
             raise ValueError('nginx_capacity_rollback_unconfirmed')
         raise ValueError('nginx_capacity_update_failed_previous_configuration_restored')
     return True
@@ -248,6 +248,23 @@ def _command(argv):
     except (OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode == 0
+
+
+def activate_nginx_capacity():
+    try:
+        result = subprocess.run(
+            ['systemctl', 'show', '--property=LoadState', '--property=ActiveState', 'nginx.service'],
+            check=False, capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    state = set(result.stdout.splitlines())
+    if result.returncode != 0 or 'LoadState=loaded' not in state:
+        return False
+    if 'ActiveState=inactive' in state:
+        # Fresh installations start Nginx after installing their ingress.
+        return True
+    return 'ActiveState=active' in state and _command(['systemctl', 'reload', 'nginx.service'])
 
 
 def main():
@@ -276,7 +293,7 @@ def main():
             path,
             after,
             lambda: _command(['nginx', '-t']),
-            lambda: _command(['systemctl', 'reload', 'nginx.service']),
+            activate_nginx_capacity,
         )
         module.exit_json(changed=changed)
     except (OSError, ValueError) as error:

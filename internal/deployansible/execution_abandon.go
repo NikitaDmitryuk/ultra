@@ -103,8 +103,9 @@ func RetiredExecution(directory string) (*ExecutionAbandonment, error) {
 	return savedAbandonment(directory)
 }
 
-// verifyFailedGeneration accepts only a terminal failed receipt of this exact
-// generation with no completion, containment, drain or retry evidence.
+// verifyFailedGeneration accepts a failed generation, including an explicit
+// interruption of controller preparation. The latter still requires the
+// same independent fleet and local proofs before retirement.
 func verifyFailedGeneration(root string, expected ExecutionFence) error {
 	current, err := inspectExecutionFence(root)
 	if err != nil || current == nil || *current != expected {
@@ -130,10 +131,16 @@ func verifyFailedGeneration(root string, expected ExecutionFence) error {
 	}
 	var receipt struct {
 		State      string `json:"state"`
+		Code       string `json:"code"`
+		Operation  string `json:"operation"`
 		Generation string `json:"execution_generation"`
 	}
-	if json.Unmarshal(raw, &receipt) != nil || receipt.State != "failed" ||
-		receipt.Generation != expected.Generation {
+	if json.Unmarshal(raw, &receipt) != nil || receipt.Generation != expected.Generation {
+		return ErrExecutionFenced
+	}
+	interruptedPreparation := expected.Operation == "prepare-controller" &&
+		receipt.Operation == expected.Operation && receipt.State == "running" && receipt.Code == "interrupted"
+	if receipt.State != "failed" && !interruptedPreparation {
 		return ErrExecutionFenced
 	}
 	// Normal completion belongs to reconcile, retry evidence belongs to retry.
@@ -180,10 +187,20 @@ func persistAbandonment(root string, expected ExecutionFence) error {
 	if err != nil {
 		return ErrExecutionFenced
 	}
+	reason := "failed_generation_quiescence_attested"
+	var outcome struct {
+		State string `json:"state"`
+	}
+	if err = json.Unmarshal(receipt, &outcome); err != nil {
+		return ErrExecutionFenced
+	}
+	if outcome.State == "running" {
+		reason = "interrupted_preparation_quiescence_attested"
+	}
 	raw, err := json.Marshal(ExecutionAbandonment{
 		SchemaVersion:  1,
 		Protocol:       executionAbandonmentProtocol,
-		Reason:         "failed_generation_quiescence_attested",
+		Reason:         reason,
 		Fence:          expected,
 		ReceiptSHA256:  executionHash(receipt),
 		DispatchSHA256: executionHash(dispatch),

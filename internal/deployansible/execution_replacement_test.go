@@ -9,12 +9,16 @@ import (
 )
 
 func TestReplacementPreflightClassifiesOnlyExactFailedGeneration(t *testing.T) {
-	for _, state := range []string{"none", "failed", "running", "missing", "malformed", "changed-request", "failed-cache", "running-cache", "changed-source-cache", "foreign-cache"} {
+	for _, state := range []string{"none", "failed", "running", "interrupted-bootstrap", "interrupted-preparation", "missing", "malformed", "changed-request", "failed-cache", "running-cache", "changed-source-cache", "foreign-cache"} {
 		t.Run(state, func(t *testing.T) {
 			root, job := executionFixture(t)
 			var fence *ExecutionFence
 			if state != "none" {
-				prepareExecutionFixture(t, job)
+				operation := "bootstrap"
+				if state == "interrupted-preparation" {
+					operation = "prepare-controller"
+				}
+				prepareExecutionOperationFixture(t, job, operation)
 				var err error
 				fence, err = beginExecution(job)
 				if err != nil {
@@ -24,11 +28,14 @@ func TestReplacementPreflightClassifiesOnlyExactFailedGeneration(t *testing.T) {
 					t.Fatal(err)
 				}
 				if state != "missing" {
-					receiptState := "failed"
-					if state == "running" || state == "running-cache" {
+					receiptState, code := "failed", ""
+					switch state {
+					case "running", "running-cache":
 						receiptState = "running"
+					case "interrupted-bootstrap", "interrupted-preparation":
+						receiptState, code = "running", "interrupted"
 					}
-					if err = writeJSON(filepath.Join(job, "receipt.json"), map[string]any{"state": receiptState, "execution_generation": fence.Generation}); err != nil {
+					if err = writeJSON(filepath.Join(job, "receipt.json"), map[string]any{"state": receiptState, "code": code, "operation": operation, "execution_generation": fence.Generation}); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -72,7 +79,7 @@ func TestReplacementPreflightClassifiesOnlyExactFailedGeneration(t *testing.T) {
 				if err != nil || got != nil {
 					t.Fatal(got, err)
 				}
-			} else if state == "failed" || state == "failed-cache" {
+			} else if state == "failed" || state == "failed-cache" || state == "interrupted-preparation" {
 				if err != nil || got == nil || *got != *fence {
 					t.Fatal(got, err)
 				}
@@ -82,7 +89,13 @@ func TestReplacementPreflightClassifiesOnlyExactFailedGeneration(t *testing.T) {
 			if after := preflightSnapshot(t, root); !reflect.DeepEqual(before, after) {
 				t.Fatal("classification changed preserved evidence")
 			}
-			if state == "failed-cache" {
+			if state == "failed-cache" || state == "interrupted-preparation" {
+				if err = AbandonExecutionFence(*fence, func(ExecutionFence) error {
+					return errors.New("worker remains")
+				}); !errors.Is(err, ErrExecutionAbandonmentUnproven) ||
+					!reflect.DeepEqual(before, preflightSnapshot(t, root)) {
+					t.Fatal("retirement changed evidence without quiescence", err)
+				}
 				if err = AbandonExecutionFence(*fence, func(observed ExecutionFence) error {
 					if observed != *fence {
 						return ErrExecutionFenced

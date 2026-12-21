@@ -67,8 +67,8 @@ func makeXHTTPAdmission(spec *config.Spec) (*proxy.XHTTPAdmission, *http.Server,
 	}
 	website := landingHandler()
 	admission := proxy.NewXHTTPAdmission(path, 700*time.Millisecond, 4096, upstream, website)
-	// HTTP/1.1 requests skip the ReverseProxy hop via a raw TCP splice to the
-	// same backend; h2 requests and masquerade still use the ReverseProxy.
+	// HTTP/1.1 requests without chunked framing can splice directly to the
+	// backend. Chunked and HTTP/2 requests use the ReverseProxy.
 	backendAddr := "127.0.0.1:" + strconv.Itoa(backendPort)
 	admission.SetSpliceDial(func(ctx context.Context) (net.Conn, error) {
 		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", backendAddr)

@@ -182,7 +182,7 @@ func TestSpliceGetResponseStreams(t *testing.T) {
 	}()
 
 	resp, err := server.Client().Post(server.URL+path, "application/octet-stream",
-		io.NopCloser(strings.NewReader(string(prefix))))
+		strings.NewReader(string(prefix)))
 	if err == nil {
 		_ = resp.Body.Close()
 	}
@@ -228,7 +228,7 @@ func TestSpliceRevocationClosesConns(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		resp, err := server.Client().Post(server.URL+"/connect/"+strings.ReplaceAll(uuid.NewString(), "-", ""),
-			"application/octet-stream", io.NopCloser(strings.NewReader(string(prefix))))
+			"application/octet-stream", strings.NewReader(string(prefix)))
 		if err != nil {
 			done <- err
 			return
