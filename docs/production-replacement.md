@@ -128,6 +128,12 @@ execution namespace. Повреждённый fence, running или отсутс
 Хеш исходного комплекта и все остальные проверки retirement обязательны.
 Проверка допуска к исполнению по-прежнему учитывает весь комплект.
 
+Для `prepare-controller` штатная замена также может закрыть точную попытку с
+receipt `running / interrupted`, который записал сам контроллер. Действуют те же
+проверки хеша, инвентаря, identity primary и отсутствия локальных и удалённых
+исполнителей. Receipt сохраняется без изменений. Для других операций
+`running / interrupted` блокирует новую замену.
+
 Перед остановкой приложений replacement проверяет SSH primary и всего non-DB парка:
 глобальный pre-authentication deadline `LoginGraceTime 30` и root SSH liveness: `ClientAliveInterval 10`, `ClientAliveCountMax 2`.
 Глобальный owned prefix добавляется перед существующими Include, а root-only Include —

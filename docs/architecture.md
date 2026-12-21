@@ -197,6 +197,13 @@ PostgreSQL на bridge принимает физическую репликац�
 
 Публичный основной транспорт выбирается явно через `primary_xhttp`. Nginx завершает TLS и передаёт XHTTP только на loopback. Отдельный транспортный процесс эксперимента передаёт исходный VLESS в закрытый вход основного relay с PROXY protocol; в нём нет БД, workers и повторного учёта трафика. Основной relay остаётся единственным источником авторизации, маршрутов и квот. Публикация эксперимента определяется текущей ролью Telegram-владельца подписки, а не ролью HTTP-запроса.
 
+Для XHTTP stream-up Nginx отключает буферизацию запроса и ответа, чтобы admission
+получил VLESS-префикс до завершения POST. Admission копирует TCP-поток напрямую
+для HTTP/1.1 без chunked framing. После чтения VLESS-префикса из chunked POST
+байты повторно кадрирует HTTP reverse proxy.
+[Шаблон ingress](../deploy/ansible/roles/ingress/templates/primary.conf.j2),
+[admission](../internal/proxy/xhttp_admission.go).
+
 [Эксплуатация](xhttp-ingress.md), [контракт HAPP](happ.md) и [ADR](adr/0017-xhttp-ingress.md).
 
 ## Автономность и устойчивый учёт

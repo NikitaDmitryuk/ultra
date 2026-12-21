@@ -330,9 +330,9 @@ class ActivationTests(unittest.TestCase):
             config.write_text(
                 "server {\nlisten " + str(listen_port) + " ssl http2;\nserver_name " + server_name + ";\n"
                 "location ^~ " + path + "/ { proxy_pass http://127.0.0.1:" + str(admission) + "; "
-                "proxy_http_version 1.1; proxy_buffering off; }\n"
+                "proxy_http_version 1.1; proxy_buffering off; proxy_request_buffering off; }\n"
                 "location = " + path + " { proxy_pass http://127.0.0.1:" + str(admission) + "; "
-                "proxy_http_version 1.1; proxy_buffering off; }\n"
+                "proxy_http_version 1.1; proxy_buffering off; proxy_request_buffering off; }\n"
                 "location / { proxy_pass http://127.0.0.1:" + str(base + 2) + "; }\n"
                 "proxy_set_header X-Ultra-Proxy 1;\nproxy_set_header X-Forwarded-For $remote_addr;\n"
                 "ssl_certificate " + cert + "/fullchain.pem;\n"

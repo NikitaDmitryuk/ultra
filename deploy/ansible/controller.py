@@ -241,6 +241,7 @@ OPERATIONS = {'configure-exit'} | LOCAL_OPERATIONS
 PLAYBOOKS = {operation: operation for operation in OPERATIONS}
 PLAYBOOKS.update({'configure-exit-operator': 'configure-exit',
                  'domain-cutover': 'ingress'})
+GAMING_EXIT_PLAYBOOK = 'configure-exit-gaming.yml'
 
 
 def operation_playbook(operation):
@@ -636,7 +637,7 @@ def execute(directory, executable, bundle, diagnostics_root=None, execution_root
                      'ultra_relay_source': str(directory / 'ultra-relay'),
                      'ultra_relay_sha256': job['binary_sha256'], 'ultra_result_file': str(directory / 'result.json')}
         if gaming is not None:
-            playbook = 'configure-exit-gaming.yml'
+            playbook = GAMING_EXIT_PLAYBOOK
             variables['ultra_exit_gaming'] = gaming
         binary = directory / 'ultra-relay'
         if binary.is_symlink() or hashlib.sha256(binary.read_bytes()).hexdigest() != job['binary_sha256']:

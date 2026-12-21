@@ -38,6 +38,7 @@ server {
         proxy_send_timeout 3600s;
         proxy_socket_keepalive on;
         proxy_buffering off;
+        proxy_request_buffering off;
         proxy_cache off;
         client_body_timeout 3600s;
         client_max_body_size 0;
@@ -57,6 +58,7 @@ server {
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
         proxy_buffering off;
+        proxy_request_buffering off;
         proxy_cache off;
         client_body_timeout 3600s;
         client_max_body_size 0;

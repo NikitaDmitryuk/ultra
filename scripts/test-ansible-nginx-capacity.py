@@ -2,7 +2,9 @@
 """Nginx capacity parsing, preservation and rollback regressions."""
 import importlib.util
 from pathlib import Path
+import subprocess
 import tempfile
+from unittest.mock import patch
 
 source = Path(__file__).resolve().parents[1] / 'deploy/ansible/library/ultra_nginx_capacity.py'
 specification = importlib.util.spec_from_file_location('nginx_capacity', source)
@@ -115,4 +117,19 @@ with tempfile.TemporaryDirectory() as directory:
     assert validate_calls == [candidate, baseline]
     assert reload_calls == [candidate, baseline]
 
-print('Nginx capacity floors, inline parsing, rlimit preservation and transactional rollback passed')
+for service_state, expected in (
+    ('LoadState=loaded\nActiveState=inactive\n', True),
+    ('LoadState=loaded\nActiveState=active\n', True),
+    ('LoadState=not-found\nActiveState=inactive\n', False),
+    ('LoadState=loaded\nActiveState=failed\n', False),
+):
+    service = subprocess.CompletedProcess(args=[], returncode=0, stdout=service_state)
+    with patch.object(nginx_capacity.subprocess, 'run', return_value=service):
+        with patch.object(nginx_capacity, '_command', return_value=True) as command:
+            assert nginx_capacity.activate_nginx_capacity() is expected
+            if service_state == 'LoadState=loaded\nActiveState=active\n':
+                command.assert_called_once_with(['systemctl', 'reload', 'nginx.service'])
+            else:
+                command.assert_not_called()
+
+print('Nginx capacity floors, inactive installation, active reload and transactional rollback passed')

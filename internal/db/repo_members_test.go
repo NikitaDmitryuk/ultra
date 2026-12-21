@@ -324,19 +324,22 @@ func TestMemberTrafficDirectionsKeepRecreatedExitHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	byTag := map[string]RouteTraffic{}
+	if result.Uplink != 30 || result.Downlink != 65 {
+		t.Fatalf("lost history: %+v", result)
+	}
+	byTag := make(map[string]RouteTraffic, len(result.Routes))
 	for _, route := range result.Routes {
 		byTag[route.Tag] = route
 	}
-	if len(result.Routes) != 4 || len(result.DayRoutes) != 4 || result.Uplink != 30 || result.Downlink != 65 {
-		t.Fatalf("lost history: %+v", result)
+	direct, remote := byTag["direct"], byTag["remote"]
+	if len(result.Routes) != 2 || direct.Name != "Напрямую с bridge" || direct.Downlink != 5 ||
+		remote.Uplink != 30 || remote.Downlink != 60 {
+		t.Fatalf("incorrect directions: %+v", result.Routes)
 	}
-	if byTag["direct"].Name != "Напрямую с bridge" {
-		t.Fatal("incorrect direct label")
-	}
-	a, b, c := byTag["to-exit-"+old], byTag["to-exit-"+current], byTag["to-exit-"+other]
-	if a.Group != "location:XX:test city" || a.Group != b.Group || a.Group == c.Group || a.Downlink != 20 || b.Downlink != 20 {
-		t.Fatalf("incorrect directions: %+v %+v %+v", a, b, c)
+	day := result.DayRoutes
+	if len(day) != 2 || day[0].Tag != "direct" || day[0].Downlink != 5 ||
+		day[1].Tag != "remote" || day[1].Uplink != 30 || day[1].Downlink != 60 {
+		t.Fatalf("incorrect daily directions: %+v", day)
 	}
 }
 

@@ -237,7 +237,9 @@ func (a *XHTTPAdmission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			delete(a.active, credential)
 		}
 	}()
-	if a.spliceDial != nil && r.ProtoMajor == 1 {
+	// Reading the VLESS prefix through net/http consumes chunk framing.
+	// Let ReverseProxy re-encode chunked uploads before forwarding them.
+	if a.spliceDial != nil && r.ProtoMajor == 1 && len(r.TransferEncoding) == 0 {
 		if a.splice(w, r, ctx, prefix) {
 			return
 		}
@@ -321,18 +323,13 @@ func (a *XHTTPAdmission) splice(w http.ResponseWriter, r *http.Request, ctx cont
 // writeSpliceHead serializes the request head downstream with the exact
 // framing the client sent. Request.Write cannot be used: it derives
 // Content-Length from the body (already consumed here) and would emit
-// "Content-Length: 0" for bodiless POSTs. The server parser keeps
-// Content-Length in the header map but removes Transfer-Encoding, so the
-// chunked framing is restored before writing.
+// "Content-Length: 0" for a request without a body. The server parser keeps
+// Content-Length in the header map.
 func (a *XHTTPAdmission) writeSpliceHead(upstream net.Conn, r *http.Request) error {
-	head := r.Header.Clone()
-	for _, encoding := range r.TransferEncoding {
-		head.Add("Transfer-Encoding", encoding)
-	}
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "%s %s HTTP/1.1\r\n", r.Method, r.RequestURI)
 	fmt.Fprintf(&buf, "Host: %s\r\n", r.Host)
-	if err := head.Write(&buf); err != nil {
+	if err := r.Header.Write(&buf); err != nil {
 		return err
 	}
 	buf.WriteString("\r\n")
