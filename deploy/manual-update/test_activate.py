@@ -329,10 +329,12 @@ class ActivationTests(unittest.TestCase):
             cert = ("/etc/letsencrypt/live/" + server_name if role == "bridge" else "/etc/ultra-relay")
             config.write_text(
                 "server {\nlisten " + str(listen_port) + " ssl http2;\nserver_name " + server_name + ";\n"
-                "location ^~ " + path + "/ { grpc_pass grpc://127.0.0.1:" + str(admission) + "; }\n"
-                "location = " + path + " { grpc_pass grpc://127.0.0.1:" + str(admission) + "; }\n"
+                "location ^~ " + path + "/ { proxy_pass http://127.0.0.1:" + str(admission) + "; "
+                "proxy_http_version 1.1; proxy_buffering off; }\n"
+                "location = " + path + " { proxy_pass http://127.0.0.1:" + str(admission) + "; "
+                "proxy_http_version 1.1; proxy_buffering off; }\n"
                 "location / { proxy_pass http://127.0.0.1:" + str(base + 2) + "; }\n"
-                "grpc_set_header X-Ultra-Proxy 1;\ngrpc_set_header X-Forwarded-For $remote_addr;\n"
+                "proxy_set_header X-Ultra-Proxy 1;\nproxy_set_header X-Forwarded-For $remote_addr;\n"
                 "ssl_certificate " + cert + "/fullchain.pem;\n"
                 "ssl_certificate_key " + cert + "/privkey.pem;\n}\n")
             marker.write_text(json.dumps({"version": 1, "role": role, "config_path": str(config),

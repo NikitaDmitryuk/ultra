@@ -286,6 +286,29 @@
     - ultra_spec.gaming_enabled | default(false) | bool
     - relay_ufw.stat.exists
     - "'Status: active' in relay_ufw_status.stdout | default('')"
+- name: Remove the bridge gaming QUIC tunnel rule when Gaming is disabled
+  ansible.builtin.command:
+    argv:
+      - /usr/sbin/ufw
+      - --force
+      - delete
+      - allow
+      - from
+      - "{{ ultra_bridge_ipv4 }}"
+      - to
+      - any
+      - port
+      - "{{ ultra_spec.vless_port | string }}"
+      - proto
+      - udp
+  register: relay_gaming_firewall_delete
+  when:
+    - ultra_spec.role == 'exit'
+    - not (ultra_spec.gaming_enabled | default(false) | bool)
+    - relay_ufw.stat.exists
+    - "'Status: active' in relay_ufw_status.stdout | default('')"
+    - relay_ufw_status.stdout is search(ultra_spec.vless_port | string ~ '/udp[ ]+ALLOW IN[ ]+' ~ ultra_bridge_ipv4)
+  changed_when: relay_gaming_firewall_delete.rc == 0
 - name: Allow managed public bridge ports on an enabled guest firewall
   ansible.builtin.command:
     argv: [/usr/sbin/ufw, allow, "{{ item | string }}/tcp"]

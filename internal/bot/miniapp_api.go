@@ -25,6 +25,7 @@ var miniappFS embed.FS
 func (b *Bot) registerMiniAppRoutes(mux *http.ServeMux) {
 	b.memberRoutes(mux)
 	b.cloudRoutes(mux)
+	b.diagnosticRoutes(mux)
 	// Serve static frontend files embedded in the binary.
 	sub, _ := fs.Sub(miniappFS, "embed/miniapp")
 	files := http.FileServer(http.FS(sub))

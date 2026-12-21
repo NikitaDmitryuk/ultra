@@ -49,8 +49,6 @@ func configureCloud(
 		socket = "/run/ultra-ansible/controller.sock"
 	}
 	controller := deployansible.Client{Socket: socket}
-	srv.TopologyReady = controller.Ready
-	srv.TopologyFrozen = controller.TopologyFrozen
 	identity := os.Getenv("ULTRA_VULTR_SSH_KEY_FILE")
 	bridgeIP := os.Getenv("ULTRA_VULTR_BRIDGE_IP")
 	stateDir := os.Getenv("ULTRA_VULTR_STATE_DIR")
@@ -58,16 +56,13 @@ func configureCloud(
 		stateDir = "/var/lib/ultra-relay/vultr"
 	}
 	routes := db.NewRouteRepo(database)
+	srv.GamingRoutes = routes
 	srv.ReplicationStatus = database.BridgeReplicationStatus
 	srv.DatabaseStatus = func(ctx context.Context) db.DatabaseStatus {
 		return deploymentDatabaseStatus(ctx, database, spec)
 	}
 	store := db.NewCloudRepo(database)
 	srv.CloudOperationHistory = store
-	binary, e := os.Executable()
-	if e != nil {
-		return
-	}
 	p := &cloudinstall.Provisioner{
 		DB:       database,
 		Bridge:   spec,
@@ -76,11 +71,31 @@ func configureCloud(
 		Identity: identity,
 		BridgeIP: bridgeIP,
 		StateDir: stateDir,
-		Binary:   binary,
 		Apply:    apply,
 		Refresh:  refresh,
 	}
 	p.Configurer = controller
+	srv.TopologyReady = func(ctx context.Context) error {
+		if err := controller.Ready(ctx); err != nil {
+			return err
+		}
+		return p.GamingJobsSettled(ctx)
+	}
+	srv.TopologyFrozen = func(ctx context.Context) (bool, error) {
+		frozen, err := controller.TopologyFrozen(ctx)
+		if err != nil || !frozen {
+			return frozen, err
+		}
+		if err := p.GamingJobsSettled(ctx); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	binary, e := os.Executable()
+	if e != nil {
+		return
+	}
+	p.Binary = binary
 	var quotaAPI *cloud.Vultr
 	defer func() { wg.Add(1); go func() { defer wg.Done(); runQuotas(ctx, database, quotaAPI, apply, log) }() }()
 	path := os.Getenv("ULTRA_VULTR_KEY_FILE")
@@ -100,15 +115,17 @@ func configureCloud(
 	}
 	srv.Cloud = &cloud.Service{
 		LockTopology:      srv.LockTopologyMutation,
-		TopologyReady:     controller.Ready,
+		TopologyReady:     srv.TopologyReady,
 		IngressInstanceID: os.Getenv("ULTRA_SUBSCRIPTION_INGRESS_INSTANCE_ID"),
 		API:               api,
 		Store:             store,
 		Provisioner:       p,
 		Log:               log,
 	}
-	wg.Add(1)
+	srv.GamingToggleSupported = p.GamingToggleSupported
+	wg.Add(2)
 	go func() { defer wg.Done(); srv.Cloud.Run(ctx) }()
+	go func() { defer wg.Done(); p.RunGaming(ctx, srv.LockTopologyMutation, log) }()
 }
 
 func deploymentDatabaseStatus(ctx context.Context, database *db.DB, spec *config.Spec) db.DatabaseStatus {

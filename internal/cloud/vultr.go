@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,6 +55,7 @@ type Instance struct {
 	Region           string   `json:"region"`
 	Plan             string   `json:"plan"`
 	IP               string   `json:"main_ip"`
+	FirewallID       string   `json:"firewall_group_id"`
 	Status           string   `json:"status"`
 	PowerStatus      string   `json:"power_status"`
 	ServerStatus     string   `json:"server_status"`
@@ -290,6 +292,7 @@ func (v *Vultr) EnsureFirewall(ctx context.Context, operation, bridgeIP string, 
 		id = response.Group.ID
 	}
 	type rule struct {
+		ID       int    `json:"id,omitempty"`
 		IPType   string `json:"ip_type"`
 		Protocol string `json:"protocol"`
 		Subnet   string `json:"subnet"`
@@ -302,9 +305,6 @@ func (v *Vultr) EnsureFirewall(ctx context.Context, operation, bridgeIP string, 
 	}
 	allowed := []rule{{IPType: "v4", Protocol: "tcp", Subnet: bridgeIP, Size: 32, Port: "22"},
 		{IPType: "v4", Protocol: "tcp", Subnet: bridgeIP, Size: 32, Port: fmt.Sprint(tunnelPort)}}
-	if len(gaming) > 0 && gaming[0] {
-		allowed = append(allowed, rule{IPType: "v4", Protocol: "udp", Subnet: bridgeIP, Size: 32, Port: fmt.Sprint(tunnelPort)})
-	}
 	for _, want := range allowed {
 		found := false
 		for _, r := range rules {
@@ -319,7 +319,108 @@ func (v *Vultr) EnsureFirewall(ctx context.Context, operation, bridgeIP string, 
 			}
 		}
 	}
+	if e = v.SetGamingFirewall(ctx, id, bridgeIP, tunnelPort, len(gaming) > 0 && gaming[0]); e != nil {
+		return "", e
+	}
 	return id, nil
+}
+
+type vultrGamingFirewallRule struct {
+	ID       int    `json:"id,omitempty"`
+	IPType   string `json:"ip_type"`
+	Protocol string `json:"protocol"`
+	Subnet   string `json:"subnet"`
+	Size     int    `json:"subnet_size"`
+	Port     string `json:"port"`
+	Source   string `json:"source,omitempty"`
+}
+
+func (v *Vultr) gamingFirewallRules(ctx context.Context, firewallID, bridgeIP string, tunnelPort int) (vultrGamingFirewallRule, []vultrGamingFirewallRule, error) {
+	ip := net.ParseIP(bridgeIP)
+	if firewallID == "" || ip == nil || ip.To4() == nil || tunnelPort < 1 || tunnelPort > 65535 {
+		return vultrGamingFirewallRule{}, nil, ErrConflict
+	}
+	want := vultrGamingFirewallRule{IPType: "v4", Protocol: "udp", Subnet: ip.To4().String(), Size: 32, Port: strconv.Itoa(tunnelPort)}
+	rules, err := list[vultrGamingFirewallRule](ctx, v, "/firewalls/"+url.PathEscape(firewallID)+"/rules", "firewall_rules")
+	return want, rules, err
+}
+
+// CheckGamingFirewall verifies the complete ruleset before enabling a listener.
+func (v *Vultr) CheckGamingFirewall(ctx context.Context, firewallID, bridgeIP string, tunnelPort int) error {
+	want, rules, err := v.gamingFirewallRules(ctx, firewallID, bridgeIP, tunnelPort)
+	if err != nil {
+		return err
+	}
+	return checkGamingFirewallRules(rules, want.Subnet, tunnelPort)
+}
+
+func checkGamingFirewallRules(rules []vultrGamingFirewallRule, bridgeIP string, tunnelPort int) error {
+	for _, current := range rules {
+		switch strings.ToLower(current.Protocol) {
+		case "tcp", "icmp", "gre", "esp", "ah":
+			continue
+		case "udp":
+			if !vultrPortMayMatch(current.Port, tunnelPort) {
+				continue
+			}
+			if current.IPType == "v4" && current.Size == 32 && current.Subnet == bridgeIP && current.Source == "" {
+				continue
+			}
+		}
+		return ErrConflict
+	}
+	return nil
+}
+
+// Vultr represents a port range as first:last. Treat omitted or unrecognized
+// ports as possibly matching so ambiguous rules cannot authorize exposure.
+func vultrPortMayMatch(raw string, port int) bool {
+	first, last, rangePort := strings.Cut(raw, ":")
+	if !rangePort {
+		last = first
+	}
+	minPort, minErr := strconv.Atoi(first)
+	maxPort, maxErr := strconv.Atoi(last)
+	return minErr != nil || maxErr != nil || minPort < 1 || maxPort > 65535 || minPort > maxPort ||
+		(minPort <= port && port <= maxPort)
+}
+
+// SetGamingFirewall reconciles the bridge-scoped rule, preserving operator rules.
+func (v *Vultr) SetGamingFirewall(ctx context.Context, firewallID, bridgeIP string, tunnelPort int, enabled bool) error {
+	want, rules, err := v.gamingFirewallRules(ctx, firewallID, bridgeIP, tunnelPort)
+	if err != nil {
+		return err
+	}
+	if enabled {
+		if err := checkGamingFirewallRules(rules, want.Subnet, tunnelPort); err != nil {
+			return err
+		}
+	}
+	found := false
+	for _, current := range rules {
+		if current.IPType != want.IPType || current.Protocol != want.Protocol || current.Subnet != want.Subnet ||
+			current.Size != want.Size || current.Port != want.Port || current.Source != want.Source {
+			continue
+		}
+		if enabled {
+			found = true
+			continue
+		}
+		if current.ID <= 0 {
+			return ErrUnavailable
+		}
+		path := "/firewalls/" + url.PathEscape(firewallID) + "/rules/" + strconv.Itoa(current.ID)
+		if err := v.request(ctx, "DELETE", path, nil, nil); err != nil {
+			var api APIError
+			if !errors.As(err, &api) || api.Status != http.StatusNotFound {
+				return err
+			}
+		}
+	}
+	if enabled && !found {
+		return v.request(ctx, "POST", "/firewalls/"+url.PathEscape(firewallID)+"/rules", want, nil)
+	}
+	return nil
 }
 func (v *Vultr) DeleteFirewall(ctx context.Context, id string) error {
 	if id == "" {

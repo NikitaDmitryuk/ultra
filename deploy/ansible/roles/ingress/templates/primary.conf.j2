@@ -23,33 +23,41 @@ server {
     if ($request_method !~ ^(GET|POST|HEAD)$) { return 418; }
     location ^~ {{ ultra_ingress.path }}/ {
         if ($request_method = HEAD) { return 418; }
-        grpc_pass grpc://127.0.0.1:{{ (ultra_ingress.backend_port | int) + 1 }};
-        grpc_intercept_errors on;
-        grpc_pass_header Date;
-        grpc_pass_header Server;
-        grpc_set_header Host $host;
-        grpc_set_header X-Forwarded-For $remote_addr;
-        grpc_set_header X-Ultra-Proxy 1;
-        grpc_set_header X-Real-IP $remote_addr;
-        grpc_set_header Forwarded "";
-        grpc_read_timeout 3600s;
-        grpc_send_timeout 3600s;
-        grpc_socket_keepalive on;
+        proxy_pass http://127.0.0.1:{{ (ultra_ingress.backend_port | int) + 1 }};
+        proxy_intercept_errors on;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_pass_header Date;
+        proxy_pass_header Server;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Ultra-Proxy 1;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Forwarded "";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_socket_keepalive on;
+        proxy_buffering off;
+        proxy_cache off;
         client_body_timeout 3600s;
         client_max_body_size 0;
     }
     location = {{ ultra_ingress.path }} {
         if ($request_method = HEAD) { return 418; }
-        grpc_pass grpc://127.0.0.1:{{ (ultra_ingress.backend_port | int) + 1 }};
-        grpc_intercept_errors on;
-        grpc_pass_header Date;
-        grpc_pass_header Server;
-        grpc_set_header X-Forwarded-For $remote_addr;
-        grpc_set_header X-Ultra-Proxy 1;
-        grpc_set_header X-Real-IP $remote_addr;
-        grpc_set_header Forwarded "";
-        grpc_read_timeout 3600s;
-        grpc_send_timeout 3600s;
+        proxy_pass http://127.0.0.1:{{ (ultra_ingress.backend_port | int) + 1 }};
+        proxy_intercept_errors on;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_pass_header Date;
+        proxy_pass_header Server;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Ultra-Proxy 1;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Forwarded "";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+        proxy_cache off;
         client_body_timeout 3600s;
         client_max_body_size 0;
     }

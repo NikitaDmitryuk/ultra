@@ -71,9 +71,12 @@ func (q *Queries) AttachFallbackExit(ctx context.Context) ([]pgtype.UUID, error)
 
 const attachRouteCredentials = `-- name: AttachRouteCredentials :many
 SELECT c.user_uuid, c.uuid, l.id AS location_id, l.name, l.exit_id, c.purpose,
-       (l.published AND l.applied AND (c.purpose='ordinary' OR l.gaming_enabled)) AS published
+       (l.published AND CASE WHEN c.purpose='ordinary' THEN l.applied
+        ELSE l.gaming_state='enabled' AND l.gaming_applied_generation=l.gaming_generation END) AS published
 FROM vpn_route_credentials AS c
 JOIN vpn_locations AS l ON l.id = c.location_id
+WHERE c.purpose='ordinary' OR (l.published AND l.exit_id IS NOT NULL AND l.gaming_enabled
+ AND (l.gaming_state='enabled' OR (l.gaming_state='enabling' AND l.gaming_phase IN ('bridge_pending','provisioning'))))
 ORDER BY l.name, c.uuid
 `
 
@@ -115,6 +118,187 @@ func (q *Queries) AttachRouteCredentials(ctx context.Context) ([]AttachRouteCred
 	return items, nil
 }
 
+const deleteGamingCredentials = `-- name: DeleteGamingCredentials :exec
+DELETE FROM vpn_route_credentials WHERE location_id=$1 AND purpose='gaming'
+`
+
+func (q *Queries) DeleteGamingCredentials(ctx context.Context, locationID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, deleteGamingCredentials, locationID)
+	return err
+}
+
+const getGamingCapabilityRevision = `-- name: GetGamingCapabilityRevision :one
+SELECT revision FROM gaming_capability_revision WHERE singleton
+`
+
+func (q *Queries) GetGamingCapabilityRevision(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, getGamingCapabilityRevision)
+	var revision int64
+	err := row.Scan(&revision)
+	return revision, err
+}
+
+const getGamingOperation = `-- name: GetGamingOperation :one
+SELECT id, provider_region, name, exit_id, published, applied, gaming_enabled, gaming_generation, gaming_applied_generation, gaming_state, gaming_phase, gaming_error_code FROM vpn_locations WHERE id=$1 AND published AND exit_id IS NOT NULL
+`
+
+func (q *Queries) GetGamingOperation(ctx context.Context, id pgtype.UUID) (VpnLocation, error) {
+	row := q.db.QueryRow(ctx, getGamingOperation, id)
+	var i VpnLocation
+	err := row.Scan(
+		&i.ID,
+		&i.ProviderRegion,
+		&i.Name,
+		&i.ExitID,
+		&i.Published,
+		&i.Applied,
+		&i.GamingEnabled,
+		&i.GamingGeneration,
+		&i.GamingAppliedGeneration,
+		&i.GamingState,
+		&i.GamingPhase,
+		&i.GamingErrorCode,
+	)
+	return i, err
+}
+
+const getGamingOperationByExit = `-- name: GetGamingOperationByExit :one
+SELECT id, provider_region, name, exit_id, published, applied, gaming_enabled, gaming_generation, gaming_applied_generation, gaming_state, gaming_phase, gaming_error_code FROM vpn_locations WHERE exit_id=$1 AND published
+ORDER BY provider_region NULLS LAST,id LIMIT 1
+`
+
+func (q *Queries) GetGamingOperationByExit(ctx context.Context, exitID pgtype.UUID) (VpnLocation, error) {
+	row := q.db.QueryRow(ctx, getGamingOperationByExit, exitID)
+	var i VpnLocation
+	err := row.Scan(
+		&i.ID,
+		&i.ProviderRegion,
+		&i.Name,
+		&i.ExitID,
+		&i.Published,
+		&i.Applied,
+		&i.GamingEnabled,
+		&i.GamingGeneration,
+		&i.GamingAppliedGeneration,
+		&i.GamingState,
+		&i.GamingPhase,
+		&i.GamingErrorCode,
+	)
+	return i, err
+}
+
+const insertGamingCredentials = `-- name: InsertGamingCredentials :exec
+INSERT INTO vpn_route_credentials(uuid,user_uuid,location_id,purpose)
+SELECT gen_random_uuid(),u.uuid,$1,'gaming' FROM users u WHERE u.kind='vless'
+ AND NOT EXISTS(SELECT 1 FROM service_access s WHERE s.account_id=u.account_id)
+ON CONFLICT DO NOTHING
+`
+
+func (q *Queries) InsertGamingCredentials(ctx context.Context, locationID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, insertGamingCredentials, locationID)
+	return err
+}
+
+const listGamingLocations = `-- name: ListGamingLocations :many
+SELECT id, provider_region, name, exit_id, published, applied, gaming_enabled, gaming_generation, gaming_applied_generation, gaming_state, gaming_phase, gaming_error_code FROM vpn_locations WHERE published AND exit_id IS NOT NULL ORDER BY name,id
+`
+
+func (q *Queries) ListGamingLocations(ctx context.Context) ([]VpnLocation, error) {
+	rows, err := q.db.Query(ctx, listGamingLocations)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []VpnLocation
+	for rows.Next() {
+		var i VpnLocation
+		if err := rows.Scan(
+			&i.ID,
+			&i.ProviderRegion,
+			&i.Name,
+			&i.ExitID,
+			&i.Published,
+			&i.Applied,
+			&i.GamingEnabled,
+			&i.GamingGeneration,
+			&i.GamingAppliedGeneration,
+			&i.GamingState,
+			&i.GamingPhase,
+			&i.GamingErrorCode,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPendingGamingOperations = `-- name: ListPendingGamingOperations :many
+SELECT id, provider_region, name, exit_id, published, applied, gaming_enabled, gaming_generation, gaming_applied_generation, gaming_state, gaming_phase, gaming_error_code FROM vpn_locations
+WHERE published AND exit_id IS NOT NULL AND gaming_state IN ('enabling','disabling') AND gaming_phase<>'provisioning'
+ORDER BY id
+`
+
+func (q *Queries) ListPendingGamingOperations(ctx context.Context) ([]VpnLocation, error) {
+	rows, err := q.db.Query(ctx, listPendingGamingOperations)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []VpnLocation
+	for rows.Next() {
+		var i VpnLocation
+		if err := rows.Scan(
+			&i.ID,
+			&i.ProviderRegion,
+			&i.Name,
+			&i.ExitID,
+			&i.Published,
+			&i.Applied,
+			&i.GamingEnabled,
+			&i.GamingGeneration,
+			&i.GamingAppliedGeneration,
+			&i.GamingState,
+			&i.GamingPhase,
+			&i.GamingErrorCode,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockGamingOperation = `-- name: LockGamingOperation :one
+SELECT id, provider_region, name, exit_id, published, applied, gaming_enabled, gaming_generation, gaming_applied_generation, gaming_state, gaming_phase, gaming_error_code FROM vpn_locations WHERE id=$1 AND published AND exit_id IS NOT NULL FOR UPDATE
+`
+
+func (q *Queries) LockGamingOperation(ctx context.Context, id pgtype.UUID) (VpnLocation, error) {
+	row := q.db.QueryRow(ctx, lockGamingOperation, id)
+	var i VpnLocation
+	err := row.Scan(
+		&i.ID,
+		&i.ProviderRegion,
+		&i.Name,
+		&i.ExitID,
+		&i.Published,
+		&i.Applied,
+		&i.GamingEnabled,
+		&i.GamingGeneration,
+		&i.GamingAppliedGeneration,
+		&i.GamingState,
+		&i.GamingPhase,
+		&i.GamingErrorCode,
+	)
+	return i, err
+}
+
 const markExitRoutesApplied = `-- name: MarkExitRoutesApplied :exec
 UPDATE vpn_locations SET applied=true WHERE exit_id=$1
 `
@@ -131,6 +315,56 @@ UPDATE vpn_locations SET applied=true WHERE provider_region IS NULL AND publishe
 func (q *Queries) MarkManualRoutesApplied(ctx context.Context) error {
 	_, err := q.db.Exec(ctx, markManualRoutesApplied)
 	return err
+}
+
+const saveGamingOperation = `-- name: SaveGamingOperation :one
+UPDATE vpn_locations SET
+ gaming_generation=$1,
+ gaming_applied_generation=$2,
+ gaming_enabled=$3, gaming_state=$4,
+ gaming_phase=$5, gaming_error_code=$6
+WHERE id=$7 AND gaming_generation=$8
+RETURNING id, provider_region, name, exit_id, published, applied, gaming_enabled, gaming_generation, gaming_applied_generation, gaming_state, gaming_phase, gaming_error_code
+`
+
+type SaveGamingOperationParams struct {
+	Generation         int64       `json:"generation"`
+	AppliedGeneration  int64       `json:"applied_generation"`
+	DesiredEnabled     bool        `json:"desired_enabled"`
+	State              string      `json:"state"`
+	Phase              string      `json:"phase"`
+	ErrorCode          string      `json:"error_code"`
+	LocationID         pgtype.UUID `json:"location_id"`
+	ExpectedGeneration int64       `json:"expected_generation"`
+}
+
+func (q *Queries) SaveGamingOperation(ctx context.Context, arg SaveGamingOperationParams) (VpnLocation, error) {
+	row := q.db.QueryRow(ctx, saveGamingOperation,
+		arg.Generation,
+		arg.AppliedGeneration,
+		arg.DesiredEnabled,
+		arg.State,
+		arg.Phase,
+		arg.ErrorCode,
+		arg.LocationID,
+		arg.ExpectedGeneration,
+	)
+	var i VpnLocation
+	err := row.Scan(
+		&i.ID,
+		&i.ProviderRegion,
+		&i.Name,
+		&i.ExitID,
+		&i.Published,
+		&i.Applied,
+		&i.GamingEnabled,
+		&i.GamingGeneration,
+		&i.GamingAppliedGeneration,
+		&i.GamingState,
+		&i.GamingPhase,
+		&i.GamingErrorCode,
+	)
+	return i, err
 }
 
 const setExitPin = `-- name: SetExitPin :exec
@@ -152,7 +386,12 @@ WITH removed_gaming AS (
  DELETE FROM vpn_route_credentials c USING vpn_locations l
  WHERE c.location_id=l.id AND l.exit_id=$1 AND c.purpose='gaming'
 )
-UPDATE vpn_locations AS target SET published=false, applied=false, gaming_enabled=false, exit_id=NULL WHERE target.exit_id=$1
+UPDATE vpn_locations AS target SET published=false, applied=false, exit_id=NULL,
+ gaming_enabled=false,
+ gaming_generation=gaming_generation+CASE WHEN gaming_generation>0 THEN 1 ELSE 0 END,
+ gaming_applied_generation=gaming_generation+CASE WHEN gaming_generation>0 THEN 1 ELSE 0 END,
+ gaming_state='disabled', gaming_phase='idle', gaming_error_code=''
+WHERE target.exit_id=$1
 `
 
 func (q *Queries) UnpublishExitRoutes(ctx context.Context, exitID pgtype.UUID) error {

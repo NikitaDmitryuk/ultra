@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/net/proxy"
 
+	"github.com/NikitaDmitryuk/ultra/internal/adminapi"
 	"github.com/NikitaDmitryuk/ultra/internal/db"
 )
 
@@ -148,7 +149,16 @@ func (b *Bot) Handler() http.Handler {
 	mux := http.NewServeMux()
 	b.registerMiniAppRoutes(mux)
 	b.registerHealthRoutes(mux)
-	return withTimeout(30*time.Second, observeMiniAppActions(b.log, mux))
+	handler := observeMiniAppActions(b.log, mux)
+	normal := withTimeout(30*time.Second, handler)
+	downloads := withTimeout(adminapi.DiagnosticsDownloadTimeout, handler)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isDiagnosticDownload(r) {
+			downloads.ServeHTTP(w, r)
+			return
+		}
+		normal.ServeHTTP(w, r)
+	})
 }
 
 func withTimeout(d time.Duration, next http.Handler) http.Handler {

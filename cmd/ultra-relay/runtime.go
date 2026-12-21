@@ -23,6 +23,7 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/db"
+	"github.com/NikitaDmitryuk/ultra/internal/diagnostics"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
@@ -602,13 +603,28 @@ func (h *runtimeHTTP) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		next.ServeHTTP(w, req)
 		return
 	}
+	profiling := strings.HasPrefix(req.URL.Path, "/v1/diagnostics/")
+	if profiling {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	token := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 	sum := sha256.Sum256([]byte(token))
 	if !strings.HasPrefix(req.Header.Get("Authorization"), "Bearer ") || subtle.ConstantTimeCompare(sum[:], h.token[:]) != 1 {
+		if profiling {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if profiling {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"diagnostics_unavailable"}`))
+		return
+	}
 	if req.Method == "GET" && (req.URL.Path == "/v1/health" || req.URL.Path == "/v1/hardening") {
 		_ = json.NewEncoder(w).
 			Encode(map[string]any{"runtime": h.runtime.status(), "reload": h.runtime.runner.Status(), "control_ready": false})
@@ -882,7 +898,7 @@ func runBridge(
 	}()
 	if !opts.CacheOnly {
 		wg.Add(1)
-		go func() { defer wg.Done(); r.control(child, &wg, handler, specPath, token) }()
+		go func() { defer wg.Done(); r.control(child, &wg, handler, specPath, statePath, token) }()
 	}
 	<-child.Done()
 	cancel()
@@ -947,7 +963,7 @@ func runClosedDiagnostics(ctx context.Context, listen, token string, runner runt
 	return err
 }
 
-func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler *runtimeHTTP, specPath, token string) {
+func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler *runtimeHTTP, specPath, statePath, token string) {
 	var database *db.DB
 	for ctx.Err() == nil {
 		c, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -1023,6 +1039,17 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 		if err != nil {
 			r.setError("admin_initialization_failed")
 			return
+		}
+		profiler, err := diagnostics.New(statePath+".diagnostics", r.log)
+		if err != nil {
+			r.log.Warn("diagnostic captures unavailable", "code", "diagnostics_unavailable")
+		} else {
+			srv.Diagnostics = profiler
+			stopProfiler := context.AfterFunc(ctx, profiler.Close)
+			defer func() {
+				stopProfiler()
+				profiler.Close()
+			}()
 		}
 		srv.ReloadStatus = r.runner.Status
 		srv.RouteStatus = r.applications.Status

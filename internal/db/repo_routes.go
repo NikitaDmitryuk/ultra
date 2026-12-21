@@ -77,8 +77,8 @@ func (r *RouteRepo) Publish(ctx context.Context, region, name, exitID string) er
 	return r.PublishWithGaming(ctx, region, name, exitID, false)
 }
 
-// PublishWithGaming publishes only capabilities already verified by provisioning.
-// Applied remains false until the bridge acknowledges the new credential set.
+// PublishWithGaming prepares a new cloud route after exit verification.
+// Once bound, the location's Gaming capability follows its own operation state.
 func (r *RouteRepo) PublishWithGaming(ctx context.Context, region, name, exitID string, gaming bool) error {
 	tx, e := r.db.Pool.Begin(ctx)
 	if e != nil {
@@ -89,8 +89,9 @@ func (r *RouteRepo) PublishWithGaming(ctx context.Context, region, name, exitID 
 		return e
 	}
 	var location, oldExit *string
-	e = tx.QueryRow(ctx, `SELECT id::text,exit_id::text FROM vpn_locations WHERE provider_region=$1 FOR UPDATE`, region).
-		Scan(&location, &oldExit)
+	var wasPublished bool
+	e = tx.QueryRow(ctx, `SELECT id::text,exit_id::text,published FROM vpn_locations WHERE provider_region=$1 FOR UPDATE`, region).
+		Scan(&location, &oldExit, &wasPublished)
 	if e != nil && !errors.Is(e, pgx.ErrNoRows) {
 		return e
 	}
@@ -98,11 +99,26 @@ func (r *RouteRepo) PublishWithGaming(ctx context.Context, region, name, exitID 
 	if location != nil {
 		id = *location
 	}
-	_, e = tx.Exec(ctx, `INSERT INTO vpn_locations(id,provider_region,name,exit_id,published,gaming_enabled) VALUES($1,$2,$3,$4,true,$5)
- ON CONFLICT(provider_region) DO UPDATE SET name=EXCLUDED.name,exit_id=EXCLUDED.exit_id,published=true,gaming_enabled=EXCLUDED.gaming_enabled,
- applied=CASE WHEN vpn_locations.exit_id IS NOT DISTINCT FROM EXCLUDED.exit_id AND vpn_locations.published AND vpn_locations.gaming_enabled=EXCLUDED.gaming_enabled THEN vpn_locations.applied ELSE false END`, id, region, name, exitID, gaming)
-	if e != nil {
-		return e
+	sameBinding := wasPublished && oldExit != nil && *oldExit == exitID
+	if sameBinding {
+		if _, e = tx.Exec(ctx, `UPDATE vpn_locations SET name=$2 WHERE id=$1 AND name IS DISTINCT FROM $2`, id, name); e != nil {
+			return e
+		}
+	} else {
+		_, e = tx.Exec(ctx, `INSERT INTO vpn_locations(id,provider_region,name,exit_id,published,gaming_enabled,gaming_generation,gaming_state,gaming_phase)
+ VALUES($1,$2,$3,$4,true,$5,CASE WHEN $5 THEN 1 ELSE 0 END,
+  CASE WHEN $5 THEN 'enabling' ELSE 'disabled' END,CASE WHEN $5 THEN 'provisioning' ELSE 'idle' END)
+ ON CONFLICT(provider_region) DO UPDATE SET name=EXCLUDED.name,exit_id=EXCLUDED.exit_id,published=true,applied=false,
+  gaming_enabled=EXCLUDED.gaming_enabled,gaming_state=EXCLUDED.gaming_state,gaming_phase=EXCLUDED.gaming_phase,gaming_error_code='',
+  gaming_generation=vpn_locations.gaming_generation+CASE WHEN vpn_locations.gaming_generation>0 OR $5 THEN 1 ELSE 0 END,
+  gaming_applied_generation=CASE WHEN $5 THEN vpn_locations.gaming_applied_generation
+   ELSE vpn_locations.gaming_generation+CASE WHEN vpn_locations.gaming_generation>0 THEN 1 ELSE 0 END END`, id, region, name, exitID, gaming)
+		if e != nil {
+			return e
+		}
+		if _, e = tx.Exec(ctx, `DELETE FROM vpn_route_credentials WHERE location_id=$1 AND purpose='gaming'`, id); e != nil {
+			return e
+		}
 	}
 	if oldExit != nil && *oldExit != exitID {
 		if _, e = tx.Exec(ctx, `UPDATE users SET preferred_exit_id=$2 WHERE preferred_exit_id=$1`, *oldExit, exitID); e != nil {
@@ -116,15 +132,10 @@ func (r *RouteRepo) PublishWithGaming(ctx context.Context, region, name, exitID 
  CROSS JOIN (VALUES ('ordinary'),('gaming')) p(purpose)
  WHERE u.kind='vless' AND (p.purpose='ordinary' OR $2)
  AND NOT EXISTS(SELECT 1 FROM service_access s WHERE s.account_id=u.account_id) ON CONFLICT DO NOTHING`,
-		id, gaming,
+		id, gaming && !sameBinding,
 	)
 	if e != nil {
 		return e
-	}
-	if !gaming {
-		if _, e = tx.Exec(ctx, `DELETE FROM vpn_route_credentials WHERE location_id=$1 AND purpose='gaming'`, id); e != nil {
-			return e
-		}
 	}
 	return tx.Commit(ctx)
 }

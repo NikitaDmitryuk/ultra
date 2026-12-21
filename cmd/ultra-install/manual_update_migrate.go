@@ -190,7 +190,7 @@ func sameManualMigrationPrimary(before, after replacementPrimary) bool {
 
 const manualMigrationProgram = `import json,sys,subprocess,os
 r=json.loads(sys.argv[1]);p=r['primary']
-transitions={(26,28):(27,28),(26,29):(27,28,29),(28,29):(29,)}
+transitions={(26,28):(27,28),(26,29):(27,28,29),(28,29):(29,),(26,30):(27,28,29,30),(28,30):(29,30),(29,30):(30,)}
 close=bool(r.get('close_rollback'))
 if close:
  if r['from']!=r['to'] or r['sql']:raise ValueError('migration_request_invalid')

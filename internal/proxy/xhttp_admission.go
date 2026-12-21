@@ -3,7 +3,9 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -25,6 +27,7 @@ type XHTTPAdmission struct {
 	abandonedTimeout  time.Duration
 	limit             int
 	allowed           atomic.Pointer[map[[16]byte]struct{}]
+	spliceDial        func(context.Context) (net.Conn, error)
 	mu                sync.Mutex
 	sessions          map[string]*admissionSession
 	active            map[[16]byte]map[*admissionRequest]struct{}
@@ -67,6 +70,13 @@ func newXHTTPAdmission(
 	}
 	a.ReplaceCredentials(nil)
 	return a
+}
+
+// SetSpliceDial enables a TCP fast path for HTTP/1.1 requests. The dialer must
+// reach a raw upstream that accepts the request bytes verbatim, such as Xray's
+// h2c/h1 listener on loopback. Without it, all requests use the ReverseProxy.
+func (a *XHTTPAdmission) SetSpliceDial(dial func(context.Context) (net.Conn, error)) {
+	a.spliceDial = dial
 }
 
 // ReplaceCredentials copies the source, so callers cannot mutate active policy.
@@ -143,6 +153,7 @@ func (a *XHTTPAdmission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.refs++
 	a.mu.Unlock()
+	var prefix []byte
 	defer func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -159,7 +170,7 @@ func (a *XHTTPAdmission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := controller.SetReadDeadline(s.expiresAt); err != nil {
 			a.resolve(s, false)
 		} else {
-			prefix := make([]byte, 17)
+			prefix = make([]byte, 17)
 			_, err := io.ReadFull(r.Body, prefix)
 			var credential [16]byte
 			copy(credential[:], prefix[1:])
@@ -226,7 +237,107 @@ func (a *XHTTPAdmission) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			delete(a.active, credential)
 		}
 	}()
+	if a.spliceDial != nil && r.ProtoMajor == 1 {
+		if a.splice(w, r, ctx, prefix) {
+			return
+		}
+	}
 	a.upstream.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// splice implements the TCP fast path for accepted HTTP/1.1 requests: it
+// hijacks the client connection and bridges it byte-for-byte with the raw
+// upstream, skipping the ReverseProxy hop. When the handler does not support
+// hijacking it reports false and the caller falls back to the ReverseProxy.
+// After a successful hijack every failure just closes the client connection:
+// the website fallback can no longer be rendered, and the client retries.
+func (a *XHTTPAdmission) splice(w http.ResponseWriter, r *http.Request, ctx context.Context, prefix []byte) bool {
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		return false
+	}
+	client, readBuf, err := hijacker.Hijack()
+	if err != nil {
+		return false
+	}
+	upstream, err := a.spliceDial(ctx)
+	if err != nil {
+		_ = client.Close()
+		return true
+	}
+	// The read deadline served the prefix validation; the copy loops below own
+	// the connection lifetime from here.
+	_ = client.SetReadDeadline(time.Time{})
+	var closeOnce sync.Once
+	closeBoth := func() { closeOnce.Do(func() { _ = client.Close(); _ = upstream.Close() }) }
+	if err := a.writeSpliceHead(upstream, r); err != nil {
+		closeBoth()
+		return true
+	}
+	// Flush the prefix and the hijacked read buffer directly so the copy below
+	// runs from the bare TCPConn and the kernel can splice(2) both directions.
+	if len(prefix) > 0 {
+		if _, err := upstream.Write(prefix); err != nil {
+			closeBoth()
+			return true
+		}
+	}
+	if buffered := readBuf.Reader.Buffered(); buffered > 0 {
+		chunk := make([]byte, buffered)
+		if _, err := io.ReadFull(readBuf, chunk); err == nil {
+			if _, err := upstream.Write(chunk); err != nil {
+				closeBoth()
+				return true
+			}
+		}
+	}
+	// Credential revocation cancels the request context; that must close the
+	// spliced pair, since the hijacked connection no longer reacts to it.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			closeBoth()
+		case <-done:
+		}
+	}()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(upstream, client)
+		closeBoth()
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(client, upstream)
+		closeBoth()
+	}()
+	wg.Wait()
+	return true
+}
+
+// writeSpliceHead serializes the request head downstream with the exact
+// framing the client sent. Request.Write cannot be used: it derives
+// Content-Length from the body (already consumed here) and would emit
+// "Content-Length: 0" for bodiless POSTs. The server parser keeps
+// Content-Length in the header map but removes Transfer-Encoding, so the
+// chunked framing is restored before writing.
+func (a *XHTTPAdmission) writeSpliceHead(upstream net.Conn, r *http.Request) error {
+	head := r.Header.Clone()
+	for _, encoding := range r.TransferEncoding {
+		head.Add("Transfer-Encoding", encoding)
+	}
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "%s %s HTTP/1.1\r\n", r.Method, r.RequestURI)
+	fmt.Fprintf(&buf, "Host: %s\r\n", r.Host)
+	if err := head.Write(&buf); err != nil {
+		return err
+	}
+	buf.WriteString("\r\n")
+	_, err := upstream.Write(buf.Bytes())
+	return err
 }
 
 func validAdmissionSessionID(id string) bool {

@@ -30,6 +30,16 @@ type ExitRequest struct {
 	KnownHosts              string      `json:"known_hosts"`
 	BridgeIPv4              string      `json:"bridge_ipv4"`
 	Spec                    config.Spec `json:"spec"`
+	Gaming                  *ExitGaming `json:"gaming,omitempty"`
+}
+
+// ExitGaming requests a targeted update to the installed exit specification.
+// The digests bind the operation without including the tunnel credential.
+type ExitGaming struct {
+	TunnelUUIDSHA256 string `json:"tunnel_uuid_sha256"`
+	CertPin          string `json:"cert_pin"`
+	Port             int    `json:"port"`
+	Enabled          bool   `json:"enabled"`
 }
 
 type Result struct {
@@ -93,6 +103,14 @@ func (r ExitRequest) validatePolicy() error {
 	}
 	if !filepath.IsAbs(r.Identity) || !filepath.IsAbs(r.KnownHosts) {
 		return errors.New("absolute SSH identity and pins required")
+	}
+	if r.Gaming != nil {
+		hash := regexp.MustCompile(`^[a-f0-9]{64}$`)
+		if !hash.MatchString(r.Gaming.TunnelUUIDSHA256) || !hash.MatchString(r.Gaming.CertPin) ||
+			r.Gaming.Port < 1 || r.Gaming.Port > 65532 {
+			return errors.New("invalid gaming exit identity")
+		}
+		return nil
 	}
 	if r.Spec.Role != config.RoleExit {
 		return errors.New("exit specification required")
