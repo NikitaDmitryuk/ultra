@@ -93,6 +93,9 @@ var migration028 string
 //go:embed migrations/029_gaming_routes.sql
 var migration029 string
 
+//go:embed migrations/030_gaming_toggle.sql
+var migration030 string
+
 func (d *DB) migrate(ctx context.Context) error {
 	tx, err := d.Pool.Begin(ctx)
 	if err != nil {
@@ -145,6 +148,7 @@ func (d *DB) migrate(ctx context.Context) error {
 		{27, migration027},
 		{28, migration028},
 		{29, migration029},
+		{30, migration030},
 	}
 
 	for _, m := range migrations {

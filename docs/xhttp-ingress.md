@@ -2,9 +2,10 @@
 
 Основной VPN — Nginx TLS/HTTP2 → loopback XHTTP/VLESS основного relay. Экспериментальный отдельный процесс снят с публикации; его старые spec и резервная метаинформация остаются читаемыми для безопасного обновления. Границы — [ADR 0017](adr/0017-xhttp-ingress.md), клиентский контракт — [HAPP](happ.md).
 
-В owned Nginx-конфиге директива `grpc_pass` задаёт HTTP/2 upstream proxy для
-XHTTP `stream-up`; это способ проксирования XHTTP, а не поддержка gRPC как
-межузлового транспорта. Bridge → exit использует только XHTTP/SplitHTTP.
+В owned Nginx-конфиге loopback-хоп XHTTP-локаций к admission-серверу идёт по
+HTTP/1.1 `proxy_pass` с выключенной proxy-буферизацией (`proxy_buffering off`):
+это даёт Go-серверу возможность splice TCP принятых сессий. Клиентский TLS/HTTP2
+на публичном порту не меняется; bridge → exit использует только XHTTP/SplitHTTP.
 
 ## План и команды
 

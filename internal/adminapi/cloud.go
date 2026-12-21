@@ -12,6 +12,7 @@ import (
 )
 
 func (s *Server) cloudRoutes() {
+	s.cloudGamingRoutes()
 	s.mux.HandleFunc("GET /v1/cloud/account", func(w http.ResponseWriter, r *http.Request) {
 		if !s.requireCloud(w) {
 			return

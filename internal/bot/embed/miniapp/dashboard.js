@@ -182,12 +182,13 @@ async function diagnostics() {
   clearTimeout(refreshTimer);
   currentTab = "service";
   const version = ++viewVersion;
-  app.innerHTML = `<p class="eyebrow">ИНФРАСТРУКТУРА</p><h1>Сервис</h1><div class="section-tabs"><button id="servers-view">Серверы</button><button class="active" id="diagnostics-view">Диагностика</button></div><div class="page-heading"><p class="muted">Проверки с сервера. Подключение устройства проверяйте в Happ.</p><button class="btn secondary compact" id="refresh-diagnostics">Обновить</button></div><section id="network-health"></section><section id="network-replication" aria-live="polite"></section><section id="network-alerts"></section>`;
+  app.innerHTML = `<p class="eyebrow">ИНФРАСТРУКТУРА</p><h1>Сервис</h1><div class="section-tabs"><button id="servers-view">Серверы</button><button class="active" id="diagnostics-view">Диагностика</button></div><div class="page-heading"><p class="muted">Проверки с сервера. Подключение устройства проверяйте в Happ.</p><button class="btn secondary compact" id="refresh-diagnostics">Обновить</button></div><section id="network-health"></section><section id="network-replication" aria-live="polite"></section><section id="relay-profiler" class="card"></section><section id="network-alerts"></section>`;
   button("servers-view", () => {
     viewVersion++;
     return service();
   });
   button("refresh-diagnostics", diagnostics);
+  setupRelayProfiler(version);
   const [health, alerts, replicas, database] = await Promise.allSettled([
     api("/api/health"),
     api("/api/alerts/recent?limit=10"),
@@ -391,4 +392,275 @@ function ingressHealthHTML(ingresses) {
         `<div class="route-row"><span>Основной вход<small>${esc(phases[i.phase] || i.phase)}${i.certificate_not_after ? " · сертификат до " + esc(dateLabel(i.certificate_not_after)) : ""}</small></span><span class="badge ${i.ready ? "good" : "wait"}">${i.ready ? "Готов" : "Недоступен"}</span></div>`,
     )
     .join("");
+}
+
+const relayProfilerPath = "/api/diagnostics";
+const relayProfileKinds = {
+  cpu: ["CPU", "Горячие функции и стеки CPU."],
+  trace: ["Трассировка Go", "Планировщик, goroutine и ожидание сетевого ввода-вывода."],
+  block: ["Блокировки", "Ожидание на каналах и других примитивах синхронизации Go."],
+  mutex: ["Mutex", "Конкуренция за блокировки Go."],
+  network: ["Сетевой интерфейс", "Суммарные RX/TX-счётчики всего интерфейса bridge с интервалом 1 с."],
+};
+const relayProfileStates = {
+  running: "Запись",
+  completed: "Готово",
+  cancelled: "Отменено",
+  failed: "Ошибка записи",
+  expired: "Файл удалён или истёк срок хранения",
+};
+const relayProfilerErrors = {
+  capture_active: "На bridge уже идёт запись.",
+  capture_not_found: relayProfileStates.expired,
+  invalid_request: "Выберите доступный режим, длительность и интерфейс.",
+  interface_unavailable: "Интерфейс недоступен. Обновите список и выберите другой.",
+  artifact_limit: "Файл превысил лимит хранилища.",
+  storage_unavailable: "Не удалось записать файл. Проверьте свободное место или удалите готовую запись.",
+  rate_limited: "Подождите несколько секунд и повторите действие.",
+  diagnostics_unavailable: "Профилировщик временно недоступен.",
+};
+
+async function relayProfilerRequest(path, { method = "GET", body, download = false } = {}) {
+  const headers = { "X-Telegram-Init-Data": tg?.initData || "" };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (method !== "GET") {
+    const id = globalThis.crypto?.randomUUID?.();
+    if (id) headers["X-Ultra-Action-ID"] = id;
+  }
+  const response = await fetch(relayProfilerPath + path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    cache: "no-store",
+    signal: globalThis.AbortSignal?.timeout?.(download ? 95000 : 15000),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw Object.assign(new Error(
+      response.status === 401
+        ? "Откройте кабинет заново из личного чата с ботом."
+        : response.status === 403
+          ? "Для записи профиля нужен доступ администратора."
+          : relayProfilerErrors[data.reason || data.error] || relayProfilerErrors.diagnostics_unavailable,
+    ), { status: response.status });
+  }
+  if (!download) return response.status === 204 ? null : response.json();
+  const attachment = response.headers.get("Content-Disposition") || "";
+  const name = attachment.match(/filename="?([\w.-]+)"?/i)?.[1];
+  if (!name) throw new Error("Сервер не вернул имя файла.");
+  return { name, blob: await response.blob() };
+}
+
+function saveRelayArtifact({ name, blob }) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+function setupRelayProfiler(version) {
+  const panel = document.querySelector("#relay-profiler");
+  if (!panel) return;
+  panel.innerHTML = `<h2>Профилировщик bridge</h2>
+    <p class="muted">Запись профиля может временно замедлить relay. Файлы хранятся 10 минут.</p>
+    <form class="relay-profiler-form" hidden>
+      <label>Режим<select name="kind"></select></label>
+      <label>Длительность<select name="duration"></select></label>
+      <label hidden>Интерфейс<select name="interface"></select></label>
+      <button class="btn primary compact" type="submit">Начать запись</button>
+    </form>
+    <p class="muted relay-profiler-description" hidden></p>
+    <div class="relay-profiler-capture" hidden>
+      <label>Записи<select name="capture"></select></label>
+      <div class="relay-profiler-status" aria-live="polite"></div>
+      <div class="row wrap relay-profiler-actions">
+        <button class="btn secondary compact" data-profile-download hidden>Скачать</button>
+        <button class="btn secondary compact" data-profile-cancel hidden>Отменить запись</button>
+        <button class="btn secondary compact" data-profile-delete hidden>Удалить файл</button>
+      </div>
+    </div>
+    <p class="relay-profiler-message" role="status">Загружаем настройки…</p>
+    <button class="btn secondary compact" data-profile-refresh hidden>Повторить загрузку</button>`;
+
+  const form = panel.querySelector("form"),
+    kinds = form.elements.kind,
+    durations = form.elements.duration,
+    interfaces = form.elements.interface,
+    start = form.querySelector("button"),
+    description = panel.querySelector(".relay-profiler-description"),
+    list = panel.querySelector(".relay-profiler-capture"),
+    captureSelect = panel.querySelector('[name="capture"]'),
+    status = panel.querySelector(".relay-profiler-status"),
+    message = panel.querySelector(".relay-profiler-message"),
+    download = panel.querySelector("[data-profile-download]"),
+    cancel = panel.querySelector("[data-profile-cancel]"),
+    remove = panel.querySelector("[data-profile-delete]"),
+    refresh = panel.querySelector("[data-profile-refresh]");
+  const visible = () => version === viewVersion && panel.isConnected;
+  let capabilities, captures = [], selectedID, timer, busy = false;
+  const label = (kind) => relayProfileKinds[kind]?.[0] || kind;
+  const selected = () => captures.find(({ id }) => id === selectedID);
+
+  function formState() {
+    const option = capabilities.kinds.find(({ kind }) => kind === kinds.value);
+    const previous = durations.value;
+    durations.innerHTML = (option?.duration_seconds || [])
+      .map((seconds) => `<option value="${esc(seconds)}">${esc(seconds)} с</option>`).join("");
+    if (option?.duration_seconds.includes(Number(previous))) durations.value = previous;
+    const network = kinds.value === "network";
+    interfaces.closest("label").hidden = !network;
+    interfaces.required = network;
+    description.textContent = relayProfileKinds[kinds.value]?.[1] || "";
+    start.disabled = busy || !option || captures.some(({ state }) => state === "running") ||
+      (network && !interfaces.value);
+  }
+
+  function renderCapture() {
+    clearTimeout(timer);
+    list.hidden = captures.length === 0;
+    captureSelect.innerHTML = captures.map((capture) =>
+      `<option value="${esc(capture.id)}">${esc(label(capture.kind))} · ${esc(dateLabel(capture.started_at))}</option>`,
+    ).join("");
+    if (!selected()) selectedID = captures[0]?.id;
+    captureSelect.value = selectedID || "";
+    const capture = selected();
+    const available = capture?.state === "completed";
+    const text = relayProfileStates[capture?.state] || "";
+    const expiry = available && capture.expires_at ? ` · до ${dateLabel(capture.expires_at)}` : "";
+    const expectedEnd = capture?.state === "running" ? ` · до ${dateLabel(capture.expected_end_at)}` : "";
+    const detail = relayProfilerErrors[capture?.error_code];
+    let fullStatus = text + (detail ? ` · ${detail}` : "") + expiry + expectedEnd;
+    if (available && ["block", "mutex"].includes(capture.kind)) {
+      fullStatus += " · ZIP содержит before.pprof и after.pprof. Вычтите исходный снимок через pprof -base.";
+    }
+    if (status.textContent !== fullStatus) status.textContent = fullStatus;
+    download.hidden = !available;
+    remove.hidden = !available;
+    cancel.hidden = capture?.state !== "running";
+    cancel.parentElement.hidden = download.hidden && remove.hidden && cancel.hidden;
+    formState();
+    const active = captures.find(({ state }) => state === "running");
+    if (active) {
+      timer = setTimeout(() => poll(active), 2000);
+    } else if (available && capture.expires_at) {
+      timer = setTimeout(() => poll(capture), Math.max(1000, Date.parse(capture.expires_at) - Date.now() + 100));
+    }
+  }
+
+  function updateCapture(capture) {
+    captures = [capture, ...captures.filter(({ id }) => id !== capture.id)];
+  }
+
+  async function poll(capture) {
+    if (!visible()) return;
+    if (busy) {
+      timer = setTimeout(() => poll(capture), 2000);
+      return;
+    }
+    try {
+      const updated = await relayProfilerRequest(`/captures/${capture.id}`);
+      if (!visible() || busy || !captures.some(({ id }) => id === capture.id)) return;
+      if (updated.state !== "running" && message.textContent === "Останавливаем запись…") {
+        message.textContent = "";
+      }
+      updateCapture(updated);
+      renderCapture();
+    } catch (error) {
+      if (!visible() || busy) return;
+      if (error.status === 404) {
+        updateCapture({ ...capture, state: "expired" });
+        renderCapture();
+      } else {
+        message.textContent = error.message;
+        refresh.hidden = false;
+      }
+    }
+  }
+
+  async function load() {
+    try {
+      const result = await relayProfilerRequest("/capabilities");
+      if (!visible()) return;
+      capabilities = result;
+      captures = result.captures || [];
+      kinds.innerHTML = result.kinds.map(({ kind }) =>
+        `<option value="${esc(kind)}">${esc(label(kind))}</option>`,
+      ).join("");
+      interfaces.innerHTML = result.interfaces.map(({ name, state }) =>
+        `<option value="${esc(name)}">${esc(name)}${state === "down" ? " · выключен" : ""}</option>`,
+      ).join("") || '<option value="">Нет доступных интерфейсов</option>';
+      form.hidden = false;
+      description.hidden = false;
+      message.textContent = "";
+      refresh.hidden = true;
+      renderCapture();
+    } catch (error) {
+      if (!visible()) return;
+      message.textContent = error.message;
+      refresh.hidden = false;
+    }
+  }
+
+  async function perform(action) {
+    if (busy) return;
+    busy = true;
+    formState();
+    for (const button of [download, cancel, remove]) button.disabled = true;
+    message.textContent = "";
+    try {
+      await action();
+    } catch (error) {
+      if (!visible()) return;
+      if (error.status === 409) await load();
+      if (error.status === 404 && selected()) {
+        updateCapture({ ...selected(), state: "expired" });
+      }
+      if (visible()) message.textContent = error.message;
+    } finally {
+      busy = false;
+      if (visible()) {
+        for (const button of [download, cancel, remove]) button.disabled = false;
+        renderCapture();
+      }
+    }
+  }
+
+  async function deleteCapture() {
+    const capture = selected();
+    const result = await relayProfilerRequest(`/captures/${capture.id}`, { method: "DELETE" });
+    if (result === null) {
+      captures = captures.filter(({ id }) => id !== capture.id);
+    } else if (visible()) {
+      message.textContent = "Останавливаем запись…";
+    }
+  }
+
+  kinds.addEventListener("change", formState);
+  interfaces.addEventListener("change", formState);
+  captureSelect.addEventListener("change", () => {
+    selectedID = captureSelect.value;
+    renderCapture();
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void perform(async () => {
+      const body = { kind: kinds.value, duration_seconds: Number(durations.value) };
+      if (body.kind === "network") body.interface_name = interfaces.value;
+      const capture = await relayProfilerRequest("/captures", { method: "POST", body });
+      selectedID = capture.id;
+      updateCapture(capture);
+    });
+  });
+  cancel.addEventListener("click", () => void perform(deleteCapture));
+  remove.addEventListener("click", () => void perform(deleteCapture));
+  download.addEventListener("click", () => void perform(async () => {
+    const artifact = await relayProfilerRequest(`/captures/${selectedID}/artifact`, { download: true });
+    if (visible()) saveRelayArtifact(artifact);
+  }));
+  refresh.addEventListener("click", () => void load());
+  void load();
 }

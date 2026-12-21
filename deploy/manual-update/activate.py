@@ -337,8 +337,8 @@ class Transaction:
                         r"location\s+\^~\s+" + re.escape(path.rstrip("/") + "/") + r"\s*\{",
                         r"location\s+=\s+" + re.escape(path) + r"\s*\{",
                         r"proxy_pass\s+http://127\.0\.0\.1:" + str(landing) + r"\s*;",
-                        r"grpc_set_header\s+X-Ultra-Proxy\s+1\s*;",
-                        r"grpc_set_header\s+X-Forwarded-For\s+\$remote_addr\s*;"]
+                        r"proxy_set_header\s+X-Ultra-Proxy\s+1\s*;",
+                        r"proxy_set_header\s+X-Forwarded-For\s+\$remote_addr\s*;"]
             if role == "bridge":
                 required.extend([r"server_name\s+" + re.escape(server_name) + r"\s*;",
                                  r"ssl_certificate\s+/etc/letsencrypt/live/" + re.escape(server_name) + r"/fullchain\.pem\s*;",
@@ -347,8 +347,10 @@ class Transaction:
                 required.extend([r"ssl_certificate\s+/etc/ultra-relay/fullchain\.pem\s*;",
                                  r"ssl_certificate_key\s+/etc/ultra-relay/privkey\.pem\s*;"])
             if (not all(re.search(pattern, active) for pattern in required)
-                    or re.findall(r"grpc_pass\s+([^;\s]+)\s*;", active)
-                    != ["grpc://127.0.0.1:" + str(admission)] * 2):
+                    or re.findall(r"proxy_pass\s+http://127\.0\.0\.1:([^;\s]+)\s*;", active)
+                    .count(str(admission)) != 2
+                    or active.count("proxy_http_version 1.1;") < 2
+                    or active.count("proxy_buffering off;") < 2):
                 raise UpdateError("ingress does not route through Admission")
             responses = []
             for port, target in [(landing, "/"), (admission, path.rstrip("/") + "/" + "0" * 32)]:

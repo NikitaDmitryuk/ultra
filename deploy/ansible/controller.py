@@ -601,12 +601,14 @@ def execute(directory, executable, bundle, diagnostics_root=None, execution_root
         raise ValueError('invalid_execution_timeout')
     if hashlib.sha256(raw).hexdigest() != job['request_sha256']:
         raise ValueError('request_changed')
+    playbook = operation_playbook(job['operation'])
     if job['operation'] in LOCAL_OPERATIONS:
         inventory = request['inventory']
         variables = request['variables']
         variables['ultra_result_file'] = str(directory / 'result.json')
     else:
-        if request['spec']['role'] != 'exit':
+        gaming = request.get('gaming')
+        if gaming is None and request['spec']['role'] != 'exit':
             raise ValueError('exit_spec_required')
         import ipaddress
         import shlex
@@ -620,15 +622,22 @@ def execute(directory, executable, bundle, diagnostics_root=None, execution_root
         for filename in ('identity', 'known_hosts'):
             if hashlib.sha256(load_private(directory / filename, raw=True)).hexdigest() != job[filename + '_sha256']:
                 raise ValueError('ssh_identity_changed')
+        ssh_pin_args = '-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o IdentitiesOnly=yes -o UserKnownHostsFile='
+        ssh_pin_args += shlex.quote(str(directory / 'known_hosts'))
+        if gaming is not None:
+            ssh_pin_args += ' -o GlobalKnownHostsFile=/dev/null'
         inventory = {'all': {'children': {'exits': {'hosts': {'exit': {
             'ansible_host': request['host'], 'ansible_port': request.get('port', 22) or 22, 'ansible_user': request['user'],
             'ansible_ssh_private_key_file': str(directory / 'identity'),
             'ansible_ssh_args': '-F /dev/null -C -o ControlMaster=no -o ControlPath=none',
-            'ansible_ssh_common_args': '-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o IdentitiesOnly=yes -o UserKnownHostsFile=' + shlex.quote(str(directory / 'known_hosts')),
+            'ansible_ssh_common_args': ssh_pin_args,
         }}}}}}
         variables = {'ultra_spec': request['spec'], 'ultra_bridge_ipv4': request['bridge_ipv4'],
                      'ultra_relay_source': str(directory / 'ultra-relay'),
                      'ultra_relay_sha256': job['binary_sha256'], 'ultra_result_file': str(directory / 'result.json')}
+        if gaming is not None:
+            playbook = 'configure-exit-gaming.yml'
+            variables['ultra_exit_gaming'] = gaming
         binary = directory / 'ultra-relay'
         if binary.is_symlink() or hashlib.sha256(binary.read_bytes()).hexdigest() != job['binary_sha256']:
             raise ValueError('binary_changed')
@@ -666,7 +675,7 @@ def execute(directory, executable, bundle, diagnostics_root=None, execution_root
     try:
         exit_code = run_playbook([
             str(executable), '-i', str(directory / 'inventory.yml'),
-            str(Path(bundle) / 'playbooks' / operation_playbook(job['operation'])),
+            str(Path(bundle) / 'playbooks' / playbook),
             '--extra-vars', '@' + str(directory / 'variables.yml'),
         ], bundle, environment, timeout=timeout)
         if exit_code:

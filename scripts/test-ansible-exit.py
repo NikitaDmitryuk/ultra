@@ -474,6 +474,8 @@ def main():
             request_file = directory / 'request.json'
             request_file.write_text(json.dumps(request))
             request_file.chmod(0o600)
+            gaming_rule = ['allow', 'from', request['bridge_ipv4'], 'to', 'any', 'port', str(request['spec']['vless_port']), 'proto', 'udp']
+            run(['docker', 'exec', container, '/usr/sbin/ufw', *gaming_rule])
             socket = directory / 'worker.sock'
             worker = subprocess.Popen([arguments.installer, 'ansible-controller', '--state', str(directory / 'state'),
                                        '--socket', str(socket), '--python', str(CONTROLLER_PYTHON),
@@ -526,7 +528,7 @@ def main():
             assert installed['splithttp_host'] == request['spec']['splithttp_host'], 'literal configuration changed'
             calls = json.loads(run(['docker', 'exec', container, 'cat', '/var/lib/fixture-ufw.json']))
             expected = ['allow', 'from', request['bridge_ipv4'], 'to', 'any', 'port', str(request['spec']['vless_port']), 'proto', 'tcp']
-            assert calls == [expected], 'firewall exposed more than the pinned bridge path'
+            assert calls == [expected], 'firewall did not remove only the scoped gaming UDP rule'
             run(['docker', 'exec', container, 'touch', '/var/lib/fixture-ufw-inactive'])
             run([arguments.installer, 'ansible-exit', '--socket', str(socket), '--request', str(request_file), '--binary', str(binary), '--id', str(uuid.uuid4())], timeout=180)
             assert json.loads(run(['docker', 'exec', container, 'cat', '/var/lib/fixture-ufw.json'])) == calls, 'inactive firewall was modified'

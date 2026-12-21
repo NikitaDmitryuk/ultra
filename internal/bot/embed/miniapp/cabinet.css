@@ -1299,3 +1299,37 @@ dialog::backdrop {
     margin: 24px 16px;
   }
 }
+
+.relay-profiler-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  align-items: end;
+  gap: var(--gap, 12px);
+}
+
+.relay-profiler-form label,
+.relay-profiler-capture label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.relay-profiler-form select,
+.relay-profiler-capture select {
+  width: 100%;
+  min-width: 0;
+}
+
+.relay-profiler-capture {
+  display: grid;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+#relay-profiler [hidden] {
+  display: none;
+}
+
+.relay-profiler-message:empty {
+  display: none;
+}

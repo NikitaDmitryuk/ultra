@@ -104,8 +104,9 @@
     }],
   };
   traffic.today = now.slice(0, 10);
-  traffic.routes[0].tag = "to-exit-ams";
-  traffic.routes[0].pool_scope = "vultr";
+  traffic.routes[0].tag = "remote";
+  traffic.routes[0].name = "Удалённые серверы";
+  delete traffic.routes[0].pool_scope;
   traffic.routes[1].tag = "direct";
   traffic.day_routes = Array.from(
     { length: Math.min(8, Number(now.slice(8, 10))) },

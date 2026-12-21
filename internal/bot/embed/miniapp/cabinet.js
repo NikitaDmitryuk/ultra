@@ -742,6 +742,7 @@ function scheduleReplicaRefresh(version) {
 }
 async function service(preserveOperations = false) {
   clearTimeout(replicaRefreshTimer);
+  clearTimeout(locationRefreshTimer);
   const version = ++viewVersion;
   clearTimeout(refreshTimer);
   let ops = [],
@@ -761,6 +762,10 @@ async function service(preserveOperations = false) {
   try {
     replicas = await api("/api/cloud/replicas");
   } catch {}
+  let locations = null;
+  try {
+    locations = await api("/api/cloud/locations");
+  } catch {}
   if (version !== viewVersion) return;
   const operationsHTML = cloudOperationsHTML(ops, unavailable, capacity);
   if (preserveOperations) {
@@ -772,6 +777,7 @@ async function service(preserveOperations = false) {
       capacitySection.innerHTML = serverCapacityHTML(capacity);
     const replicaSection = app.querySelector("#bridge-replicas");
     if (replicaSection) replicaSection.innerHTML = bridgeReplicasHTML(replicas);
+    renderGamingLocations(locations);
     scheduleReplicaRefresh(version);
     loadCloudAccount();
     bindCloudOperationControls();
@@ -780,7 +786,8 @@ async function service(preserveOperations = false) {
       refreshTimer = setTimeout(() => refreshOperationCards(version), 5000);
     return;
   }
-  app.innerHTML = `<p class="eyebrow">ИНФРАСТРУКТУРА</p><h1>Сервис</h1><div class="section-tabs"><button class="active" id="servers-view">Серверы</button><button id="diagnostics-view">Диагностика</button></div><p class="muted">Управление через Vultr · не более 5 VPS</p><p class="muted">Проверка HTTPS выполняется с bridge через exit. Подключение вашего устройства проверьте в Happ: откройте сайт с включённым VPN.</p><section id="cloud-account" aria-live="polite"></section><section id="cloud-operations">${operationsHTML}</section><section id="server-capacity">${capacity ? serverCapacityHTML(capacity) : "<p>Состояние выходов временно недоступно</p>"}</section><h2>Копии базы данных</h2><p class="muted">Основная БД на отдельном database. Физическая standby-копия на bridge, асинхронная; переключение и восстановление — вручную.</p><section id="bridge-replicas" aria-live="polite">${bridgeReplicasHTML(replicas)}</section><p class="muted">Узлы, настроенные вручную, обслуживаются через локальный установщик. Они продолжают участвовать в маршрутах.</p><button class="btn secondary" id="refresh-service">Обновить</button>`;
+  app.innerHTML = `<p class="eyebrow">ИНФРАСТРУКТУРА</p><h1>Сервис</h1><div class="section-tabs"><button class="active" id="servers-view">Серверы</button><button id="diagnostics-view">Диагностика</button></div><p class="muted">Управление через Vultr · не более 5 VPS</p><p class="muted">Проверка HTTPS выполняется с bridge через exit. Подключение вашего устройства проверьте в Happ: откройте сайт с включённым VPN.</p><section id="cloud-account" aria-live="polite"></section><section id="cloud-operations">${operationsHTML}</section><section id="server-capacity">${capacity ? serverCapacityHTML(capacity) : "<p>Состояние выходов временно недоступно</p>"}</section><section id="cloud-locations" aria-live="polite"></section><h2>Копии базы данных</h2><p class="muted">Основная БД на отдельном database. Физическая standby-копия на bridge, асинхронная; переключение и восстановление — вручную.</p><section id="bridge-replicas" aria-live="polite">${bridgeReplicasHTML(replicas)}</section><p class="muted">Узлы, настроенные вручную, обслуживаются через локальный установщик. Они продолжают участвовать в маршрутах.</p><button class="btn secondary" id="refresh-service">Обновить</button>`;
+  renderGamingLocations(locations);
   button("diagnostics-view", diagnostics);
   loadCloudAccount();
   bindCloudOperationControls();
@@ -791,6 +798,108 @@ async function service(preserveOperations = false) {
     refreshTimer = setTimeout(() => {
       refreshOperationCards(version);
     }, 5000);
+}
+const gamingStateLabels = {
+  enabling: "Игровой профиль включается",
+  enabled: "Игровой профиль включён",
+  disabling: "Игровой профиль отключается",
+  disabled: "Игровой профиль отключён",
+  cleanup_pending: "Отключён · ожидается безопасная очистка",
+  failed: "Не удалось применить изменение",
+};
+function gamingLocationState(g) {
+  if (g?.state === "cleanup_pending") return "cleanup_pending";
+  if (g?.state === "failed") return "failed";
+  if (g?.applied_generation === g?.generation) return g.desired_enabled ? "enabled" : "disabled";
+  return g?.desired_enabled ? "enabling" : "disabling";
+}
+function gamingLocationsHTML(result) {
+  if (!result || !Array.isArray(result.locations))
+    return '<p class="muted">Состояние игровых профилей временно недоступно</p>';
+  if (!result.locations.length) return '<p class="muted">Нет доступных локаций</p>';
+  return result.locations.map((loc) => {
+    const gaming = loc.gaming || {};
+    const state = gamingLocationState(gaming);
+    const label = gamingStateLabels[state] || "Состояние игрового профиля уточняется";
+    const active = state === "enabled" || state === "enabling";
+    const stable = state === "enabled" || state === "disabled";
+    const supported = loc.gaming_toggle_supported === true;
+    const buttonHTML = stable && loc.ordinary_applied && supported
+      ? `<button class="btn secondary" data-gaming-location="${esc(loc.id)}" data-gaming-next="${!active}" data-gaming-generation="${Number(gaming.generation) || 0}">${active ? "Отключить Gaming" : "Включить Gaming"}</button>`
+      : "";
+    const retryHTML = (state === "failed" || state === "cleanup_pending") && supported
+      ? `<button class="btn secondary" data-gaming-retry="${esc(loc.id)}" data-gaming-generation="${Number(gaming.generation) || 0}" data-gaming-desired="${gaming.desired_enabled === true}">Повторить применение</button>`
+      : "";
+    const ordinary = loc.ordinary_applied ? "Обычный профиль применён" : "Ожидается подтверждение обычного профиля";
+    const unsupported = !supported ? '<p class="muted">Изменение игрового профиля для этой локации недоступно.</p>' : "";
+    return `<article class="card"><div class="row"><h2>${esc(loc.name)}</h2><span class="badge ${state === "enabled" ? "good" : state === "failed" ? "bad" : "wait"}">${esc(label)}</span></div><p class="muted">${esc(ordinary)}</p>${unsupported}${buttonHTML}${retryHTML}</article>`;
+  }).join("");
+}
+function renderGamingLocations(result) {
+  const section = app.querySelector("#cloud-locations");
+  if (!section) return;
+  section.innerHTML = `<h2>Игровой профиль по локациям</h2><p class="muted">Gaming можно менять только после подтверждения обычного профиля. Изменение не создаёт и не заменяет сервер.</p>${gamingLocationsHTML(result)}`;
+  bindGamingLocationControls();
+  if (result?.locations?.some((loc) => !["enabled", "disabled"].includes(gamingLocationState(loc.gaming))))
+    scheduleLocationRefresh(viewVersion);
+}
+function scheduleLocationRefresh(version) {
+  clearTimeout(locationRefreshTimer);
+  locationRefreshTimer = setTimeout(async () => {
+    if (version !== viewVersion || currentTab !== "service") return;
+    let result = null;
+    try { result = await api("/api/cloud/locations"); } catch {}
+    if (version !== viewVersion || currentTab !== "service") return;
+    renderGamingLocations(result);
+  }, 5000);
+}
+function bindGamingLocationControls() {
+  app.querySelectorAll("[data-gaming-location]").forEach((el) => {
+    el.onclick = () => {
+      const enabled = el.dataset.gamingNext === "true";
+      confirm(
+        enabled ? "Включить Gaming?" : "Отключить Gaming?",
+        enabled
+          ? "Игровой профиль будет применён к этой локации после серверного подтверждения. Существующий обычный профиль останется включён."
+          : "Игровой профиль будет отключён в этой локации. Обычный профиль останется включён; очистка выполняется безопасно после подтверждения."
+          ,
+        enabled ? "Включить Gaming" : "Отключить Gaming",
+        async () => {
+          try {
+            await api(`/api/cloud/locations/${encodeURIComponent(el.dataset.gamingLocation)}/gaming`, "POST", {
+              enabled,
+              expected_generation: Number(el.dataset.gamingGeneration),
+            });
+          } catch {
+            throw new Error("Не удалось подтвердить изменение. Обновите состояние локации перед повтором.");
+          }
+          let result = null;
+          try { result = await api("/api/cloud/locations"); } catch {}
+          renderGamingLocations(result);
+        },
+      );
+    };
+  });
+  app.querySelectorAll("[data-gaming-retry]").forEach((el) => {
+    el.onclick = () => confirm(
+      "Повторить применение Gaming?",
+      "Повторим применение текущего желаемого состояния этой локации. Обычный профиль останется включён.",
+      "Повторить",
+      async () => {
+        try {
+          await api(`/api/cloud/locations/${encodeURIComponent(el.dataset.gamingRetry)}/gaming`, "POST", {
+            enabled: el.dataset.gamingDesired === "true",
+            expected_generation: Number(el.dataset.gamingGeneration),
+          });
+        } catch {
+          throw new Error("Не удалось подтвердить повтор. Обновите состояние локации перед новым действием.");
+        }
+        let result = null;
+        try { result = await api("/api/cloud/locations"); } catch {}
+        renderGamingLocations(result);
+      },
+    );
+  });
 }
 async function serverOffer(replace, gamingEnabled = false) {
   const c = await api("/api/cloud/catalog");

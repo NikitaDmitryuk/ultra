@@ -11,8 +11,9 @@
 - Bridge → exit: фиксированный VLESS/XHTTP `stream-up`, TLS и ALPN
   `h2`. Пользовательский выбор транспорта и raw Xray wire overrides
   отклоняются; `splithttp` остаётся внутренним именем network enum Xray.
-- На публичном Nginx ingress `grpc_pass` — HTTP/2 upstream для gRPC-framed
-  XHTTP `stream-up` запросов; межузловой gRPC транспорт он не возвращает.
+- На публичном Nginx ingress loopback-хоп XHTTP-локаций к admission-серверу —
+  HTTP/1.1 `proxy_pass` без proxy-буферизации (даёт splice TCP принятых сессий);
+  клиентский TLS/HTTP2 не меняется, межузловой gRPC транспорт не возвращается.
   Статические неизвестные пути и ответы Xray 400/404/405 маскируются обычной
   HTML-страницей; успешный XHTTP stream этим правилом не затрагивается.
   Это не доказывает устойчивость к активному probing с корректно сформированным

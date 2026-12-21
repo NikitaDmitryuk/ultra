@@ -44,6 +44,14 @@ function page(self, responses) {
         innerHTML: "",
         value: "",
         checked: false,
+        get elements() {
+          return Object.fromEntries(
+            ["kind", "duration", "interface"].map((name) => [name, el("profiler-" + name)]),
+          );
+        },
+        parentElement: {},
+        isConnected: true,
+        closest(selector) { return el(selector); },
         dataset: {},
         classList: { toggle() {} },
         setAttribute() {},
@@ -1725,4 +1733,147 @@ test("reopening a manual config disables credential controls until Xray status i
   p.responses[path] = { pending: false };
   await p.timers.at(-1).callback();
   assert.equal(p.el("#reissue-config-sub").disabled, false);
+});
+
+test("bridge profiler runs the authenticated capture and artifact lifecycle", async () => {
+  const elements = new Map(), calls = [], timers = [], saved = [];
+  function el(name) {
+    if (!elements.has(name)) {
+      const events = {};
+      elements.set(name, {
+        isConnected: true,
+        value: "",
+        textContent: "",
+        hidden: false,
+        parentElement: {},
+        closest: () => el(name + "-label"),
+        querySelector: el,
+        addEventListener(type, handler) { events[type] = handler; },
+        fire(type) { events[type]({ preventDefault() {} }); },
+      });
+    }
+    return elements.get(name);
+  }
+  el("form").elements = {
+    kind: el("kind"), duration: el("duration"), interface: el("interface"),
+  };
+  const id = "20d1c521-6231-4636-808b-b201456a8077";
+  const now = new Date();
+  const running = {
+    id, kind: "network", state: "running",
+    started_at: now.toISOString(), expected_end_at: now.toISOString(),
+  };
+  const complete = {
+    ...running, state: "completed", expires_at: new Date(+now + 600000).toISOString(),
+  };
+  const caps = {
+    kinds: [
+      { kind: "cpu", duration_seconds: [10, 30] },
+      { kind: "trace", duration_seconds: [5, 10] },
+      { kind: "block", duration_seconds: [5, 10] },
+      { kind: "mutex", duration_seconds: [5, 10] },
+      { kind: "network", duration_seconds: [10, 30, 60] },
+    ],
+    interfaces: [{ name: "lo", state: "unknown" }],
+  };
+  const base = "/api/diagnostics";
+  const path = base + "/captures/" + id;
+  let active = null;
+  let conflict = false;
+  let expired = false;
+  const response = (status, data) => ({
+    ok: status < 300, status, json: async () => data,
+  });
+  const context = vm.createContext({
+    tg: { initData: "authorized-session" },
+    viewVersion: 1,
+    esc: String,
+    document: {
+      querySelector: el,
+      createElement: () => ({
+        click() { saved.push(this.download); }, remove() {},
+      }),
+      body: { append() {} },
+    },
+    URL: { createObjectURL: () => "blob:test", revokeObjectURL() {} },
+    Date,
+    setTimeout(callback, delay) {
+      timers.push({ callback, delay });
+      return timers.length;
+    },
+    clearTimeout(id) { if (timers[id - 1]) timers[id - 1].cancelled = true; },
+    async fetch(url, options) {
+      calls.push({ url, options });
+      if (url === base + "/capabilities") {
+        return response(200, { ...caps, captures: active ? [active] : [] });
+      }
+      if (url === base + "/captures") {
+        active = running;
+        return conflict
+          ? response(409, { error: "capture_active" })
+          : response(202, running);
+      }
+      if (url === path && options.method === "DELETE") {
+        active = { ...running, state: "cancelled" };
+        return response(202, { state: "running" });
+      }
+      if (url === path && options.method === "GET") return response(200, active);
+      if (url === path + "/artifact") {
+        if (expired) return response(404, { error: "capture_not_found" });
+        return {
+          ok: true, status: 200,
+          headers: new Headers({ "Content-Disposition": "attachment; filename=relay-test.network.json" }),
+          blob: async () => new Blob(["{}"]),
+        };
+      }
+      throw new Error("unexpected profiler request");
+    },
+  });
+  vm.runInContext(dashboard + "\nsetupRelayProfiler(1);", context);
+  await flush();
+
+  assert.match(el("kind").innerHTML, /value="cpu"/);
+  assert.match(el("kind").innerHTML, /value="trace"/);
+  assert.match(el("kind").innerHTML, /value="block"/);
+  assert.match(el("kind").innerHTML, /value="mutex"/);
+  assert.match(el("kind").innerHTML, /value="network"/);
+  el("kind").value = "network";
+  el("interface").value = "lo";
+  el("kind").fire("change");
+  assert.match(el("duration").innerHTML, /value="60"/);
+  assert.match(el(".relay-profiler-description").textContent, /всего интерфейса/);
+  el("duration").value = "10";
+  conflict = true;
+  el("form").fire("submit");
+  await flush();
+  assert.match(el(".relay-profiler-message").textContent, /уже идёт запись/);
+  assert.equal(el("[data-profile-cancel]").hidden, false);
+  assert.deepEqual(JSON.parse(calls.find(({ options }) => options.method === "POST").options.body), {
+    kind: "network", duration_seconds: 10, interface_name: "lo",
+  });
+
+  el("[data-profile-cancel]").fire("click");
+  await flush();
+  let tick = timers.findLast((timer) => !timer.cancelled && timer.delay === 2000);
+  await tick.callback();
+  assert.match(el(".relay-profiler-status").textContent, /Отменено/);
+
+  conflict = false;
+  el("kind").value = "network";
+  el("duration").value = "10";
+  el("form").fire("submit");
+  await flush();
+  active = complete;
+  tick = timers.findLast((timer) => !timer.cancelled && timer.delay === 2000);
+  await tick.callback();
+  assert.equal(el("[data-profile-download]").hidden, false);
+  el("[data-profile-download]").fire("click");
+  await flush();
+  assert.deepEqual(saved, ["relay-test.network.json"]);
+  expired = true;
+  el("[data-profile-download]").fire("click");
+  await flush();
+  assert.equal(el("[data-profile-download]").hidden, true);
+  assert.match(el(".relay-profiler-status").textContent, /истёк срок хранения/);
+  assert.ok(calls.every(({ options }) => options.headers["X-Telegram-Init-Data"] === "authorized-session"));
 });

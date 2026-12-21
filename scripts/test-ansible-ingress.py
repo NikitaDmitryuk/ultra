@@ -82,7 +82,7 @@ assert '<form' not in landing_page.lower() and '<input' not in landing_page.lowe
 assert '<script' not in landing_page.lower() and 'fetch(' not in landing_page.lower()
 exit_front = (source.parents[1] / 'roles/relay/templates/exit-front-door.conf.j2').read_text()
 assert 'listen {{ ultra_spec.vless_port | int }} ssl http2;' in exit_front
-assert 'grpc_pass grpc://127.0.0.1:{{ (ultra_spec.vless_port | int) + 3 }};' in exit_front
+assert 'proxy_pass http://127.0.0.1:{{ (ultra_spec.vless_port | int) + 3 }};' in exit_front
 assert 'proxy_pass http://127.0.0.1:{{ (ultra_spec.vless_port | int) + 2 }};' in exit_front
 assert 'error_page 400 404 405 =200 /index.html;' in exit_front
 subscription_front = (source.parents[1] / 'roles/ingress/templates/subscription.conf.j2').read_text()

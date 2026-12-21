@@ -22,6 +22,7 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/cloud"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/db"
+	"github.com/NikitaDmitryuk/ultra/internal/diagnostics"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 	"github.com/NikitaDmitryuk/ultra/internal/probe"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
@@ -43,6 +44,7 @@ type TrafficQuerier interface {
 
 // Server serves provisioning HTTP on loopback only (caller should bind 127.0.0.1).
 type Server struct {
+	Diagnostics           *diagnostics.Manager
 	PersonalNotifications *db.PersonalNotificationRepo
 	PersonalRouteSnapshot func() []db.PersonalRouteObservation
 	TopologyReady         func(context.Context) error
@@ -53,6 +55,8 @@ type Server struct {
 	ReplicationStatus     func(context.Context) (any, error)
 	DatabaseStatus        func(context.Context) db.DatabaseStatus
 	Cloud                 *cloud.Service
+	GamingRoutes          *db.RouteRepo
+	GamingToggleSupported func(context.Context, db.GamingOperation) bool
 	CloudOperationHistory interface {
 		List(context.Context) ([]cloud.Operation, error)
 	}
@@ -144,6 +148,7 @@ func (s *Server) routes() error {
 	s.memberRoutes()
 	s.cloudRoutes()
 	s.databaseRoutes()
+	s.diagnosticRoutes()
 	adminHandler, err := newAdminStaticHandler()
 	if err != nil {
 		return err
@@ -158,6 +163,7 @@ func (s *Server) routes() error {
 	s.mux.HandleFunc("DELETE /v1/users/{uuid}/subscription", s.handleRevokeSubscription)
 	s.mux.HandleFunc("GET /v1/subscriptions/{token}", s.handleSubscription)
 	s.mux.HandleFunc("GET /v1/subscriptions/cache", s.handleSubscriptionCache)
+	s.mux.HandleFunc("GET /v1/subscriptions/cache/revision", s.handleSubscriptionCacheRevision)
 	s.mux.HandleFunc("GET /v1/users", s.handleListUsers)
 	s.mux.HandleFunc("GET /v1/users/{uuid}", s.handleGetUser)
 	s.mux.HandleFunc("PATCH /v1/users/{uuid}", s.handlePatchUser)
@@ -187,21 +193,37 @@ func (s *Server) routes() error {
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		diagnostic := isDiagnosticRoute(r.URL.Path)
+		if diagnostic {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		if strings.HasPrefix(r.URL.Path, "/admin") {
 			next.ServeHTTP(w, r)
 			return
 		}
 		if !s.lim.allow(clientIP(r)) {
+			if diagnostic {
+				diagnosticError(w, diagnostics.ErrRateLimited)
+				return
+			}
 			http.Error(w, "too many requests", http.StatusTooManyRequests)
 			return
 		}
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			if diagnostic {
+				diagnosticJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		got := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 		gh := sha256.Sum256([]byte(got))
 		if subtle.ConstantTimeCompare(gh[:], s.tokenH[:]) != 1 {
+			if diagnostic {
+				diagnosticJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}

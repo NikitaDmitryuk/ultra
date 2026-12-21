@@ -15,7 +15,7 @@ import (
 func TestManualMigrationRejectsUnconfirmedOrUnsupportedBeforeConnecting(t *testing.T) {
 	dir := t.TempDir()
 	id := strings.Repeat("a", 40)
-	if err := os.WriteFile(filepath.Join(dir, "release.json"), []byte(`{"commit":"`+id+`","database_schema_max":29}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "release.json"), []byte(`{"commit":"`+id+`","database_schema_max":30}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
@@ -38,7 +38,7 @@ func TestManualMigrationRejectsUnconfirmedOrUnsupportedBeforeConnecting(t *testi
 }
 
 func TestManualMigrationUsesGuardedTransactionAndSeparateClosure(t *testing.T) {
-	migrations, err := db.ManualUpdateMigrationSQL(26, 29)
+	migrations, err := db.ManualUpdateMigrationSQL(26, 30)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,11 +48,17 @@ func TestManualMigrationUsesGuardedTransactionAndSeparateClosure(t *testing.T) {
 	if prior, err := db.ManualUpdateMigrationSQL(26, 28); err != nil || len(prior) != 2 {
 		t.Fatalf("26 -> 28: migrations=%d err=%v", len(prior), err)
 	}
+	if latest, err := db.ManualUpdateMigrationSQL(29, 30); err != nil || len(latest) != 1 {
+		t.Fatalf("29 -> 30: migrations=%d err=%v", len(latest), err)
+	}
+	if partial, err := db.ManualUpdateMigrationSQL(28, 30); err != nil || len(partial) != 2 {
+		t.Fatalf("28 -> 30: migrations=%d err=%v", len(partial), err)
+	}
 	for _, closeRollback := range []bool{false, true} {
 		req := manualMigrationRequest{
 			Primary:       replacementPrimary{SystemIdentifier: "12345", Database: "test'quoted", DatabaseOID: 12, Migrations: "1,2"},
 			From:          26,
-			To:            29,
+			To:            30,
 			SQL:           migrations,
 			CloseRollback: closeRollback,
 			User:          "application_owner",
@@ -83,7 +89,7 @@ def run(args,**kw):
  else:
   assert 'SET allow_delete=true' not in q
   assert 'CREATE TABLE member_subscription_reissues' in q
-  for version in [27,28,29]:assert 'INSERT INTO public.schema_migrations(version) VALUES('+str(version)+');' in q
+  for version in [27,28,29,30]:assert 'INSERT INTO public.schema_migrations(version) VALUES('+str(version)+');' in q
  class R:returncode=0
  return R()
 subprocess.run=run
@@ -159,11 +165,11 @@ CREATE TABLE traffic_stats(id bigserial PRIMARY KEY,user_uuid uuid REFERENCES us
 	if err := json.Unmarshal([]byte(sql(`SELECT json_build_object('system_identifier',(SELECT system_identifier::text FROM pg_control_system()),'database',current_database(),'database_oid',(SELECT oid::bigint FROM pg_database WHERE datname=current_database()),'migrations',(SELECT string_agg(version::text,',' ORDER BY version) FROM schema_migrations))`)), &primary); err != nil {
 		t.Fatal(err)
 	}
-	migrations, err := db.ManualUpdateMigrationSQL(26, 29)
+	migrations, err := db.ManualUpdateMigrationSQL(26, 30)
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := manualMigrationRequest{Primary: primary, From: 26, To: 29, SQL: migrations, User: "migration_test_owner"}
+	req := manualMigrationRequest{Primary: primary, From: 26, To: 30, SQL: migrations, User: "migration_test_owner"}
 	invoke := func(request manualMigrationRequest) error {
 		t.Helper()
 		payload, err := json.Marshal(request)
@@ -201,7 +207,7 @@ subprocess.run=lambda args,**kw:original_run(args[4:],**kw)
 	if err := invoke(req); err != nil {
 		t.Fatalf("valid migration: %v", err)
 	}
-	if got := sql(`SELECT count(*) FROM schema_migrations`); got != "29" {
+	if got := sql(`SELECT count(*) FROM schema_migrations`); got != "30" {
 		t.Fatalf("wrong final ledger: %s", got)
 	}
 	if got := sql(`SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid='traffic_hourly'::regclass`); got != "migration_test_owner" {

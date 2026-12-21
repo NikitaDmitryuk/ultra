@@ -3,7 +3,6 @@ package db
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/quota"
@@ -63,7 +62,7 @@ func (r *MemberRepo) Traffic(ctx context.Context, id int64, now time.Time) (Memb
 	}
 	rows, e := r.db.Pool.Query(
 		ctx,
-		`SELECT t.exit_tag,COALESCE(NULLIF(e.display_name,''),NULLIF(e.country_name,''),NULLIF(e.city,''),e.name,''),COALESCE(e.country_code,''),COALESCE(e.city,''),COALESCE(m.scope,''),SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM daily_route_traffic t JOIN users u ON u.uuid=t.user_uuid LEFT JOIN exit_nodes e ON 'to-exit-'||e.id::text=t.exit_tag LEFT JOIN quota_exit_membership m ON 'to-exit-'||m.exit_id=t.exit_tag WHERE `+filter+` AND t.day>=$2 AND t.day<$3 GROUP BY t.exit_tag,e.display_name,e.country_name,e.country_code,e.city,e.name,m.scope ORDER BY SUM(t.uplink_bytes+t.downlink_bytes) DESC`,
+		`SELECT CASE WHEN t.exit_tag IN ('direct','block','unknown') THEN t.exit_tag ELSE 'remote' END,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM daily_route_traffic t JOIN users u ON u.uuid=t.user_uuid WHERE `+filter+` AND t.day>=$2 AND t.day<$3 AND t.exit_tag<>'' GROUP BY 1 ORDER BY SUM(t.uplink_bytes+t.downlink_bytes) DESC`,
 		id,
 		start,
 		end,
@@ -74,26 +73,19 @@ func (r *MemberRepo) Traffic(ctx context.Context, id int64, now time.Time) (Memb
 	var up, down int64
 	for rows.Next() {
 		var item RouteTraffic
-		var country, city string
-		if e = rows.Scan(&item.Tag, &item.Name, &country, &city, &item.PoolScope, &item.Uplink, &item.Downlink); e != nil {
+		if e = rows.Scan(&item.Tag, &item.Uplink, &item.Downlink); e != nil {
 			rows.Close()
 			return result, e
 		}
-		// Presentation only: history and quota ownership retain the original exit tag.
-		country = strings.ToUpper(strings.TrimSpace(country))
-		city = strings.ToLower(strings.Join(strings.Fields(city), " "))
-		if country != "" && city != "" {
-			item.Group = "location:" + country + ":" + city
-		}
-		if item.Name == "" {
-			switch item.Tag {
-			case "direct":
-				item.Name = "Напрямую с bridge"
-			case "block":
-				item.Name = "Заблокировано"
-			default:
-				item.Name = "Другой или удалённый выход"
-			}
+		switch item.Tag {
+		case "direct":
+			item.Name = "Напрямую с bridge"
+		case "block":
+			item.Name = "Заблокировано"
+		case "unknown":
+			item.Name = "Выход не определён · прежняя статистика"
+		default:
+			item.Name = "Удалённые серверы"
 		}
 		up += item.Uplink
 		down += item.Downlink
@@ -248,9 +240,9 @@ func (r *MemberRepo) Budgets(ctx context.Context) ([]ExitBudget, error) {
 
 func (r *MemberRepo) routePoints(ctx context.Context, id int64, start, end time.Time, hourly bool) ([]RoutePoint, error) {
 	table, stamp, bucket := "daily_route_traffic", "t.day", "t.day::text"
-	query := `SELECT ` + bucket + `,t.exit_tag,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM ` + table + ` t JOIN users u ON u.uuid=t.user_uuid WHERE u.enrollment_source IS NOT NULL AND ($1::bigint=0 OR u.telegram_id=$1) AND ` + stamp + ` >=$2 AND ` + stamp + ` <$3 AND t.exit_tag<>'' GROUP BY 1,2 ORDER BY 1,2`
+	query := `SELECT ` + bucket + `,CASE WHEN t.exit_tag IN ('direct','block','unknown') THEN t.exit_tag ELSE 'remote' END,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM ` + table + ` t JOIN users u ON u.uuid=t.user_uuid WHERE u.enrollment_source IS NOT NULL AND ($1::bigint=0 OR u.telegram_id=$1) AND ` + stamp + ` >=$2 AND ` + stamp + ` <$3 AND t.exit_tag<>'' GROUP BY 1,2 ORDER BY 1,2`
 	if hourly {
-		query = `WITH compaction AS (SELECT phase,cursor_id,high_id FROM traffic_compaction_state WHERE singleton), history AS (SELECT user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes FROM traffic_hourly UNION ALL SELECT t.user_uuid,date_trunc('hour',t.collected_at),t.exit_tag,t.uplink_bytes,t.downlink_bytes FROM traffic_stats t CROSS JOIN compaction c WHERE c.phase='backfill' AND t.id>c.cursor_id AND NOT t.compacted) SELECT to_char(t.bucket_start AT TIME ZONE 'UTC','YYYY-MM-DD HH24:00'),t.exit_tag,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM history t JOIN users u ON u.uuid=t.user_uuid WHERE u.enrollment_source IS NOT NULL AND ($1::bigint=0 OR u.telegram_id=$1) AND t.bucket_start+INTERVAL '1 hour'>$2 AND t.bucket_start <$3 AND t.exit_tag<>'' GROUP BY 1,2 ORDER BY 1,2`
+		query = `WITH compaction AS (SELECT phase,cursor_id,high_id FROM traffic_compaction_state WHERE singleton), history AS (SELECT user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes FROM traffic_hourly UNION ALL SELECT t.user_uuid,date_trunc('hour',t.collected_at),t.exit_tag,t.uplink_bytes,t.downlink_bytes FROM traffic_stats t CROSS JOIN compaction c WHERE c.phase='backfill' AND t.id>c.cursor_id AND NOT t.compacted) SELECT to_char(t.bucket_start AT TIME ZONE 'UTC','YYYY-MM-DD HH24:00'),CASE WHEN t.exit_tag IN ('direct','block','unknown') THEN t.exit_tag ELSE 'remote' END,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM history t JOIN users u ON u.uuid=t.user_uuid WHERE u.enrollment_source IS NOT NULL AND ($1::bigint=0 OR u.telegram_id=$1) AND t.bucket_start+INTERVAL '1 hour'>$2 AND t.bucket_start <$3 AND t.exit_tag<>'' GROUP BY 1,2 ORDER BY 1,2`
 	}
 	rows, e := r.db.Pool.Query(ctx, query, id, start, end)
 	if e != nil {
