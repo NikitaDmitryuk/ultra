@@ -55,6 +55,7 @@ type Collector struct {
 	replayMu    sync.Mutex
 	stop        chan struct{}
 	done        chan struct{}
+	closeErr    error
 }
 
 // New creates a Collector. interval is how often to poll (minimum 10 s).
@@ -82,9 +83,10 @@ func (c *Collector) Start() {
 }
 
 // Close stops the collection loop and waits for it to finish.
-func (c *Collector) Close() {
+func (c *Collector) Close() error {
 	close(c.stop)
 	<-c.done
+	return c.closeErr
 }
 
 func (c *Collector) loop() {
@@ -105,7 +107,7 @@ func (c *Collector) loop() {
 		case <-c.stop:
 			if c.state != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = c.Checkpoint(ctx)
+				c.closeErr = c.Checkpoint(ctx)
 				cancel()
 			}
 			return

@@ -14,8 +14,6 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db"
-	"golang.org/x/text/language"
-	"golang.org/x/text/language/display"
 )
 
 type relayCloudError struct{ Code string }
@@ -546,7 +544,30 @@ func publicMemberTraffic(raw json.RawMessage) (map[string]any, error) {
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return nil, err
 	}
+	used := map[string]bool{}
+	for _, key := range []string{"day_routes", "hours"} {
+		if points, ok := result[key].([]any); ok {
+			for _, value := range points {
+				if p, ok := value.(map[string]any); ok {
+					tag, _ := p["tag"].(string)
+					used[tag] = true
+				}
+			}
+		}
+	}
+	tags := map[string]string{}
+	separate := map[string]bool{}
+	if limits, ok := result["limits"].([]any); ok {
+		for _, value := range limits {
+			if limit, ok := value.(map[string]any); ok {
+				if id, ok := limit["exit_id"].(string); ok && id != "" {
+					separate["to-exit-"+id] = true
+				}
+			}
+		}
+	}
 	if routes, ok := result["routes"].([]any); ok {
+		public := make([]any, 0, len(routes))
 		for _, value := range routes {
 			route, ok := value.(map[string]any)
 			if !ok {
@@ -555,25 +576,73 @@ func publicMemberTraffic(raw json.RawMessage) (map[string]any, error) {
 			tag, _ := route["tag"].(string)
 			scope, _ := route["pool_scope"].(string)
 			delete(route, "pool_scope")
+			delete(route, "group")
+			// Older relays do not identify the source of this budget.
+			delete(route, "monthly_bytes")
+			isExit := tag != "direct" && tag != "unknown" && tag != "block" && tag != ""
+			if isExit {
+				up, _ := route["uplink_bytes"].(float64)
+				down, _ := route["downlink_bytes"].(float64)
+				if !used[tag] && up == 0 && down == 0 {
+					continue
+				}
+				label := fmt.Sprintf("Выход %d", len(tags)+1)
+				tags[tag] = fmt.Sprintf("exit-%d", len(tags)+1)
+				route["tag"], route["name"] = tags[tag], label
+			}
 			switch {
 			case tag == "direct":
+				route["name"] = "Напрямую с bridge"
 				route["quota_kind"] = "direct"
+			case tag == "unknown":
+				route["name"] = "Выход не определён · прежняя статистика"
+			case tag == "block":
+				route["name"] = "Заблокировано"
 			case scope == "vultr":
 				route["quota_kind"] = "shared"
-			case strings.HasPrefix(tag, "to-exit-"):
+			case isExit && separate[tag]:
 				route["quota_kind"] = "separate"
 			}
-			if group, _ := route["group"].(string); strings.HasPrefix(group, "location:") {
-				parts := strings.SplitN(group, ":", 3)
-				if len(parts) == 3 {
-					if parts[1] == "US" {
-						route["name"] = "США"
-					} else if region, err := language.ParseRegion(parts[1]); err == nil {
-						route["name"] = display.Regions(language.Russian).Name(region)
+			public = append(public, route)
+		}
+		result["routes"] = public
+	}
+	for _, key := range []string{"day_routes", "hours"} {
+		if points, ok := result[key].([]any); ok {
+			for _, value := range points {
+				if p, ok := value.(map[string]any); ok {
+					if tag, ok := p["tag"].(string); ok && tag != "direct" && tag != "block" && tag != "unknown" {
+						p["tag"] = "unknown"
+						if tags[tag] != "" {
+							p["tag"] = tags[tag]
+						}
 					}
 				}
 			}
 		}
+	}
+	if limits, ok := result["limits"].([]any); ok {
+		public := make([]any, 0, len(limits))
+		for _, value := range limits {
+			limit, ok := value.(map[string]any)
+			if !ok {
+				continue
+			}
+			id, _ := limit["exit_id"].(string)
+			if id == "" {
+				continue
+			}
+			key := "to-exit-" + id
+			tag := tags[key]
+			if tag == "" {
+				tag = fmt.Sprintf("exit-%d", len(tags)+1)
+				tags[key] = tag
+			}
+			limit["exit_id"] = tag
+			limit["name"] = "Выход " + strings.TrimPrefix(tag, "exit-")
+			public = append(public, limit)
+		}
+		result["limits"] = public
 	}
 	if pools, ok := result["quota_pools"].([]any); ok {
 		for _, value := range pools {

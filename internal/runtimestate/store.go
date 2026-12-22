@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	bolt "go.etcd.io/bbolt"
+	boltErrors "go.etcd.io/bbolt/errors"
 )
 
 const ReservationChunk int64 = 256 * 1024
@@ -98,7 +99,11 @@ type Store struct {
 	// journalSize mirrors meta.journal_bytes while mu is held. Append and ack
 	// update it only after their bbolt transaction commits.
 	journalSize int64
+	journalErr  error
+	policyErr   error
+	update      func(func(*bolt.Tx) error) error
 	now         func() time.Time
+	transfers   *transferAccounting
 }
 
 var metaBucket = []byte("meta")
@@ -174,14 +179,38 @@ func Open(path string) (*Store, error) {
 		s.snapshotConfirmedAt = snapshot.ConfirmedAt
 	}
 	s.quotaIndexErr = s.loadQuotaExits()
+	s.startTransfers()
 	return s, nil
 }
 func (s *Store) Close() error {
+	if a := s.transfers; a != nil {
+		a.mu.Lock()
+		if !a.closing {
+			a.closing = true
+			close(a.stop)
+			a.signalChanged()
+		}
+		for a.heldBytes != 0 {
+			changed := a.changed
+			a.mu.Unlock()
+			<-changed
+			a.mu.Lock()
+		}
+		a.mu.Unlock()
+		<-a.done
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Prevent a prepaid fast path from authorizing bytes after the database has
-	// been closed. A subsequent Reserve falls through to bbolt and fails closed.
 	s.creditPolicyUntil = map[string]time.Time{}
+	if err := s.flushTransfers(); err != nil {
+		s.transfers.mu.Lock()
+		ambiguous := s.transfers.flushErr != nil
+		s.transfers.mu.Unlock()
+		if ambiguous {
+			return errors.Join(err, s.db.Close())
+		}
+		return err
+	}
 	return s.db.Close()
 }
 func (s *Store) NodeID() string {
@@ -190,6 +219,31 @@ func (s *Store) NodeID() string {
 	return id
 }
 func quotaKey(account, exit, period string) string { return period + "/" + exit + "/" + account }
+
+func (s *Store) updateState(fn func(*bolt.Tx) error) (error, bool) {
+	update := s.db.Update
+	if s.update != nil {
+		update = s.update
+	}
+	called, callbackOK := false, false
+	err := update(func(tx *bolt.Tx) error {
+		called = true
+		err := fn(tx)
+		callbackOK = err == nil
+		return err
+	})
+	return err, err != nil && (!called || callbackOK)
+}
+
+func (s *Store) failPolicy(err error) {
+	s.policyErr = err
+	s.snapshotErr = err
+	s.creditPolicyUntil = map[string]time.Time{}
+	if a := s.transfers; a != nil {
+		a.err = err
+		a.signalChanged()
+	}
+}
 func (s *Store) SaveSnapshot(snapshot Snapshot, limits []QuotaLimit) error {
 	if len(snapshot.Payload) == 0 || !json.Valid(snapshot.Payload) || snapshot.ConfirmedAt.IsZero() {
 		return errors.New("invalid runtime snapshot")
@@ -203,7 +257,9 @@ func (s *Store) SaveSnapshot(snapshot Snapshot, limits []QuotaLimit) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e = s.db.Update(func(tx *bolt.Tx) error {
+	s.transfers.mu.Lock()
+	defer s.transfers.mu.Unlock()
+	e = s.commitLimits(limits, func(tx *bolt.Tx) error {
 		if old := tx.Bucket(metaBucket).Get([]byte("snapshot")); old != nil {
 			var v Snapshot
 			if e := json.Unmarshal(old, &v); e != nil {
@@ -212,9 +268,6 @@ func (s *Store) SaveSnapshot(snapshot Snapshot, limits []QuotaLimit) error {
 			if snapshot.ConfirmedAt.Before(v.ConfirmedAt) {
 				return errors.New("snapshot confirmation regressed")
 			}
-		}
-		if e := setLimits(tx, limits); e != nil {
-			return e
 		}
 		return tx.Bucket(metaBucket).Put([]byte("snapshot"), raw)
 	})
@@ -225,6 +278,7 @@ func (s *Store) SaveSnapshot(snapshot Snapshot, limits []QuotaLimit) error {
 	s.snapshotErr = nil
 	s.setQuotaExits(limits)
 	s.creditPolicyUntil = map[string]time.Time{}
+	s.refreshTransferPolicyLocked()
 	return nil
 }
 func (s *Store) LoadSnapshot() (Snapshot, error) {
@@ -241,11 +295,44 @@ func (s *Store) LoadSnapshot() (Snapshot, error) {
 func (s *Store) SetQuotaLimits(limits []QuotaLimit) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.db.Update(func(tx *bolt.Tx) error { return setLimits(tx, limits) }); err != nil {
+	s.transfers.mu.Lock()
+	defer s.transfers.mu.Unlock()
+	if err := s.commitLimits(limits, nil); err != nil {
 		return err
 	}
 	s.setQuotaExits(limits)
 	s.creditPolicyUntil = map[string]time.Time{}
+	s.refreshTransferPolicyLocked()
+	return nil
+}
+
+// Both writer locks are held across the policy transaction and migration of held
+// records, so a completion cannot observe only half of the new charging policy.
+func (s *Store) commitLimits(limits []QuotaLimit, updateSnapshot func(*bolt.Tx) error) error {
+	if err := s.flushTransfersLocked(); err != nil {
+		return err
+	}
+	if s.policyErr != nil {
+		return s.policyErr
+	}
+	a := s.transfers
+	expanded, migrations := a.planPoolMigration(limits)
+	if err, ambiguous := s.updateState(func(tx *bolt.Tx) error {
+		if err := setLimits(tx, expanded, a.rows); err != nil {
+			return err
+		}
+		if updateSnapshot != nil {
+			return updateSnapshot(tx)
+		}
+		return nil
+	}); err != nil {
+		if ambiguous {
+			a.applyPoolMigration(migrations, true)
+			s.failPolicy(err)
+		}
+		return err
+	}
+	a.applyPoolMigration(migrations, false)
 	return nil
 }
 
@@ -328,7 +415,7 @@ func (s *Store) loadQuotaExits() error {
 	s.quotaExits = flattenQuotaExits(index)
 	return err
 }
-func setLimits(tx *bolt.Tx, limits []QuotaLimit) error {
+func setLimits(tx *bolt.Tx, limits []QuotaLimit, policies map[string]quotaState) error {
 	limits = append([]QuotaLimit(nil), limits...)
 	b := tx.Bucket(quotaBucket)
 	// Expire removed entries; never mutate a bucket while its cursor is traversing.
@@ -344,6 +431,12 @@ func setLimits(tx *bolt.Tx, limits []QuotaLimit) error {
 		return err
 	}
 	for k, q := range prior {
+		// A held transfer can have established an outage baseline without any
+		// completed bytes to flush. Preserve it even if this policy changes the
+		// deadline or removes the row before the buffer completes.
+		if p := policies[k]; q.EmergencyBaseline == nil && q.EmergencyAfter.Equal(p.EmergencyAfter) {
+			q.EmergencyBaseline = p.EmergencyBaseline
+		}
 		// Preserve the original outage baseline before replacing an observation.
 		// A failed candidate may restore this observation after its quota row changed.
 		if q.AccountID == "" && !q.EmergencyAfter.IsZero() && q.EmergencyBaseline != nil {
@@ -371,7 +464,7 @@ func setLimits(tx *bolt.Tx, limits []QuotaLimit) error {
 		members := l.Members
 		if l.AccountID != "" {
 			for _, g := range limits {
-				if g.Scope == "provider_pool" && g.ExitID == l.ExitID && g.AccountID == "" {
+				if g.Scope == "provider_pool" && g.ExitID == l.ExitID && g.AccountID == "" && g.Period == l.Period {
 					members = g.Members
 					break
 				}
@@ -465,12 +558,6 @@ func loadQuota(tx *bolt.Tx, key string, now time.Time) (quotaState, error) {
 	}
 	return q, nil
 }
-func (s *Store) remaining(tx *bolt.Tx, account, exit string, now time.Time) (int64, quotaState, quotaState, error) {
-	return s.remainingWithLoader(account, exit, now, func(key string) (quotaState, error) {
-		return loadQuota(tx, key, now)
-	})
-}
-
 func (s *Store) remainingWithLoader(
 	account, exit string,
 	now time.Time,
@@ -565,10 +652,18 @@ func (s *Store) creditPolicyExpiry(tx *bolt.Tx, account, exit string, now time.T
 func (s *Store) Remaining(account, exit string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	a := s.transfers
+	if a != nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+	}
 	var left int64
 	e := s.db.View(func(tx *bolt.Tx) error {
 		var e error
-		left, _, _, e = s.remaining(tx, account, exit, s.now())
+		now := s.now()
+		left, _, _, e = s.remainingWithLoader(account, exit, now, func(key string) (quotaState, error) {
+			return a.loadRemainingQuota(tx, key, now)
+		})
 		return e
 	})
 	return left, e
@@ -595,6 +690,11 @@ func (s *Store) RemainingMany(pairs []QuotaPair) ([]QuotaRemaining, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	a := s.transfers
+	if a != nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+	}
 	now := s.now()
 	err := s.db.View(func(tx *bolt.Tx) error {
 		type rowResult struct {
@@ -606,7 +706,7 @@ func (s *Store) RemainingMany(pairs []QuotaPair) ([]QuotaRemaining, error) {
 			if row, ok := rows[key]; ok {
 				return row.quota, row.err
 			}
-			quota, err := loadQuota(tx, key, now)
+			quota, err := a.loadRemainingQuota(tx, key, now)
 			rows[key] = rowResult{quota: quota, err: err}
 			return quota, err
 		}
@@ -634,6 +734,23 @@ func (s *Store) Reserve(account, exit string, want int64) (int64, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	a := s.transfers
+	if a != nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.closing {
+			return 0, boltErrors.ErrDatabaseNotOpen
+		}
+		if a.flushErr != nil {
+			return 0, a.flushErr
+		}
+	}
+	if s.policyErr != nil {
+		return 0, s.policyErr
+	}
+	if s.journalErr != nil {
+		return 0, s.journalErr
+	}
 	now := s.now()
 	key := quotaKey(account, exit, now.UTC().Format("2006-01"))
 	fastGrant := min(want, ReservationChunk)
@@ -651,7 +768,9 @@ func (s *Store) Reserve(account, exit string, want int64) (int64, error) {
 	// Spending an already synced reservation requires no disk commit. The read
 	// below validates policy and journal capacity when the prepaid cache misses.
 	e := s.db.View(func(tx *bolt.Tx) error {
-		left, _, _, err := s.remaining(tx, account, exit, now)
+		left, _, _, err := s.remainingWithLoader(account, exit, now, func(key string) (quotaState, error) {
+			return a.loadRemainingQuota(tx, key, now)
+		})
 		if err != nil {
 			return err
 		}
@@ -676,8 +795,17 @@ func (s *Store) Reserve(account, exit string, want int64) (int64, error) {
 		s.creditPolicyUntil[key] = validUntil
 		return grant, nil
 	}
-	e = s.db.Update(func(tx *bolt.Tx) error {
-		left, u, g, e := s.remaining(tx, account, exit, now)
+	// Persist earlier completed bytes before capturing a durable emergency baseline.
+	// Otherwise a crash could leave the baseline ahead of the durable spend.
+	if a != nil {
+		if err := s.flushTransfersLocked(); err != nil {
+			return 0, err
+		}
+	}
+	e, ambiguous := s.updateState(func(tx *bolt.Tx) error {
+		left, _, _, e := s.remainingWithLoader(account, exit, now, func(key string) (quotaState, error) {
+			return a.loadRemainingQuota(tx, key, now)
+		})
 		if e != nil {
 			return e
 		}
@@ -695,9 +823,13 @@ func (s *Store) Reserve(account, exit string, want int64) (int64, error) {
 				grant = min(grant, credit)
 			} else {
 				reserved = reserve
-				if !g.EmergencyAfter.IsZero() && !now.Before(g.EmergencyAfter) && g.EmergencyBaseline == nil {
-					v := g.Spent
-					g.EmergencyBaseline = &v
+				u, err := loadQuota(tx, key, now)
+				if err != nil {
+					return err
+				}
+				g, err := loadQuota(tx, quotaKey("", exit, now.UTC().Format("2006-01")), now)
+				if err != nil {
+					return err
 				}
 				extra, err := poolQuotas(tx, u, g, now)
 				if err != nil {
@@ -705,6 +837,16 @@ func (s *Store) Reserve(account, exit string, want int64) (int64, error) {
 				}
 				states := append([]quotaState{u, g}, extra...)
 				for _, q := range states {
+					k := quotaKey(q.AccountID, q.ExitID, q.Period)
+					if q.EmergencyBaseline == nil && !q.EmergencyAfter.IsZero() && !now.Before(q.EmergencyAfter) {
+						baseline := q.Spent
+						if a != nil {
+							if p := a.rows[k]; p.EmergencyBaseline != nil && p.EmergencyAfter.Equal(q.EmergencyAfter) {
+								baseline = *p.EmergencyBaseline
+							}
+						}
+						q.EmergencyBaseline = &baseline
+					}
 					q.Spent += reserve
 					raw, _ := json.Marshal(q)
 					if e := tx.Bucket(quotaBucket).Put([]byte(quotaKey(q.AccountID, q.ExitID, q.Period)), raw); e != nil {
@@ -721,9 +863,17 @@ func (s *Store) Reserve(account, exit string, want int64) (int64, error) {
 		return nil
 	})
 	if e != nil {
+		if ambiguous {
+			s.failPolicy(e)
+		}
 		return 0, e
 	}
 	s.credits[key] += reserved - grant
+	if reserved > 0 {
+		if a != nil {
+			s.refreshTransferPolicyLocked()
+		}
+	}
 	if grant > 0 {
 		s.creditPolicyUntil[key] = validUntil
 	}
@@ -758,8 +908,15 @@ func (s *Store) appendBatch(batch TrafficBatch, full bool) error {
 	digest := sha256.Sum256(input)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.journalErr != nil {
+		return s.journalErr
+	}
+	if err := s.flushTransfers(); err != nil {
+		return err
+	}
 	var newJournalSize int64
-	err = s.db.Update(func(tx *bolt.Tx) error {
+	var ambiguous bool
+	err, ambiguous = s.updateState(func(tx *bolt.Tx) error {
 		bucket := tx.Bucket(batchBucket)
 		key := []byte(batch.BatchID)
 		inputs := tx.Bucket(batchInputBucket)
@@ -849,8 +1006,12 @@ func (s *Store) appendBatch(batch TrafficBatch, full bool) error {
 		newJournalSize = size + int64(len(raw))
 		return putJournalBytes(tx, newJournalSize)
 	})
+	if ambiguous {
+		s.failJournal(err)
+	}
 	if err == nil && newJournalSize > 0 {
 		s.journalSize = newJournalSize
+		s.updateTransferJournalStatus()
 	}
 	return err
 }
@@ -896,8 +1057,11 @@ func (s *Store) PendingBatches(limit int) ([]TrafficBatch, error) {
 func (s *Store) AckBatch(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.journalErr != nil {
+		return s.journalErr
+	}
 	var newJournalSize int64
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err, ambiguous := s.updateState(func(tx *bolt.Tx) error {
 		b := tx.Bucket(batchBucket)
 		old := b.Get([]byte(id))
 		n := int64(len(old))
@@ -910,8 +1074,12 @@ func (s *Store) AckBatch(id string) error {
 		newJournalSize = max(0, journalBytes(tx)-n)
 		return putJournalBytes(tx, newJournalSize)
 	})
+	if ambiguous {
+		s.failJournal(err)
+	}
 	if err == nil {
 		s.journalSize = newJournalSize
+		s.updateTransferJournalStatus()
 	}
 	return err
 }
@@ -950,10 +1118,9 @@ func quotaAvailable(q quotaState, now time.Time) int64 {
 func (s *Store) RestoreSnapshot(snapshot *Snapshot, limits []QuotaLimit) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := s.db.Update(func(tx *bolt.Tx) error {
-		if err := setLimits(tx, limits); err != nil {
-			return err
-		}
+	s.transfers.mu.Lock()
+	defer s.transfers.mu.Unlock()
+	err := s.commitLimits(limits, func(tx *bolt.Tx) error {
 		b := tx.Bucket(metaBucket)
 		if snapshot == nil {
 			return b.Delete([]byte("snapshot"))
@@ -976,6 +1143,7 @@ func (s *Store) RestoreSnapshot(snapshot *Snapshot, limits []QuotaLimit) error {
 	}
 	s.setQuotaExits(limits)
 	s.creditPolicyUntil = map[string]time.Time{}
+	s.refreshTransferPolicyLocked()
 	return nil
 }
 func journalBytes(tx *bolt.Tx) int64 {
@@ -996,6 +1164,19 @@ func putJournalBytes(tx *bolt.Tx, n int64) error {
 func (s *Store) ValidateAuthorization(account string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.journalErr != nil {
+		return s.journalErr
+	}
+	if s.journalSize >= MaxPendingBytes-1024*1024 {
+		return ErrJournalFull
+	}
+	if a := s.transfers; a != nil {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if err := a.validateLease(s.now()); err != nil {
+			return err
+		}
+	}
 	if s.quotaIndexErr != nil {
 		return s.quotaIndexErr
 	}
@@ -1008,7 +1189,9 @@ func (s *Store) ValidateAuthorization(account string) error {
 		permitted := false
 		var leaseErr error
 		for _, exit := range exits {
-			left, _, _, err := s.remaining(tx, account, exit, now)
+			left, _, _, err := s.remainingWithLoader(account, exit, now, func(key string) (quotaState, error) {
+				return s.transfers.loadRemainingQuota(tx, key, now)
+			})
 			if err != nil {
 				leaseErr = err
 			} else if left > 0 {

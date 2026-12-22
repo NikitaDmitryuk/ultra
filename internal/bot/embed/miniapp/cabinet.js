@@ -819,16 +819,19 @@ function gamingLocationsHTML(result) {
   if (!result.locations.length) return '<p class="muted">Нет доступных локаций</p>';
   return result.locations.map((loc) => {
     const gaming = loc.gaming || {};
+    if (!Number.isSafeInteger(gaming.generation) || gaming.generation < 0 ||
+        !Number.isSafeInteger(gaming.applied_generation) || gaming.applied_generation < 0)
+      return `<article class="card"><h2>${esc(loc.name)}</h2><p class="muted">Изменение Gaming недоступно: номер версии состояния невозможно безопасно обработать в браузере. Обратитесь к администратору.</p></article>`;
     const state = gamingLocationState(gaming);
     const label = gamingStateLabels[state] || "Состояние игрового профиля уточняется";
     const active = state === "enabled" || state === "enabling";
     const stable = state === "enabled" || state === "disabled";
     const supported = loc.gaming_toggle_supported === true;
     const buttonHTML = stable && loc.ordinary_applied && supported
-      ? `<button class="btn secondary" data-gaming-location="${esc(loc.id)}" data-gaming-next="${!active}" data-gaming-generation="${Number(gaming.generation) || 0}">${active ? "Отключить Gaming" : "Включить Gaming"}</button>`
+      ? `<button class="btn secondary" data-gaming-location="${esc(loc.location_id)}" data-gaming-next="${!active}" data-gaming-generation="${gaming.generation}">${active ? "Отключить Gaming" : "Включить Gaming"}</button>`
       : "";
     const retryHTML = (state === "failed" || state === "cleanup_pending") && supported
-      ? `<button class="btn secondary" data-gaming-retry="${esc(loc.id)}" data-gaming-generation="${Number(gaming.generation) || 0}" data-gaming-desired="${gaming.desired_enabled === true}">Повторить применение</button>`
+      ? `<button class="btn secondary" data-gaming-retry="${esc(loc.location_id)}" data-gaming-generation="${gaming.generation}" data-gaming-desired="${gaming.desired_enabled === true}">Повторить применение</button>`
       : "";
     const ordinary = loc.ordinary_applied ? "Обычный профиль применён" : "Ожидается подтверждение обычного профиля";
     const unsupported = !supported ? '<p class="muted">Изменение игрового профиля для этой локации недоступно.</p>' : "";
@@ -1091,21 +1094,11 @@ function filterDeletedCloudExits(ops, capacity) {
 
 function personTrafficData(t, period, tag = "") {
   const points = (period === "day" ? t.hours : t.day_routes) || [];
-  const rawRoutes = (t.routes || [])
-    .filter((r) => r.tag && r.tag !== "unknown" && r.tag !== "block")
+  const routes = (t.routes || [])
+    .filter((r) => r.tag && r.tag !== "block")
     .sort((a, b) => a.tag.localeCompare(b.tag));
-  const groups = new Map(), tags = new Map();
-  for (const route of rawRoutes) {
-    const key = route.tag === "direct" ? "direct" : route.group || route.tag;
-    if (!groups.has(key)) groups.set(key, { ...route });
-    tags.set(route.tag, groups.get(key).tag);
-  }
-  const routes = [...groups.values()];
-  // Map both old and replacement exit points to one displayed direction. Never
-  // alter source tags, stored counters or the per-exit quota list.
-  const selected = points
-    .filter((p) => tags.has(p.tag) && (!tag || tags.get(p.tag) === tag))
-    .map((p) => ({ ...p, tag: tags.get(p.tag) }));
+  const tags = new Set(routes.map((r) => r.tag));
+  const selected = points.filter((p) => tags.has(p.tag) && (!tag || p.tag === tag));
   const today = t.today || new Date().toISOString().slice(0, 10),
     month = t.month || today.slice(0, 7);
   const count =
@@ -1162,15 +1155,47 @@ function renderTrafficChart(target, t, period = "month", tag = "") {
         0,
       );
   const groups = d.buckets.map((b) => d.selected.filter((p) => p.bucket === b)),
-    peak = Math.max(1, ...groups.map(sum)),
-    total = sum(d.selected);
-  const down = d.selected.reduce(
+    peak = Math.max(1, ...groups.map(sum));
+  const unknown = d.routes.find((r) => r.tag === "unknown");
+  const unknownPoints = d.selected.filter((p) => p.tag === "unknown");
+  const undated = (direction) => period === "month" && unknown && (!tag || tag === "unknown")
+    ? Math.max(0, (Number(unknown[direction]) || 0) - unknownPoints.reduce((n, p) => n + (Number(p[direction]) || 0), 0))
+    : 0;
+  const undatedUp = undated("uplink_bytes"), undatedDown = undated("downlink_bytes");
+  const total = sum(d.selected) + undatedUp + undatedDown;
+  const down = undatedDown + d.selected.reduce(
     (n, p) => n + (Number(p.downlink_bytes) || 0),
     0,
   );
-  const routeName = (r) => (r.tag === "direct" ? "Напрямую с bridge" : r.name);
-  const routeOption = (r) =>
-    routeName(r) + (quotaKindLabel(r) ? " · " + quotaKindLabel(r) : "");
+  const nameCount = new Map();
+  for (const r of d.routes) nameCount.set(r.name, (nameCount.get(r.name) || 0) + 1);
+  const routeName = (r) => {
+    if (r.tag === "direct") return "Напрямую с bridge";
+    return (nameCount.get(r.name) > 1 && r.tag.startsWith("to-exit-"))
+      ? `${r.name} · ${r.tag.slice(8, 16)}`
+      : r.name;
+  };
+  const routeOption = (r) => {
+    const status = r.kind === "deleted" ? "Удалён" : r.enabled === false ? "Выключен" : quotaKindLabel(r);
+    return routeName(r) + (status ? " · " + status : "");
+  };
+  const summaryRows = (routes) => routes.filter((r) => !tag || r.tag === tag).map((r) => {
+    const color = colors[d.routes.indexOf(r) % colors.length];
+    const points = d.selected.filter((p) => p.tag === r.tag);
+    const received = points.reduce((n, p) => n + (Number(p.downlink_bytes) || 0), 0) + (r.tag === "unknown" ? undatedDown : 0);
+    const legacy = r.tag === "unknown" ? undatedUp + undatedDown : 0;
+    const value = sum(points) + legacy;
+    const shared = r.quota_kind === "shared" || r.pool_scope === "vultr";
+    const separate = r.quota_kind === "separate" || (t.limits || []).some(
+      (l) => l.exit_id && (r.tag === `to-exit-${l.exit_id}` || r.tag === l.exit_id),
+    );
+    const quota = !shared && separate && r.monthly_bytes > 0
+      ? ` · Квота хостинга ${bytes(r.monthly_bytes)}/мес.`
+      : shared ? " · Общая квота" : "";
+    return `<div class="route-row"><span><i style="background:${color}"></i>${esc(routeOption(r))}</span><strong>${bytes(value)}</strong><small>↓ ${bytes(received)} · ↑ ${bytes(value - received)}${quota}${legacy ? ` · Без даты: ${bytes(legacy)}` : ""}</small></div>`;
+  }).join("");
+  const activeRows = summaryRows(d.routes.filter((r) => r.kind !== "deleted"));
+  const deletedRows = summaryRows(d.routes.filter((r) => r.kind === "deleted"));
   target.innerHTML = `<div class="card usage-panel"><div class="row"><h2>Трафик по направлениям</h2><div class="period-switch" role="group" aria-label="Период"><button data-period="day" aria-pressed="${period === "day"}">День</button><button data-period="month" aria-pressed="${period === "month"}">Месяц</button></div></div><small>${esc(period === "day" ? d.today : d.month)} · UTC</small><div class="usage-total">${bytes(total)}</div><div class="usage-directions"><span>↓ ${bytes(down)} получено</span><span>↑ ${bytes(total - down)} отправлено</span></div><label>Направление<select id="traffic-route"><option value="">Все направления</option>${d.routes.map((r) => `<option value="${esc(r.tag)}" ${tag === r.tag ? "selected" : ""}>${esc(routeOption(r))}</option>`).join("")}</select></label><div class="chart-scale"><span>${bytes(peak === 1 && total === 0 ? 0 : peak)}</span><span>0</span></div><div class="usage-chart" aria-label="${period === "day" ? "Потребление по часам" : "Потребление по дням"}">${groups
     .map(
       (points, i) =>
@@ -1185,16 +1210,7 @@ function renderTrafficChart(target, t, period = "month", tag = "") {
     )
     .join(
       "",
-    )}</div><div class="chart-axis"><span>${period === "day" ? "00:00" : "1"}</span><span>${period === "day" ? "12:00" : "15"}</span><span>${period === "day" ? "23:00" : d.buckets.length}</span></div><p class="chart-selection" id="chart-selection">${total ? "Выберите столбец для подробностей" : "Трафика за этот период пока нет"}</p><div class="route-summary">${d.routes
-    .filter((r) => !tag || r.tag === tag)
-    .map((r) => {
-      const j = d.routes.indexOf(r),
-        value = sum(d.selected.filter((p) => p.tag === r.tag));
-      return `<div class="route-row"><span><i style="background:${colors[j % colors.length]}"></i>${esc(routeName(r))}${quotaKindLabel(r) ? ` <span class="badge">${esc(quotaKindLabel(r))}</span>` : ""}</span><strong>${bytes(value)}</strong><small>${total ? Math.round((value / total) * 100) : 0}%</small></div>`;
-    })
-    .join(
-      "",
-    )}</div></div>${trafficQuotasHTML(t)}`;
+    )}</div><div class="chart-axis"><span>${period === "day" ? "00:00" : "1"}</span><span>${period === "day" ? "12:00" : "15"}</span><span>${period === "day" ? "23:00" : d.buckets.length}</span></div><p class="chart-selection" id="chart-selection">${total ? "Выберите столбец для подробностей" : "Трафика за этот период пока нет"}</p><div class="route-summary">${activeRows}${deletedRows ? `<h3>Удалённые серверы</h3>${deletedRows}` : ""}</div></div>${trafficQuotasHTML(t)}`;
   target
     .querySelectorAll("[data-period]")
     .forEach(

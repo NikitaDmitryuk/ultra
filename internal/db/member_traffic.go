@@ -12,7 +12,9 @@ import (
 type RouteTraffic struct {
 	Tag       string `json:"tag"`
 	Name      string `json:"name"`
-	Group     string `json:"group,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Enabled   *bool  `json:"enabled,omitempty"`
+	Monthly   int64  `json:"monthly_bytes,omitempty"`
 	PoolScope string `json:"pool_scope,omitempty"`
 	Uplink    int64  `json:"uplink_bytes"`
 	Downlink  int64  `json:"downlink_bytes"`
@@ -60,54 +62,21 @@ func (r *MemberRepo) Traffic(ctx context.Context, id int64, now time.Time) (Memb
 	if e != nil {
 		return result, e
 	}
+	routes, e := r.trafficRoutes(ctx)
+	if e != nil {
+		return result, e
+	}
+	result.DayRoutes, e = r.routePoints(ctx, id, start, end, false, routes)
+	if e != nil {
+		return result, e
+	}
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	result.Hours, e = r.routePoints(ctx, id, today, today.AddDate(0, 0, 1), true, routes)
+	if e != nil {
+		return result, e
+	}
+	result.Routes = summarizeTrafficRoutes(routes, result)
 	rows, e := r.db.Pool.Query(
-		ctx,
-		`SELECT CASE WHEN t.exit_tag IN ('direct','block','unknown') THEN t.exit_tag ELSE 'remote' END,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM daily_route_traffic t JOIN users u ON u.uuid=t.user_uuid WHERE `+filter+` AND t.day>=$2 AND t.day<$3 AND t.exit_tag<>'' GROUP BY 1 ORDER BY SUM(t.uplink_bytes+t.downlink_bytes) DESC`,
-		id,
-		start,
-		end,
-	)
-	if e != nil {
-		return result, e
-	}
-	var up, down int64
-	for rows.Next() {
-		var item RouteTraffic
-		if e = rows.Scan(&item.Tag, &item.Uplink, &item.Downlink); e != nil {
-			rows.Close()
-			return result, e
-		}
-		switch item.Tag {
-		case "direct":
-			item.Name = "Напрямую с bridge"
-		case "block":
-			item.Name = "Заблокировано"
-		case "unknown":
-			item.Name = "Выход не определён · прежняя статистика"
-		default:
-			item.Name = "Удалённые серверы"
-		}
-		up += item.Uplink
-		down += item.Downlink
-		result.Routes = append(result.Routes, item)
-	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
-		return result, e
-	}
-	if result.Uplink > up || result.Downlink > down {
-		result.Routes = append(
-			result.Routes,
-			RouteTraffic{
-				Tag:      "unknown",
-				Name:     "Выход не определён · прежняя статистика",
-				Uplink:   max(0, result.Uplink-up),
-				Downlink: max(0, result.Downlink-down),
-			},
-		)
-	}
-	rows, e = r.db.Pool.Query(
 		ctx,
 		`WITH compaction AS (SELECT phase,cursor_id,high_id FROM traffic_compaction_state WHERE singleton), history AS (SELECT user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes FROM traffic_hourly UNION ALL SELECT t.user_uuid,date_trunc('hour',t.collected_at),t.exit_tag,t.uplink_bytes,t.downlink_bytes FROM traffic_stats t CROSS JOIN compaction c WHERE c.phase='backfill' AND t.id>c.cursor_id AND NOT t.compacted) SELECT (t.bucket_start AT TIME ZONE 'UTC')::date::text,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM history t JOIN users u ON u.uuid=t.user_uuid WHERE `+filter+` AND t.bucket_start+INTERVAL '1 hour'>$2 AND t.bucket_start<$3 GROUP BY 1 ORDER BY 1`,
 		id,
@@ -129,15 +98,6 @@ func (r *MemberRepo) Traffic(ctx context.Context, id int64, now time.Time) (Memb
 		return result, e
 	}
 	rows.Close()
-	result.DayRoutes, e = r.routePoints(ctx, id, start, end, false)
-	if e != nil {
-		return result, e
-	}
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	result.Hours, e = r.routePoints(ctx, id, today, today.AddDate(0, 0, 1), true)
-	if e != nil {
-		return result, e
-	}
 	result.Limits, e = r.Limits(ctx, id, now)
 	if e != nil {
 		return result, e
@@ -238,24 +198,30 @@ func (r *MemberRepo) Budgets(ctx context.Context) ([]ExitBudget, error) {
 	return NewQuotaRepo(r.db).Budgets(ctx)
 }
 
-func (r *MemberRepo) routePoints(ctx context.Context, id int64, start, end time.Time, hourly bool) ([]RoutePoint, error) {
+func (r *MemberRepo) routePoints(ctx context.Context, id int64, start, end time.Time, hourly bool, routes map[string]RouteTraffic) ([]RoutePoint, error) {
 	table, stamp, bucket := "daily_route_traffic", "t.day", "t.day::text"
-	query := `SELECT ` + bucket + `,CASE WHEN t.exit_tag IN ('direct','block','unknown') THEN t.exit_tag ELSE 'remote' END,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM ` + table + ` t JOIN users u ON u.uuid=t.user_uuid WHERE u.enrollment_source IS NOT NULL AND ($1::bigint=0 OR u.telegram_id=$1) AND ` + stamp + ` >=$2 AND ` + stamp + ` <$3 AND t.exit_tag<>'' GROUP BY 1,2 ORDER BY 1,2`
+	query := `SELECT ` + bucket + `,t.exit_tag,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM ` + table + ` t JOIN users u ON u.uuid=t.user_uuid WHERE u.enrollment_source IS NOT NULL AND ($1::bigint=0 OR u.telegram_id=$1) AND ` + stamp + ` >=$2 AND ` + stamp + ` <$3 GROUP BY 1,2 ORDER BY 1,2`
 	if hourly {
-		query = `WITH compaction AS (SELECT phase,cursor_id,high_id FROM traffic_compaction_state WHERE singleton), history AS (SELECT user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes FROM traffic_hourly UNION ALL SELECT t.user_uuid,date_trunc('hour',t.collected_at),t.exit_tag,t.uplink_bytes,t.downlink_bytes FROM traffic_stats t CROSS JOIN compaction c WHERE c.phase='backfill' AND t.id>c.cursor_id AND NOT t.compacted) SELECT to_char(t.bucket_start AT TIME ZONE 'UTC','YYYY-MM-DD HH24:00'),CASE WHEN t.exit_tag IN ('direct','block','unknown') THEN t.exit_tag ELSE 'remote' END,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM history t JOIN users u ON u.uuid=t.user_uuid WHERE u.enrollment_source IS NOT NULL AND ($1::bigint=0 OR u.telegram_id=$1) AND t.bucket_start+INTERVAL '1 hour'>$2 AND t.bucket_start <$3 AND t.exit_tag<>'' GROUP BY 1,2 ORDER BY 1,2`
+		query = `WITH compaction AS (SELECT phase,cursor_id,high_id FROM traffic_compaction_state WHERE singleton), history AS (SELECT user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes FROM traffic_hourly UNION ALL SELECT t.user_uuid,date_trunc('hour',t.collected_at),t.exit_tag,t.uplink_bytes,t.downlink_bytes FROM traffic_stats t CROSS JOIN compaction c WHERE c.phase='backfill' AND t.id>c.cursor_id AND NOT t.compacted) SELECT to_char(t.bucket_start AT TIME ZONE 'UTC','YYYY-MM-DD HH24:00'),t.exit_tag,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM history t JOIN users u ON u.uuid=t.user_uuid WHERE u.enrollment_source IS NOT NULL AND ($1::bigint=0 OR u.telegram_id=$1) AND t.bucket_start+INTERVAL '1 hour'>$2 AND t.bucket_start <$3 GROUP BY 1,2 ORDER BY 1,2`
 	}
 	rows, e := r.db.Pool.Query(ctx, query, id, start, end)
 	if e != nil {
 		return nil, e
 	}
 	defer rows.Close()
-	out := []RoutePoint{}
+	points := make(map[routeBucket]RoutePoint)
 	for rows.Next() {
 		var p RoutePoint
 		if e = rows.Scan(&p.Bucket, &p.Tag, &p.Uplink, &p.Downlink); e != nil {
 			return nil, e
 		}
-		out = append(out, p)
+		p.Tag = canonicalTrafficTag(p.Tag, routes)
+		key := routeBucket{p.Bucket, p.Tag}
+		point := points[key]
+		point.Bucket, point.Tag = p.Bucket, p.Tag
+		point.Uplink += p.Uplink
+		point.Downlink += p.Downlink
+		points[key] = point
 	}
-	return out, rows.Err()
+	return sortedRoutePoints(points), rows.Err()
 }

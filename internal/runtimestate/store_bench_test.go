@@ -1,6 +1,7 @@
 package runtimestate
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -124,6 +125,32 @@ func BenchmarkReserveAmortizedCreditParallel(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkTransferParallel(b *testing.B) {
+	for _, tc := range []struct {
+		name   string
+		noSync bool
+	}{{"durable", false}, {"no_sync_unsafe", true}} {
+		b.Run(tc.name, func(b *testing.B) {
+			store := benchmarkStore(b)
+			store.db.NoSync = tc.noSync
+			ctx := context.Background()
+			b.SetBytes(16 * 1024)
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					transfer, err := store.BeginTransfer(ctx, "account", "exit", 16*1024)
+					if err != nil {
+						b.Error(err)
+						return
+					}
+					transfer.Complete(true)
+				}
+			})
+		})
+	}
 }
 
 // BenchmarkReserveDurableChunk includes synchronous bbolt updates when the

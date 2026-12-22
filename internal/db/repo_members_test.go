@@ -256,7 +256,7 @@ func TestMemberTrafficRoutesAndLegacyTotals(t *testing.T) {
 	if len(result.DayRoutes) != 2 || len(result.Hours) != 2 {
 		t.Fatalf("missing route chart points: %+v", result)
 	}
-	if result.Uplink != 10 || result.Downlink != 25 || len(result.Routes) != 3 || len(result.Days) != 1 {
+	if result.Uplink != 10 || result.Downlink != 25 || len(result.Routes) != 2 || len(result.Days) != 1 {
 		t.Fatalf("incorrect breakdown: %+v", result)
 	}
 	all, e := r.Traffic(ctx, 0, now)
@@ -268,7 +268,7 @@ func TestMemberTrafficRoutesAndLegacyTotals(t *testing.T) {
 		t.Fatal(e)
 	}
 	result, e = r.Traffic(ctx, 456, now)
-	if e != nil || result.Downlink != 25 || len(result.Routes) != 3 {
+	if e != nil || result.Downlink != 25 || len(result.Routes) != 2 {
 		t.Fatal("reset lost route history", e)
 	}
 	if _, e = d.Pool.Exec(ctx, `DELETE FROM traffic_hourly WHERE user_uuid=(SELECT uuid FROM users WHERE telegram_id=456)`); e != nil {
@@ -331,15 +331,18 @@ func TestMemberTrafficDirectionsKeepRecreatedExitHistory(t *testing.T) {
 	for _, route := range result.Routes {
 		byTag[route.Tag] = route
 	}
-	direct, remote := byTag["direct"], byTag["remote"]
-	if len(result.Routes) != 2 || direct.Name != "Напрямую с bridge" || direct.Downlink != 5 ||
-		remote.Uplink != 30 || remote.Downlink != 60 {
+	direct := byTag["direct"]
+	if len(result.Routes) != 4 || direct.Name != "Напрямую с bridge" || direct.Downlink != 5 {
 		t.Fatalf("incorrect directions: %+v", result.Routes)
 	}
-	day := result.DayRoutes
-	if len(day) != 2 || day[0].Tag != "direct" || day[0].Downlink != 5 ||
-		day[1].Tag != "remote" || day[1].Uplink != 30 || day[1].Downlink != 60 {
-		t.Fatalf("incorrect daily directions: %+v", day)
+	for _, id := range []string{old, current, other} {
+		route, ok := byTag["to-exit-"+id]
+		if !ok || route.Uplink != 10 || route.Downlink != 20 || route.Enabled == nil || *route.Enabled != (id != old) {
+			t.Fatalf("incorrect exit %s: %+v", id, route)
+		}
+	}
+	if len(result.DayRoutes) != 4 {
+		t.Fatalf("incorrect daily directions: %+v", result.DayRoutes)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,7 +20,111 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
+	xraystats "github.com/xtls/xray-core/features/stats"
 )
+
+type shutdownRunner struct {
+	*testRuntimeRunner
+	state      *runtimestate.Store
+	transfer   runtimestate.Transfer
+	closeState bool
+}
+
+func (r *shutdownRunner) ConfigureAccounting(s *runtimestate.Store, users []auth.User) error {
+	r.state = s
+	return r.testRuntimeRunner.ConfigureAccounting(s, users)
+}
+func (r *shutdownRunner) ReloadReason(raw []byte, reason string) error {
+	if err := r.testRuntimeRunner.ReloadReason(raw, reason); err != nil {
+		return err
+	}
+	var err error
+	r.transfer, err = r.state.BeginTransfer(context.Background(), "account", "a", 1)
+	return err
+}
+func (r *shutdownRunner) Close() error {
+	r.transfer.Complete(false)
+	if r.closeState {
+		_ = r.state.Close()
+	}
+	return r.testRuntimeRunner.Close()
+}
+func (r *shutdownRunner) GetStatsManager() xraystats.Manager                  { return nil }
+func (r *shutdownRunner) DrainAccountTraffic() map[string]map[string][2]int64 { return nil }
+func (r *shutdownRunner) ProbeExit(context.Context, exits.Node, []string) exits.Health {
+	return exits.Health{}
+}
+func (r *shutdownRunner) ProbeGamingExit(context.Context, exits.Node, []string) exits.Health {
+	return exits.Health{}
+}
+
+func TestBridgeStartupFailureClosesRunnerBeforeState(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	r, _, payload := runtimeFixture(t)
+	r.spec.Database = &config.DatabaseSpec{DSN: "unused"}
+	r.spec.AdminListen = listener.Addr().String()
+	payload.Fingerprint = runtimeFingerprint(r.spec)
+	path := filepath.Join(t.TempDir(), "state.db")
+	state, err := runtimestate.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = state.SaveSnapshot(runtimestate.Snapshot{Revision: 1, ConfirmedAt: time.Now(), Payload: raw}, payload.Limits); err != nil {
+		t.Fatal(err)
+	}
+	if err = state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runner := &shutdownRunner{testRuntimeRunner: &testRuntimeRunner{}}
+	done := make(chan error, 1)
+	go func() {
+		done <- runBridge(context.Background(), r.spec, "unused", path, "token", runner, "error", r.log, bridgeOptions{CacheOnly: true})
+	}()
+	select {
+	case err = <-done:
+		if err == nil || !runner.closed || len(runner.configs) == 0 {
+			t.Fatalf("startup cleanup: err=%v runner=%+v", err, runner.testRuntimeRunner)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup cleanup blocked on active transfer")
+	}
+}
+
+func TestBridgeReportsFinalCheckpointFailure(t *testing.T) {
+	r, _, payload := runtimeFixture(t)
+	r.spec.Database = &config.DatabaseSpec{DSN: "unused"}
+	payload.Fingerprint = runtimeFingerprint(r.spec)
+	path := filepath.Join(t.TempDir(), "state.db")
+	state, err := runtimestate.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = state.SaveSnapshot(runtimestate.Snapshot{Revision: 1, ConfirmedAt: time.Now(), Payload: raw}, payload.Limits); err != nil {
+		t.Fatal(err)
+	}
+	if err = state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runner := &shutdownRunner{testRuntimeRunner: &testRuntimeRunner{}, closeState: true}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = runBridge(ctx, r.spec, "unused", path, "", runner, "error", r.log, bridgeOptions{CacheOnly: true})
+	if err == nil || !strings.Contains(err.Error(), "final stats checkpoint failed") {
+		t.Fatalf("checkpoint error not propagated: %v", err)
+	}
+}
 
 func TestCloseServerWhenBridgeContextEnds(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

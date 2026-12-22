@@ -93,14 +93,14 @@ func (s *Server) handleGamingLocationChange(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var body struct {
-		Actor              int64 `json:"actor"`
-		Enabled            bool  `json:"enabled"`
-		ExpectedGeneration int64 `json:"expected_generation"`
+		Actor              int64  `json:"actor"`
+		Enabled            *bool  `json:"enabled"`
+		ExpectedGeneration *int64 `json:"expected_generation"`
 	}
 	if !s.decodeAdminJSON(w, r, &body) {
 		return
 	}
-	if body.Actor <= 0 || body.ExpectedGeneration < 0 {
+	if body.Actor <= 0 || body.Enabled == nil || body.ExpectedGeneration == nil || *body.ExpectedGeneration < 0 {
 		http.Error(w, "invalid gaming request", http.StatusBadRequest)
 		return
 	}
@@ -139,14 +139,14 @@ func (s *Server) handleGamingLocationChange(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	action := "gaming_disable"
-	if body.Enabled {
+	if *body.Enabled {
 		action = "gaming_enable"
 	}
 	if err := s.Cloud.Store.Audit(r.Context(), body.Actor, location.LocationID, action); err != nil {
 		writeGamingError(w, errGamingUnavailable)
 		return
 	}
-	operation, err := s.GamingRoutes.RequestGaming(r.Context(), location.LocationID, body.ExpectedGeneration, body.Enabled)
+	operation, err := s.GamingRoutes.RequestGaming(r.Context(), location.LocationID, *body.ExpectedGeneration, *body.Enabled)
 	if err != nil {
 		writeGamingError(w, err)
 		return

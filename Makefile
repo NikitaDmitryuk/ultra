@@ -177,7 +177,7 @@ test-ui:
 	python3 scripts/test-verify-miniapp.py
 	python3 scripts/test-ingress-ssh.py
 	python3 scripts/test-bridge-subscription.py
-	node --test scripts/test-happ-import.cjs scripts/test-cabinet.cjs scripts/test-miniapp-preview.cjs
+	node --test scripts/test-happ-import.cjs scripts/test-cabinet.cjs scripts/test-miniapp-preview.cjs scripts/test-diagnostic-delivery.cjs
 
 test-race:
 	go test -timeout 20m -race -gcflags='github.com/xtls/xray-core/proxy/vless/...=-d=checkptr=0' ./...

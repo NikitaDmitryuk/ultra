@@ -1,6 +1,7 @@
 package runtimestate
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,6 +93,64 @@ func TestReservationSharedAcrossConcurrentConnections(t *testing.T) {
 	wg.Wait()
 	if total != ReservationChunk {
 		t.Fatalf("shared quota overspend %d", total)
+	}
+}
+
+func TestTransferAccountingChargesCompletedBytesWithoutBlockingForwarding(t *testing.T) {
+	s, _, _, _ := fixture(t, 10<<20)
+	defer func() { _ = s.Close() }()
+
+	s.mu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		for _, delivered := range []bool{false, true} {
+			transfer, err := s.BeginTransfer(context.Background(), "account", "exit", 1024)
+			if err != nil {
+				done <- err
+				return
+			}
+			transfer.Complete(delivered)
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		s.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		s.mu.Unlock()
+		t.Fatal("forwarding blocked on the store transaction mutex")
+	}
+	s.mu.Lock()
+	err := s.flushTransfers()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if left, err := s.Remaining("account", "exit"); err != nil || left != 10<<20-1024 {
+		t.Fatalf("remaining after flush = %d, %v", left, err)
+	}
+}
+
+func TestTransferAccountingDoesNotOverspendConcurrentStreams(t *testing.T) {
+	s, _, _, _ := fixture(t, 4096)
+	defer func() { _ = s.Close() }()
+	var wg sync.WaitGroup
+	var accepted atomic.Int64
+	for range 16 {
+		wg.Go(func() {
+			transfer, err := s.BeginTransfer(context.Background(), "account", "exit", 512)
+			if err == nil {
+				accepted.Add(512)
+				transfer.Complete(true)
+			}
+		})
+	}
+	wg.Wait()
+	if accepted.Load() != 4096 {
+		t.Fatalf("accepted %d bytes", accepted.Load())
 	}
 }
 func TestSnapshotDeadlineDoesNotRenewOnRestartOrLimits(t *testing.T) {
@@ -613,6 +673,7 @@ func TestReadOnlyDatabaseRejectsNewReservationsAndRetainsQueue(t *testing.T) {
 		t.Fatal(e)
 	}
 	s.db = readonly
+	s.transfers = nil
 	journalSize := s.journalSize
 	if err := s.AckBatch(id); !errors.Is(err, boltErrors.ErrDatabaseReadOnly) {
 		_ = readonly.Close()

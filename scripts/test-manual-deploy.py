@@ -6,6 +6,8 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,8 +18,44 @@ D = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(D)
 
 
+class FakeExecutor:
+    def __init__(self, test, fail=False, dispatched=True):
+        self.test = test
+        self.fail = fail
+        self.dispatched = dispatched
+
+    def __call__(self, command, cwd, stage, **kwargs):
+        test = self.test
+        test.assertEqual(cwd, test.repo)
+        test.calls.append((stage, command))
+        if stage in ('source_commit', 'source_commit_recheck'):
+            return test.commit
+        if stage in ('tracked_tree_check', 'tracked_tree_recheck'):
+            return ''
+        if stage != 'replace_production':
+            raise AssertionError('unexpected executor stage: ' + stage)
+        test.assertEqual(command[0], str(test.bundle / 'ultra-install-linux-amd64'))
+        test.previous_configs_seen = [Path(command[index + 1]).read_bytes()
+                                      for index, value in enumerate(command[:-1])
+                                      if value == '--previous-config']
+        with D.lock(D.canonical_config_lock(test.config)):
+            pass
+        if self.fail:
+            if self.dispatched:
+                state = Path(command[command.index('--state-dir') + 1])
+                test.assertEqual(state.parent, test.manual_root)
+                state.mkdir(mode=0o700)
+                (state / 'stage.json').write_text('{"stage":"fence-bridge"}')
+            raise D.DeployError('replace_production_failed_exit_1')
+
+
 class ManualReplacement(unittest.TestCase):
     def setUp(self):
+        for target in ('subprocess.Popen', 'socket.socket.connect',
+                       'socket.socket.connect_ex', 'socket.create_connection'):
+            guard = patch(target, side_effect=AssertionError('external execution or network forbidden'))
+            guard.start()
+            self.addCleanup(guard.stop)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name)
@@ -43,24 +81,7 @@ class ManualReplacement(unittest.TestCase):
         self.previous_configs_seen = []
 
     def run_main(self, arguments=(), fail=False, dispatched=True, output_error=False):
-        def run(command, cwd, stage, **kwargs):
-            self.calls.append((stage, command))
-            if stage in ('source_commit', 'source_commit_recheck'):
-                return self.commit
-            if stage.startswith('tracked_tree_'):
-                return ''
-            if stage == 'replace_production':
-                self.previous_configs_seen = [Path(command[index + 1]).read_bytes()
-                                              for index, value in enumerate(command[:-1])
-                                              if value == '--previous-config']
-                with D.lock(D.canonical_config_lock(self.config)):
-                    pass
-            if fail and stage == 'replace_production':
-                if dispatched:
-                    state = Path(command[command.index('--state-dir') + 1])
-                    state.mkdir(mode=0o700)
-                    (state / 'stage.json').write_text('{"stage":"fence-bridge"}')
-                raise D.DeployError('replace_production_failed_exit_1')
+        run = FakeExecutor(self, fail=fail, dispatched=dispatched)
         output_patch = (patch.object(D, 'replacement_output_file',
                                      side_effect=OSError('simulated output failure'))
                         if output_error else contextlib.nullcontext())
@@ -95,10 +116,16 @@ class ManualReplacement(unittest.TestCase):
                 self.assertEqual(log_path.parent.stat().st_mode & 0o777, 0o700)
                 self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
 
-                child = [sys.executable, '-u', '-c',
-                         'import sys; print("private stdout"); print("private stderr", file=sys.stderr); sys.exit(int(sys.argv[1]))',
-                         str(returncode)]
-                with output:
+                child = ['/fixture/child']
+                def fake_subprocess(command, **kwargs):
+                    self.assertEqual(command, child)
+                    self.assertEqual(kwargs['cwd'], self.repo)
+                    self.assertIs(kwargs['stdout'], output)
+                    self.assertEqual(kwargs['stderr'], subprocess.STDOUT)
+                    output.write(b'private stdout\nprivate stderr\n')
+                    return subprocess.CompletedProcess(command, returncode)
+
+                with output, patch.object(D.subprocess, 'run', side_effect=fake_subprocess):
                     if returncode:
                         with self.assertRaisesRegex(D.DeployError, 'replace_production_failed_exit_17'):
                             D.run(child, self.repo, 'replace_production', output=output)
@@ -109,6 +136,15 @@ class ManualReplacement(unittest.TestCase):
                 self.assertEqual(log_path.stat().st_mode & 0o777, 0o600)
                 with self.assertRaises(FileExistsError):
                     D.replacement_output_file(self.manual_root, state)
+
+    def test_external_execution_and_network_are_blocked(self):
+        with self.assertRaisesRegex(AssertionError, 'external execution or network forbidden'):
+            subprocess.Popen(['/fixture/forbidden'])
+        with socket.socket() as sock:
+            with self.assertRaisesRegex(AssertionError, 'external execution or network forbidden'):
+                sock.connect(('192.0.2.1', 22))
+        with self.assertRaisesRegex(AssertionError, 'unexpected executor stage'):
+            FakeExecutor(self)(['/fixture/unexpected'], self.repo, 'unexpected')
 
     def test_output_creation_failure_only_removes_new_attempt_before_dispatch(self):
         with self.assertRaisesRegex(OSError, 'simulated output failure'):

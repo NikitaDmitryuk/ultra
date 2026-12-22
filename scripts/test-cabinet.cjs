@@ -510,6 +510,27 @@ test("reopened member polls a reissue even when access is not pending", async ()
   assert.ok(p.timers.length > 0);
   assert.match(p.el("#app").innerHTML, /Перевыпуск выполняется/);
 });
+test("gaming location controls use relay location_id", () => {
+  const p = page(false, {});
+  const render = (state) => vm.runInContext(`gamingLocationsHTML(${JSON.stringify({locations: [{location_id: "location-1", name: "Test", ordinary_applied: true, gaming_toggle_supported: true, gaming: {state, generation: 4, applied_generation: state === "failed" ? 3 : 4, desired_enabled: false}}]})})`, p.context);
+  assert.match(render("disabled"), /data-gaming-location="location-1"/);
+  assert.match(render("failed"), /data-gaming-retry="location-1"/);
+});
+
+test("gaming controls fail closed for unsafe generation numbers", () => {
+  const p = page(false, {});
+  for (const [generation, applied] of [["9007199254740993", "0"], ["1", "9007199254740993"], ["null", "0"]]) {
+    for (const state of ["disabled", "failed"]) {
+      const json = `{"locations":[{"location_id":"location-1","name":"Test","ordinary_applied":true,"gaming_toggle_supported":true,"gaming":{"state":"${state}","generation":${generation},"applied_generation":${applied},"desired_enabled":false}}]}`;
+      const html = vm.runInContext(`gamingLocationsHTML(JSON.parse(${JSON.stringify(json)}))`, p.context);
+      assert.match(html, /номер версии состояния невозможно безопасно обработать/);
+      assert.doesNotMatch(html, /data-gaming-(location|retry)=/);
+    }
+  }
+  const safe = vm.runInContext('gamingLocationsHTML({locations:[{location_id:"ok",name:"Test",ordinary_applied:true,gaming_toggle_supported:true,gaming:{state:"disabled",generation:Number.MAX_SAFE_INTEGER,applied_generation:Number.MAX_SAFE_INTEGER,desired_enabled:false}}]})', p.context);
+  assert.match(safe, /data-gaming-generation="9007199254740991"/);
+});
+
 test("new Vultr gaming option defaults off and is carried into price confirmation", async () => {
   const p = page(false, {
     "/api/me": { is_admin: true },
@@ -923,7 +944,7 @@ test("creation errors remain visible inside the confirmation dialog", async () =
   assert.equal(p.el("#buy").disabled, false);
 });
 
-test("person charts select period and route without historical unattributed totals", async () => {
+test("person charts include dated historical unattributed traffic", async () => {
   const p = page(false, { "/api/me": { is_admin: true }, "/api/members": [] });
   await flush();
   p.context.chart = {
@@ -950,7 +971,7 @@ test("person charts select period and route without historical unattributed tota
       'personTrafficData(chart,"month").selected.length',
       p.context,
     ),
-    1,
+    2,
   );
   assert.equal(
     vm.runInContext('personTrafficData(chart,"day").buckets.length', p.context),
@@ -977,11 +998,40 @@ test("person charts select period and route without historical unattributed tota
   const html = p.el("#person-traffic").innerHTML;
   assert.ok(html.includes("30 Б"));
   assert.ok(html.includes("Потребление по дням"));
-  assert.ok(!html.includes("Старый трафик"));
-  assert.ok(!html.includes("999"));
+  assert.ok(html.includes("Старый трафик"));
 });
 
-test("traffic directions combine recreated exits without losing points or merging unrelated nodes", async () => {
+test("monthly totals include undated traffic without adding chart points", async () => {
+  const p = page(false, { "/api/me": { is_admin: true }, "/api/members": [] });
+  await flush();
+  p.context.chart = {
+    month: "2026-09", today: "2026-09-08",
+    routes: [{ tag: "unknown", name: "Старый трафик", uplink_bytes: 40, downlink_bytes: 80 }],
+    day_routes: [{ bucket: "2026-09-08", tag: "unknown", uplink_bytes: 10, downlink_bytes: 20 }],
+    hours: [{ bucket: "2026-09-08 12:00", tag: "unknown", uplink_bytes: 2, downlink_bytes: 3 }],
+  };
+  vm.runInContext('renderTrafficChart(document.querySelector("#person-traffic"),chart)', p.context);
+  let html = p.el("#person-traffic").innerHTML;
+  assert.ok(html.includes('<div class="usage-total">120 Б</div>'));
+  assert.ok(html.includes('↓ 80 Б получено'));
+  assert.ok(html.includes('↑ 40 Б отправлено'));
+  assert.ok(html.includes('Без даты: 90 Б'));
+  assert.ok(html.includes('2026-09-08: 30 Б'));
+  vm.runInContext('renderTrafficChart(document.querySelector("#person-traffic"),chart,"month","unknown")', p.context);
+  assert.ok(p.el("#person-traffic").innerHTML.includes('<div class="usage-total">120 Б</div>'));
+  p.context.chart.day_routes = [];
+  vm.runInContext('renderTrafficChart(document.querySelector("#person-traffic"),chart)', p.context);
+  html = p.el("#person-traffic").innerHTML;
+  assert.ok(html.includes('<div class="usage-total">120 Б</div>'));
+  assert.ok(html.includes('Без даты: 120 Б'));
+  assert.ok(html.includes('2026-09-08: 0 Б'));
+  vm.runInContext('renderTrafficChart(document.querySelector("#person-traffic"),chart,"day")', p.context);
+  html = p.el("#person-traffic").innerHTML;
+  assert.ok(html.includes('<div class="usage-total">5 Б</div>'));
+  assert.ok(!html.includes('Без даты'));
+});
+
+test("traffic directions keep recreated exits separate without losing points", async () => {
   const p = page(false, { "/api/me": { is_admin: true }, "/api/members": [] });
   await flush();
   p.context.chart = {
@@ -1007,14 +1057,14 @@ test("traffic directions combine recreated exits without losing points or mergin
   };
   const original = JSON.stringify(p.context.chart);
   const grouped = vm.runInContext('personTrafficData(chart,"month")', p.context);
-  assert.equal(grouped.routes.length, 4);
-  const tag = grouped.routes.find((r) => r.group === "location:XX:test city").tag;
+  assert.equal(grouped.routes.length, 5);
+  const tag = "to-exit-old";
   p.context.selectedTag = tag;
-  assert.equal(vm.runInContext('personTrafficData(chart,"month",selectedTag).selected.reduce((n,p)=>n+(p.uplink_bytes||0)+(p.downlink_bytes||0),0)', p.context), 100);
-  assert.equal(vm.runInContext('personTrafficData(chart,"day",selectedTag).selected.reduce((n,p)=>n+(p.downlink_bytes||0),0)', p.context), 5);
+  assert.equal(vm.runInContext('personTrafficData(chart,"month",selectedTag).selected.reduce((n,p)=>n+(p.uplink_bytes||0)+(p.downlink_bytes||0),0)', p.context), 30);
+  assert.equal(vm.runInContext('personTrafficData(chart,"day",selectedTag).selected.reduce((n,p)=>n+(p.downlink_bytes||0),0)', p.context), 2);
   vm.runInContext('renderTrafficChart(document.querySelector("#person-traffic"),chart,"month",selectedTag)', p.context);
   const html = p.el("#person-traffic").innerHTML;
-  assert.ok(html.includes("100 Б"));
+  assert.ok(html.includes("30 Б"));
   assert.ok(html.includes("99 Б"));
   vm.runInContext('renderTrafficChart(document.querySelector("#person-traffic"),chart)', p.context);
   assert.ok(p.el("#person-traffic").innerHTML.includes("Напрямую с bridge"));
@@ -1599,6 +1649,30 @@ test("legacy traffic responses keep per-exit limits and empty quotas render noth
   assert.equal(vm.runInContext("trafficQuotasHTML({})", p.context), "");
 });
 
+test("route budgets require confirmed separate quota across relay versions", async () => {
+  const p = page(false, { "/api/me": { is_admin: true }, "/api/members": [] });
+  await flush();
+  p.context.chart = {
+    month: "2026-09", today: "2026-09-08",
+    routes: [
+      { tag: "to-exit-shared", name: "Shared", kind: "exit", pool_scope: "vultr", monthly_bytes: 999 },
+      { tag: "exit-shared", name: "Выход 1", quota_kind: "shared", monthly_bytes: 888 },
+      { tag: "remote", name: "Выход 2", monthly_bytes: 777 },
+      { tag: "to-exit-manual", name: "Manual", monthly_bytes: 666 },
+      { tag: "exit-manual", name: "Выход 3", quota_kind: "separate", monthly_bytes: 555 },
+      { tag: "to-exit-unknown", name: "Unknown", monthly_bytes: 444 },
+    ],
+    limits: [{ exit_id: "manual", name: "Manual", state: "available", remaining_bytes: 42 }],
+    quota_pools: [{ quota_kind: "shared", state: "available", personal_limit_bytes: 333, remaining_bytes: 222 }],
+  };
+  vm.runInContext('renderTrafficChart(document.querySelector("#person-traffic"),chart)', p.context);
+  const html = p.el("#person-traffic").innerHTML;
+  for (const value of [999, 888, 777, 444]) assert.ok(!html.includes(`${value} Б`), String(value));
+  for (const value of [666, 555]) assert.ok(html.includes(`Квота хостинга ${value} Б/мес.`), String(value));
+  for (const value of [42, 333, 222]) assert.ok(html.includes(`${value} Б`), String(value));
+  assert.ok(html.includes("Общая квота"));
+});
+
 test("bridge standby uses dedicated topology and refreshes independently of operations", async () => {
   const p = page(false, {
     "/api/me": { is_admin: true },
@@ -1736,7 +1810,7 @@ test("reopening a manual config disables credential controls until Xray status i
 });
 
 test("bridge profiler runs the authenticated capture and artifact lifecycle", async () => {
-  const elements = new Map(), calls = [], timers = [], saved = [];
+  const elements = new Map(), calls = [], timers = [];
   function el(name) {
     if (!elements.has(name)) {
       const events = {};
@@ -1781,6 +1855,8 @@ test("bridge profiler runs the authenticated capture and artifact lifecycle", as
   let active = null;
   let conflict = false;
   let expired = false;
+  let pendingSend;
+  const otherID = "30d1c521-6231-4636-808b-b201456a8077";
   const response = (status, data) => ({
     ok: status < 300, status, json: async () => data,
   });
@@ -1790,10 +1866,6 @@ test("bridge profiler runs the authenticated capture and artifact lifecycle", as
     esc: String,
     document: {
       querySelector: el,
-      createElement: () => ({
-        click() { saved.push(this.download); }, remove() {},
-      }),
-      body: { append() {} },
     },
     URL: { createObjectURL: () => "blob:test", revokeObjectURL() {} },
     Date,
@@ -1818,13 +1890,10 @@ test("bridge profiler runs the authenticated capture and artifact lifecycle", as
         return response(202, { state: "running" });
       }
       if (url === path && options.method === "GET") return response(200, active);
-      if (url === path + "/artifact") {
+      if (url === path + "/send" && options.method === "POST") {
+        if (pendingSend) return await new Promise((resolve) => { pendingSend.resolve = resolve; });
         if (expired) return response(404, { error: "capture_not_found" });
-        return {
-          ok: true, status: 200,
-          headers: new Headers({ "Content-Disposition": "attachment; filename=relay-test.network.json" }),
-          blob: async () => new Blob(["{}"]),
-        };
+        return response(200, { sent: true });
       }
       throw new Error("unexpected profiler request");
     },
@@ -1869,11 +1938,34 @@ test("bridge profiler runs the authenticated capture and artifact lifecycle", as
   assert.equal(el("[data-profile-download]").hidden, false);
   el("[data-profile-download]").fire("click");
   await flush();
-  assert.deepEqual(saved, ["relay-test.network.json"]);
+  assert.match(el(".relay-profiler-message").textContent, /отправлен в личный чат/);
   expired = true;
   el("[data-profile-download]").fire("click");
   await flush();
   assert.equal(el("[data-profile-download]").hidden, true);
+  assert.match(el(".relay-profiler-status").textContent, /истёк срок хранения/);
+  active = complete;
+  expired = false;
+  el("[data-profile-refresh]").fire("click");
+  await flush();
+  el("form").fire("submit");
+  await flush();
+  active = { ...complete, id: otherID };
+  tick = timers.findLast((timer) => !timer.cancelled && timer.delay === 2000);
+  await tick.callback();
+  el('[name="capture"]').value = id;
+  el('[name="capture"]').fire("change");
+  pendingSend = {};
+  el("[data-profile-download]").fire("click");
+  await flush();
+  el('[name="capture"]').value = otherID;
+  el('[name="capture"]').fire("change");
+  pendingSend.resolve(response(404, { error: "capture_not_found" }));
+  await flush();
+  assert.match(el(".relay-profiler-status").textContent, /Готово/);
+  assert.equal(el("[data-profile-download]").hidden, false);
+  el('[name="capture"]').value = id;
+  el('[name="capture"]').fire("change");
   assert.match(el(".relay-profiler-status").textContent, /истёк срок хранения/);
   assert.ok(calls.every(({ options }) => options.headers["X-Telegram-Init-Data"] === "authorized-session"));
 });

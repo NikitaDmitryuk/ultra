@@ -160,11 +160,16 @@ func TestSpliceGetResponseStreams(t *testing.T) {
 		}
 		// The up-link POST just drains its declared body.
 		_, err := io.Copy(io.Discard, io.LimitReader(body, head.ContentLength))
+		if err != nil {
+			return err
+		}
+		_, err = conn.Write([]byte("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"))
 		return err
 	})
 	admission, server := newSpliceAdmission(t, backend, nil)
 	credential, prefix := spliceCredential(t, admission)
-	path := "/connect/" + strings.ReplaceAll(credential.String(), "-", "")
+	id := strings.ReplaceAll(credential.String(), "-", "")
+	path := "/connect/" + id
 
 	getDone := make(chan error, 1)
 	go func() {
@@ -174,6 +179,10 @@ func TestSpliceGetResponseStreams(t *testing.T) {
 			return
 		}
 		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			getDone <- errSplicef("GET status %d", resp.StatusCode)
+			return
+		}
 		body, err := io.ReadAll(resp.Body)
 		if err == nil && string(body) != strings.Join(chunks, "") {
 			err = errSplicef("GET body %q", body)
@@ -181,10 +190,15 @@ func TestSpliceGetResponseStreams(t *testing.T) {
 		getDone <- err
 	}()
 
+	waitForAdmissionSession(t, admission, id)
 	resp, err := server.Client().Post(server.URL+path, "application/octet-stream",
 		strings.NewReader(string(prefix)))
-	if err == nil {
-		_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("POST status %d", resp.StatusCode)
 	}
 	if err := <-getDone; err != nil {
 		t.Fatal(err)

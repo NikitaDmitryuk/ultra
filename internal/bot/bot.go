@@ -23,6 +23,7 @@ import (
 
 // Bot orchestrates long polling and the Mini App HTTP server.
 type Bot struct {
+	diagnosticSends     diagnosticSendState
 	self                atomic.Pointer[telegramUser]
 	telegramLastSuccess atomic.Int64
 	subscriptionCache   *subscriptionCache
@@ -153,7 +154,7 @@ func (b *Bot) Handler() http.Handler {
 	normal := withTimeout(30*time.Second, handler)
 	downloads := withTimeout(adminapi.DiagnosticsDownloadTimeout, handler)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isDiagnosticDownload(r) {
+		if isDiagnosticDownload(r) || isDiagnosticSend(r) {
 			downloads.ServeHTTP(w, r)
 			return
 		}

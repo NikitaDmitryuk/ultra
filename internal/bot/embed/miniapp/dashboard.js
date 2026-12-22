@@ -418,9 +418,11 @@ const relayProfilerErrors = {
   storage_unavailable: "Не удалось записать файл. Проверьте свободное место или удалите готовую запись.",
   rate_limited: "Подождите несколько секунд и повторите действие.",
   diagnostics_unavailable: "Профилировщик временно недоступен.",
+  delivery_failed: "Не удалось подтвердить отправку. Проверьте личный чат с ботом перед повтором: доставка могла состояться.",
+  send_in_progress: "Отправка уже выполняется. Подождите.",
 };
 
-async function relayProfilerRequest(path, { method = "GET", body, download = false } = {}) {
+async function relayProfilerRequest(path, { method = "GET", body, send = false } = {}) {
   const headers = { "X-Telegram-Init-Data": tg?.initData || "" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (method !== "GET") {
@@ -432,7 +434,7 @@ async function relayProfilerRequest(path, { method = "GET", body, download = fal
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: "no-store",
-    signal: globalThis.AbortSignal?.timeout?.(download ? 95000 : 15000),
+    signal: globalThis.AbortSignal?.timeout?.(send ? 95000 : 15000),
   });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
@@ -441,25 +443,12 @@ async function relayProfilerRequest(path, { method = "GET", body, download = fal
         ? "Откройте кабинет заново из личного чата с ботом."
         : response.status === 403
           ? "Для записи профиля нужен доступ администратора."
-          : relayProfilerErrors[data.reason || data.error] || relayProfilerErrors.diagnostics_unavailable,
+          : send && response.status >= 500
+            ? relayProfilerErrors.delivery_failed
+            : relayProfilerErrors[data.reason || data.error] || relayProfilerErrors.diagnostics_unavailable,
     ), { status: response.status });
   }
-  if (!download) return response.status === 204 ? null : response.json();
-  const attachment = response.headers.get("Content-Disposition") || "";
-  const name = attachment.match(/filename="?([\w.-]+)"?/i)?.[1];
-  if (!name) throw new Error("Сервер не вернул имя файла.");
-  return { name, blob: await response.blob() };
-}
-
-function saveRelayArtifact({ name, blob }) {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = name;
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  return response.status === 204 ? null : response.json();
 }
 
 function setupRelayProfiler(version) {
@@ -478,7 +467,7 @@ function setupRelayProfiler(version) {
       <label>Записи<select name="capture"></select></label>
       <div class="relay-profiler-status" aria-live="polite"></div>
       <div class="row wrap relay-profiler-actions">
-        <button class="btn secondary compact" data-profile-download hidden>Скачать</button>
+        <button class="btn secondary compact" data-profile-download hidden>Отправить в личный чат</button>
         <button class="btn secondary compact" data-profile-cancel hidden>Отменить запись</button>
         <button class="btn secondary compact" data-profile-delete hidden>Удалить файл</button>
       </div>
@@ -605,7 +594,7 @@ function setupRelayProfiler(version) {
     }
   }
 
-  async function perform(action) {
+  async function perform(action, captureID) {
     if (busy) return;
     busy = true;
     formState();
@@ -616,8 +605,9 @@ function setupRelayProfiler(version) {
     } catch (error) {
       if (!visible()) return;
       if (error.status === 409) await load();
-      if (error.status === 404 && selected()) {
-        updateCapture({ ...selected(), state: "expired" });
+      const failedCapture = captures.find(({ id }) => id === captureID);
+      if (error.status === 404 && failedCapture) {
+        updateCapture({ ...failedCapture, state: "expired" });
       }
       if (visible()) message.textContent = error.message;
     } finally {
@@ -655,12 +645,18 @@ function setupRelayProfiler(version) {
       updateCapture(capture);
     });
   });
-  cancel.addEventListener("click", () => void perform(deleteCapture));
-  remove.addEventListener("click", () => void perform(deleteCapture));
+  cancel.addEventListener("click", () => void perform(deleteCapture, selectedID));
+  remove.addEventListener("click", () => void perform(deleteCapture, selectedID));
   download.addEventListener("click", () => void perform(async () => {
-    const artifact = await relayProfilerRequest(`/captures/${selectedID}/artifact`, { download: true });
-    if (visible()) saveRelayArtifact(artifact);
-  }));
+    message.textContent = "Отправляем файл в личный чат…";
+    try {
+      await relayProfilerRequest(`/captures/${selectedID}/send`, { method: "POST", send: true });
+    } catch (error) {
+      if (!error.status) throw new Error(relayProfilerErrors.delivery_failed);
+      throw error;
+    }
+    if (visible()) message.textContent = "Файл отправлен в личный чат с ботом.";
+  }, selectedID));
   refresh.addEventListener("click", () => void load());
   void load();
 }

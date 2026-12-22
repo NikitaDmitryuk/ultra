@@ -5,10 +5,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NikitaDmitryuk/ultra/internal/exits"
 	"github.com/google/uuid"
 )
 
-func TestMemberTrafficAggregatesRemoteExitTags(t *testing.T) {
+func TestMemberTrafficSeparatesExitHistoryAndQuotas(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
 	members := NewMemberRepo(d)
@@ -21,12 +22,30 @@ func TestMemberTrafficAggregatesRemoteExitTags(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	exitID := uuid.NewString()
+	live, inactive, deleted, operation := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := d.Pool.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO exit_nodes(id,name,address,port,tunnel_uuid,enabled)
+		VALUES($1,'Same City','198.51.100.1',443,$3,true),
+			($2,'Same City','198.51.100.2',443,$4,false)`, live, inactive, uuid.NewString(), uuid.NewString())
+	exec(`INSERT INTO exit_traffic_budgets(exit_id,monthly_bytes,source) VALUES($1,10000,'manual'),($2,40000,'vultr')`, live, inactive)
+	exec(`INSERT INTO quota_exit_membership(exit_id,scope) VALUES($1,'vultr'),($2,'manual'),('unidentified','manual')`, deleted, exits.GamingOutboundTag(live))
+	exec(`INSERT INTO cloud_offers(id,actor,expires_at,body) VALUES($1,1,now(),'{}')`, operation)
+	exec(`INSERT INTO cloud_operations(id,state,body,occupies_slot) VALUES($1,'deleted',
+		jsonb_build_object('exit_id',$2::text,'offer',jsonb_build_object('region',jsonb_build_object('city','Same City'))),false)`,
+		operation, deleted)
+
 	now := time.Now().UTC()
 	if err := NewTrafficRepo(d).RecordSamples(ctx, []TrafficSample{
-		{UserUUID: member.UUID, CollectedAt: now, UplinkBytes: 11, ExitTag: "to-exit-" + exitID},
-		{UserUUID: member.UUID, CollectedAt: now, DownlinkBytes: 17, ExitTag: "gaming-to-exit-" + exitID},
-		{UserUUID: member.UUID, CollectedAt: now, UplinkBytes: 3, ExitTag: "to-exit-retired-node"},
+		{UserUUID: member.UUID, CollectedAt: now, UplinkBytes: 11, ExitTag: exits.OutboundTag(live)},
+		{UserUUID: member.UUID, CollectedAt: now, DownlinkBytes: 17, ExitTag: exits.GamingOutboundTag(live)},
+		{UserUUID: member.UUID, CollectedAt: now, UplinkBytes: 7, ExitTag: exits.OutboundTag(inactive)},
+		{UserUUID: member.UUID, CollectedAt: now, UplinkBytes: 3, ExitTag: exits.OutboundTag(deleted)},
+		{UserUUID: member.UUID, CollectedAt: now, DownlinkBytes: 4, ExitTag: "to-exit-unidentified"},
 		{UserUUID: member.UUID, CollectedAt: now, DownlinkBytes: 5, ExitTag: "direct"},
 	}); err != nil {
 		t.Fatal(err)
@@ -40,20 +59,36 @@ func TestMemberTrafficAggregatesRemoteExitTags(t *testing.T) {
 	for _, route := range result.Routes {
 		byTag[route.Tag] = route
 	}
-	remote, remoteOK := byTag["remote"]
-	if !remoteOK || len(result.Routes) != 2 {
-		t.Fatalf("expected one remote and one direct route, got: %+v", result.Routes)
+	if len(byTag) != 5 || result.Uplink != 21 || result.Downlink != 26 {
+		t.Fatalf("unexpected traffic summary: %+v", result)
 	}
-	if remote.Name != "Удалённые серверы" || remote.PoolScope != "" || remote.Uplink != 14 || remote.Downlink != 17 {
-		t.Fatalf("ordinary and gaming traffic were not combined as remote: %+v", remote)
+	if r := byTag[exits.OutboundTag(live)]; r.Kind != "exit" || r.Monthly != 10000 || r.Uplink != 11 || r.Downlink != 17 || r.Enabled == nil || !*r.Enabled {
+		t.Fatalf("active exit: %+v", r)
 	}
-	if len(result.DayRoutes) != 2 || result.DayRoutes[0].Tag != "direct" || result.DayRoutes[1].Tag != "remote" {
-		t.Fatalf("daily route chart did not aggregate exit tags: %+v", result.DayRoutes)
+	if r := byTag[exits.OutboundTag(inactive)]; r.Kind != "exit" || r.Monthly != 0 || r.Uplink != 7 || r.Enabled == nil || *r.Enabled {
+		t.Fatalf("disabled exit: %+v", r)
 	}
-	if len(result.Hours) != 2 {
-		t.Fatalf("hourly route chart did not aggregate exit tags: %+v", result.Hours)
+	if r := byTag[exits.OutboundTag(deleted)]; r.Kind != "deleted" || r.Name != "Same City" || r.Monthly != 0 || r.Uplink != 3 {
+		t.Fatalf("deleted exit: %+v", r)
 	}
-	if direct := byTag["direct"]; direct.Name != "Напрямую с bridge" || direct.PoolScope != "" || direct.Downlink != 5 {
-		t.Fatalf("ordinary non-exit route label changed: %+v", direct)
+	if r := byTag["unknown"]; r.Downlink != 4 {
+		t.Fatalf("unknown historical route: %+v", r)
+	}
+	for _, points := range [][]RoutePoint{result.DayRoutes, result.Hours} {
+		var up, down int64
+		if len(points) != 5 {
+			t.Fatalf("expected five separate series, got %+v", points)
+		}
+		for _, p := range points {
+			r := byTag[p.Tag]
+			if p.Uplink != r.Uplink || p.Downlink != r.Downlink {
+				t.Fatalf("point %+v differs from summary %+v", p, r)
+			}
+			up += p.Uplink
+			down += p.Downlink
+		}
+		if up != result.Uplink || down != result.Downlink {
+			t.Fatalf("chart bytes = %d/%d, expected %d/%d", up, down, result.Uplink, result.Downlink)
+		}
 	}
 }

@@ -50,6 +50,25 @@ func (b *batchStub) RecordBatch(_ context.Context, v runtimestate.TrafficBatch) 
 	}
 	return nil
 }
+
+func TestCloseReportsFinalCheckpointFailure(t *testing.T) {
+	state, err := runtimestate.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	meter := &measuredStub{next: map[string]map[string][2]int64{uuid.NewString(): {"to-exit-exit": {1, 2}}}}
+	c := NewDurable(meter, nil, userStub{}, state, nil)
+	c.Start()
+	if err = c.Close(); err == nil {
+		t.Fatal("final checkpoint failure was ignored")
+	}
+	if c.pending == nil || meter.drains != 1 {
+		t.Fatal("failed batch was not retained")
+	}
+}
 func TestDurableReplayKeepsBatchOnAmbiguousCommit(t *testing.T) {
 	state, e := runtimestate.Open(filepath.Join(t.TempDir(), "state.db"))
 	if e != nil {

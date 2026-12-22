@@ -705,7 +705,7 @@ func runBridge(
 	xrayLog string,
 	log *slog.Logger,
 	options ...bridgeOptions,
-) error {
+) (returnErr error) {
 	var opts bridgeOptions
 	if len(options) != 0 {
 		opts = options[0]
@@ -730,7 +730,12 @@ func runBridge(
 		log.Error("private runtime state unavailable; VPN closed", "code", "state_unavailable")
 		return runClosedDiagnostics(ctx, spec.AdminListen, token, runner, opts.CacheOnly)
 	}
-	defer func() { _ = state.Close() }()
+	defer func() {
+		if err := state.Close(); err != nil {
+			log.Error("runtime state close failed; buffered traffic may be lost", "code", "state_close_failed")
+			returnErr = errors.Join(returnErr, errors.New("runtime state close failed"))
+		}
+	}()
 	r := &bridgeRuntime{
 		state:        state,
 		runner:       runner,
@@ -755,6 +760,16 @@ func runBridge(
 			_ = admissionServer.Close()
 		}
 		wg.Wait()
+		if err := runner.Close(); err != nil {
+			log.Error("proxy shutdown failed; buffered traffic may be lost", "code", "proxy_shutdown_failed")
+			returnErr = errors.Join(returnErr, errors.New("proxy shutdown failed"))
+		}
+		if r.collector != nil {
+			if err := r.collector.Close(); err != nil {
+				log.Error("final stats checkpoint failed; buffered traffic may be lost", "code", "stats_checkpoint_failed")
+				returnErr = errors.Join(returnErr, errors.New("final stats checkpoint failed"))
+			}
+		}
 	}()
 	if spec.PrimaryXHTTPIsPublished() {
 		var landingListener net.Listener
@@ -813,7 +828,6 @@ func runBridge(
 	}
 	r.collector = stats.NewDurable(runner, nil, r, state, log)
 	r.collector.Start()
-	defer r.collector.Close()
 	handler := &runtimeHTTP{token: sha256.Sum256([]byte(token)), runtime: r}
 	if token != "" {
 		host, _, e := net.SplitHostPort(spec.AdminListen)
@@ -903,7 +917,6 @@ func runBridge(
 	<-child.Done()
 	cancel()
 	wg.Wait()
-	_ = runner.Close()
 	select {
 	case e := <-listenerFailure:
 		return e

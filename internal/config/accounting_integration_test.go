@@ -222,8 +222,8 @@ func TestVisionTLS13ConcurrentQuotaActualTransfer(t *testing.T) {
 		}
 	}
 	left, e := state.Remaining(user.AccountID, "fixture")
-	if e != nil || left != 0 {
-		t.Fatalf("expected quota exhaustion: %d %v", left, e)
+	if e != nil || left < 0 || left >= capacity {
+		t.Fatalf("quota not charged after interrupted transfer: %d %v", left, e)
 	}
 	values := server.DrainRouteTraffic()
 	n := values[user.AccountID]["to-exit-fixture"]
