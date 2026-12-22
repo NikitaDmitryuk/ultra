@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('tls_fence', ROOT / 'deploy/ansible/library/ultra_tunnel_tls_fence.py')
@@ -32,7 +34,7 @@ class Host:
         self.polls = 0
         self.timer = 'active'
         self.unmanaged = False
-        self.recovery_units = {}
+        self.recovery_units = {'list-unit-files': 'certbot.service static -\ncertbot.timer enabled enabled\n'}
         write(root, fence.STATE + '/pair.lock', b'')
         (root / 'etc/systemd/system').mkdir(parents=True, mode=0o700)
         service = b'[Service]\nType=oneshot\nExecStart=/usr/bin/certbot -q renew\n'
@@ -566,7 +568,8 @@ class FenceTests(unittest.TestCase):
                     suffix = '.d' if artifact == 'unit-dropin' else ''
                     host.tool.path('/etc/systemd/system/' + fence.RECOVERY_UNITS[0] + suffix).symlink_to('/missing')
                 elif artifact in ('loaded-unit', 'enabled-unit'):
-                    host.recovery_units['list-units' if artifact == 'loaded-unit' else 'list-unit-files'] = 'unexpected unit\n'
+                    host.recovery_units['list-units' if artifact == 'loaded-unit' else 'list-unit-files'] = (
+                        fence.RECOVERY_UNITS[0] + (' loaded inactive dead description\n' if artifact == 'loaded-unit' else ' static -\n'))
                 elif artifact == 'hook':
                     host.tool.path(fence.HOOK).write_bytes(host.hook + b'--reconcile\n')
                 else:
@@ -581,6 +584,65 @@ class FenceTests(unittest.TestCase):
                 self.assertFalse(host.tool.path(fence.STATE + '/blocked').exists())
                 self.assertFalse(host.tool.path(fence.STATE + '/control.lock').exists())
                 self.assertFalse(any(cmd[1] in ('stop', 'start', 'daemon-reload') for cmd in host.calls))
+
+    def test_recovery_unit_file_listing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host(Path(tmp))
+            host.tool.reject_recovery()
+            self.assertIn(['/usr/bin/systemctl', 'list-unit-files', '--no-legend', '--no-pager', '--plain'], host.calls)
+            host.recovery_units['list-unit-files'] += 'example.service static ignored\n'
+            host.tool.reject_recovery()
+            host.recovery_units['list-unit-files'] += fence.RECOVERY_UNITS[0] + '.extra.service disabled disabled\n'
+            host.tool.reject_recovery()
+            for name in fence.RECOVERY_UNITS:
+                with self.subTest(name=name):
+                    host.recovery_units['list-unit-files'] = 'certbot.timer enabled enabled\n' + name + ' disabled enabled\n'
+                    with self.assertRaisesRegex(ValueError, 'recovery_unit_present'):
+                        host.tool.reject_recovery()
+            for output in ('', 'malformed output with too many fields\n', 'certbot.timer\n',
+                           'certbot.timer invented enabled\n', 'certbot.timer enabled invented\n'):
+                with self.subTest(output=output):
+                    host.recovery_units['list-unit-files'] = output
+                    with self.assertRaisesRegex(ValueError, 'unit_unverified'):
+                        host.tool.reject_recovery()
+            host.fail = 'list-unit-files'
+            with self.assertRaisesRegex(ValueError, 'command_failed'):
+                host.tool.reject_recovery()
+
+    def test_large_unit_file_output_command_limit(self):
+        row = 'example.service disabled enabled\n'
+        argv = [sys.executable, '-c', 'import sys; sys.stdout.write(%r * 4000)' % row]
+        with mock.patch.object(fence, 'UNIT_FILE_LIST_COMMAND', argv):
+            output = fence.Fence.command(argv)
+            self.assertGreater(len(output), 65536)
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host(Path(tmp))
+            host.recovery_units['list-unit-files'] = output
+            host.tool.reject_recovery()
+        with self.assertRaisesRegex(ValueError, 'command_failed'):
+            fence.Fence.command(argv)
+        huge = [sys.executable, '-c', 'import sys; sys.stdout.write("x" * (8 * 1024 * 1024 + 1))']
+        with mock.patch.object(fence, 'UNIT_FILE_LIST_COMMAND', huge):
+            with self.assertRaisesRegex(ValueError, 'command_failed'):
+                fence.Fence.command(huge)
+
+    def test_command_timeout_kills_process_holding_stdout_open(self):
+        argv = [sys.executable, '-c', 'import time; time.sleep(60)']
+        processes = []
+        popen = subprocess.Popen
+
+        def start(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            processes.append(process)
+            return process
+        with mock.patch.object(fence.selectors.DefaultSelector, 'select', return_value=[]) as select, \
+                mock.patch.object(fence.subprocess, 'Popen', side_effect=start):
+            with self.assertRaisesRegex(ValueError, 'command_failed'):
+                fence.Fence.command(argv)
+        select.assert_called_once()
+        process = processes[0]
+        self.assertIsNotNone(process.poll())
+        self.assertTrue(process.stdout.closed)
 
     def test_bootstrap_preflight_clean_retry_and_busy_lock(self):
         with tempfile.TemporaryDirectory() as tmp:

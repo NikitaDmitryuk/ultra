@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import selectors
 import shlex
 import stat
 import subprocess
@@ -27,6 +28,11 @@ STATE = '/var/lib/ultra-tunnel-tls'
 HOOK = '/etc/letsencrypt/renewal-hooks/deploy/ultra-tunnel'
 UNITS = ('certbot.service', 'certbot.timer')
 RECOVERY_UNITS = ('ultra-tunnel-tls-reconcile.service', 'ultra-tunnel-tls-reconcile.timer')
+UNIT_FILE_STATES = frozenset(('enabled', 'enabled-runtime', 'linked', 'linked-runtime', 'alias',
+                              'masked', 'masked-runtime', 'static', 'disabled', 'indirect',
+                              'generated', 'transient', 'bad'))
+UNIT_FILE_PRESETS = frozenset(('enabled', 'disabled', 'ignored', '-'))
+UNIT_FILE_LIST_COMMAND = ['/usr/bin/systemctl', 'list-unit-files', '--no-legend', '--no-pager', '--plain']
 HOOK_FENCE = b'''# The root-only lock is provisioned with the hook. Hold it through both moves
 # and service restart; an installer snapshot must observe one complete pair.
 exec 9<>/var/lib/ultra-tunnel-tls/pair.lock
@@ -109,10 +115,33 @@ class Fence:
 
     @staticmethod
     def command(argv):
-        result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
-        if result.returncode or len(result.stdout) > 65536:
-            raise ValueError('tunnel_fence_command_failed')
-        return result.stdout.decode()
+        limit = 8 * 1024 * 1024 if argv == UNIT_FILE_LIST_COMMAND else 65536
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 30
+        data = bytearray()
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise ValueError('tunnel_fence_command_failed')
+                    chunk = os.read(process.stdout.fileno(), min(65536, limit + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > limit:
+                        raise ValueError('tunnel_fence_command_failed')
+            if process.wait(timeout=max(0, deadline - time.monotonic())):
+                raise ValueError('tunnel_fence_command_failed')
+            return data.decode()
+        except (subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+            raise ValueError('tunnel_fence_command_failed') from exc
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            process.stdout.close()
 
     def parents(self, path, relay=False):
         for parent in (path.parent, *path.parent.parents):
@@ -267,11 +296,21 @@ class Fence:
             for directory in ('/etc/systemd/system', '/run/systemd/system', '/usr/lib/systemd/system', '/lib/systemd/system'):
                 if any(os.path.lexists(self.path(directory + '/' + name + suffix)) for suffix in ('', '.d')):
                     raise ValueError('tunnel_fence_recovery_unit_present')
-        for action in ('list-units', 'list-unit-files'):
-            argv = ['/usr/bin/systemctl', action, '--no-legend', '--no-pager', '--plain']
-            if action == 'list-units':
-                argv.append('--all')
-            if self.runner(argv + ['--', *RECOVERY_UNITS]).strip():
+        argv = ['/usr/bin/systemctl', 'list-units', '--no-legend', '--no-pager', '--plain', '--all']
+        if self.runner(argv + ['--', *RECOVERY_UNITS]).strip():
+            raise ValueError('tunnel_fence_recovery_unit_present')
+        output = self.runner(UNIT_FILE_LIST_COMMAND)
+        rows = output.splitlines()
+        if not rows:
+            raise ValueError('tunnel_fence_unit_unverified')
+        for row in rows:
+            fields = row.split()
+            if (len(fields) not in (2, 3)
+                    or not re.fullmatch(r'[^\s/]+\.[A-Za-z]+', fields[0])
+                    or fields[1] not in UNIT_FILE_STATES
+                    or (len(fields) == 3 and fields[2] not in UNIT_FILE_PRESETS)):
+                raise ValueError('tunnel_fence_unit_unverified')
+            if fields[0] in RECOVERY_UNITS:
                 raise ValueError('tunnel_fence_recovery_unit_present')
 
     def bootstrap_preflight(self, domain):
