@@ -241,7 +241,12 @@ func deleteGamingCredentials(ctx context.Context, q *sqlc.Queries, locationID st
 
 type gamingMutation func(*sqlc.Queries, *GamingOperation) error
 
-func (r *RouteRepo) advanceGamingOperation(ctx context.Context, locationID string, generation int64, mutate gamingMutation) (GamingOperation, error) {
+func (r *RouteRepo) advanceGamingOperation(
+	ctx context.Context,
+	locationID string,
+	generation int64,
+	mutate gamingMutation,
+) (GamingOperation, error) {
 	return r.changeGamingOperation(ctx, locationID, func(q *sqlc.Queries, op *GamingOperation) error {
 		if generation != op.Generation {
 			return ErrGamingGenerationConflict

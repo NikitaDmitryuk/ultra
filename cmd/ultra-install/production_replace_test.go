@@ -47,6 +47,22 @@ func TestReplacementIncludesFormerConfiguredHosts(t *testing.T) {
 	}
 }
 
+func TestReplacementRejectsEquivalentIPv6Targets(t *testing.T) {
+	p := &installplan.InstallPlan{
+		SSH:      installplan.SSHConfig{Identity: "/keys/current"},
+		Bridge:   installplan.BridgeConfig{SSHHost: "2001:db8::1"},
+		Exits:    []installplan.ExitNode{{SSHHost: "2001:0db8:0:0:0:0:0:1"}},
+		Database: installplan.DatabaseConfig{PrimaryHost: "2001:db8::2"},
+	}
+	if _, err := replacementTargets(p); err == nil || err.Error() != "replacement_duplicate_target" {
+		t.Fatalf("equivalent IPv6 targets accepted: %v", err)
+	}
+	p.Exits[0].SSHHost = "2001:0db8:0:0:0:0:0:2"
+	if _, err := replacementTargets(p); err == nil || err.Error() != "replacement_primary_in_destructive_inventory" {
+		t.Fatalf("equivalent IPv6 primary accepted: %v", err)
+	}
+}
+
 func TestProductionReplacementRequiresPinnedInputsAndRejectsLegacyGates(t *testing.T) {
 	if err := runProductionReplacement(nil, io.Discard); err == nil || err.Error() != "replacement_absolute_paths_required" {
 		t.Fatalf("missing pinned inputs: %v", err)
@@ -106,7 +122,7 @@ func TestProductionReplacementOrderAndFailClosedJournalRetirement(t *testing.T) 
 	ctx := context.Background()
 	targets := []replacementTarget{{Role: "bridge"}, {Role: "exit-0"}}
 	primary := replacementPrimary{SystemIdentifier: "123", Database: "fixture", DatabaseOID: 42, Migrations: "1,2"}
-	for _, failure := range []string{"", "discover-exit-0", "prepare-ssh-primary", "prepare-ssh-exit-0", "sessions-before-fence-bridge", "sessions-before-fence-exit-0", "sessions-before-fence-primary", "fence-exit-0", "clean-exit-0", "bootstrap", "changed-schema", "quiescence-before-cleanup-exit-0", "quiescence-before-cleanup-primary", "quiescence-after-cleanup-bridge", "quiescence-before-journal-primary"} {
+	for _, failure := range []string{"", "discover-exit-0", "prepare-ssh-primary", "prepare-ssh-exit-0", "sessions-before-fence-bridge", "sessions-before-fence-exit-0", "sessions-before-fence-primary", "fence-exit-0", "clean-exit-0", "bootstrap", "changed-schema", "quiescence-before-cleanup-exit-0", "quiescence-before-cleanup-primary", "quiescence-before-clean-exit-0-primary", "quiescence-after-cleanup-bridge", "quiescence-before-journal-primary"} {
 		t.Run(failure, func(t *testing.T) {
 			var events []string
 			retired := false
@@ -195,7 +211,13 @@ func TestProductionReplacementOrderAndFailClosedJournalRetirement(t *testing.T) 
 					"quiescence-before-cleanup-bridge",
 					"quiescence-before-cleanup-exit-0",
 					"quiescence-before-cleanup-primary",
+					"quiescence-before-clean-bridge-bridge",
+					"quiescence-before-clean-bridge-exit-0",
+					"quiescence-before-clean-bridge-primary",
 					"clean-bridge",
+					"quiescence-before-clean-exit-0-bridge",
+					"quiescence-before-clean-exit-0-exit-0",
+					"quiescence-before-clean-exit-0-primary",
 					"clean-exit-0",
 					"quiescence-after-cleanup-bridge",
 					"quiescence-after-cleanup-exit-0",
@@ -228,6 +250,13 @@ func TestProductionReplacementOrderAndFailClosedJournalRetirement(t *testing.T) 
 				for _, event := range events {
 					if strings.HasPrefix(event, "clean-") {
 						t.Fatal("cleanup preceded verified session/transaction census")
+					}
+				}
+			}
+			if failure == "quiescence-before-clean-exit-0-primary" {
+				for _, event := range events {
+					if event == "clean-exit-0" {
+						t.Fatal("second cleanup followed failed renewed primary census")
 					}
 				}
 			}
@@ -454,10 +483,11 @@ func TestProductionReplacementQuiescenceDiagnostics(t *testing.T) {
 }
 
 func TestProductionReplacementRemoteFencingAndCleanupIdempotence(t *testing.T) {
-	program := `import tempfile,pathlib,os,sys,subprocess,types,shutil,json
+	program := `import tempfile,pathlib,os,sys,subprocess,types,shutil,json,signal,pwd,time,fcntl,ctypes
 root=pathlib.Path(tempfile.mkdtemp(prefix='replacement-fixture-'))
 try:
- for p in ('etc/systemd/system','etc/systemd/system/multi-user.target.wants','etc/ultra-relay','etc/ultra-db-tunnel','proc','sys/fs/cgroup','run/systemd/transient','opt','var/lib','usr/local/bin'):(root/p).mkdir(parents=True,exist_ok=True)
+ for p in ('etc/systemd/system','etc/systemd/system/multi-user.target.wants','etc/ultra-relay','etc/ultra-db-tunnel','proc','sys/fs/cgroup','run/systemd/transient','opt','var/lib/ultra-relay','usr/local/bin'):(root/p).mkdir(parents=True,exist_ok=True)
+ journal=root/'var/lib/ultra-relay/runtime.db';journal.write_bytes(b'fixture-accounting-journal'.ljust(4096,b'x'))
  (root/'etc/ultra-relay/fullchain.pem').write_text('fixture-certificate')
  (root/'etc/ultra-relay/privkey.pem').write_text('fixture-key')
  (root/'etc/ultra-db-tunnel/id_ed25519').write_text('fixture-tunnel-key')
@@ -466,31 +496,141 @@ try:
  (root/'etc/systemd/system/multi-user.target.wants/ultra-relay.service').symlink_to('../ultra-relay.service')
  replica_link=root/'etc/systemd/system/multi-user.target.wants/ultra-postgres-replica.service';replica_link.symlink_to('../ultra-postgres-replica.service')
  worker=root/'proc/200';worker.mkdir();(worker/'cmdline').write_bytes(b'/usr/local/bin/ultra-install\0operator-upgrade\0');(worker/'stat').write_text('200 (ultra-install) S '+'0 '*18+'123')
- active=True
+ active=True;relay='ultra-relay.service';unit_dir=root/'etc/systemd/system'
+ (unit_dir/relay).write_text('fixture-relay-unit')
+ (root/'etc/ultra-relay/spec.json').write_text('{"role":"bridge"}')
+ binary=root/'usr/local/bin/ultra-relay';binary.write_bytes(b'fixture-binary')
+ proc=root/'proc/300';proc.mkdir();(proc/'exe').symlink_to(binary)
+ (proc/'status').write_text('Uid: 900 900 900 900\n')
+ (proc/'cmdline').write_bytes(os.fsencode(binary)+b'\0-spec\0'+os.fsencode(root/'etc/ultra-relay/spec.json')+b'\0')
+ boot=root/'proc/sys/kernel/random/boot_id';boot.parent.mkdir(parents=True);boot.write_text('1'*32)
+ read_stat=os.stat;read_fstat=os.fstat
+ def as_root(st):
+  return types.SimpleNamespace(**{k:getattr(st,k) for k in dir(st) if k.startswith('st_') and k!='st_uid'},st_uid=0)
+ os.stat=lambda p,*a,**kw: as_root(read_stat(p,*a,**kw))
+ os.fstat=lambda fd: as_root(read_fstat(fd))
+ pwd.getpwnam=lambda name:types.SimpleNamespace(pw_uid=900,pw_gid=900)
+ timer=[1000000000]
+ time.monotonic_ns=lambda:timer[0]
+ time.monotonic=lambda:timer[0]/1000000000
+ time.sleep=lambda seconds:timer.__setitem__(0,timer[0]+int(seconds*1000000000))
+ os.pidfd_open=lambda pid:os.open(proc/'status',os.O_RDONLY)
+ behavior='unsupported';fence_calls=[];foreign_unit=False
+ def terminate(fd,sig):
+  global active
+  assert sig==signal.SIGTERM and (unit_dir/relay).is_symlink()
+  assert json.loads((unit_dir/'.ultra-replacement-bridge.json').read_text())['phase']=='pending'
+  fence_calls.append('term');active=False;shutil.rmtree(proc)
+  if behavior=='interrupted':raise KeyboardInterrupt
+ signal.pidfd_send_signal=terminate
+ def pin(*args):return 0
+ ctypes.CDLL=lambda _:types.SimpleNamespace(sd_bus_open_system=pin,sd_bus_call_method=pin)
  def run(args,**kw):
   global active
   rc=0
   if args[0]=='ip':out='[{"addr_info":[{"local":"192.0.2.10"}]}]'
-  elif args[1]=='list-units':out='ultra-deploy-'+('a'*64)+'.service loaded active running fixture\nultra-postgres-replica.service loaded active running fixture\n'
+  elif '/fd/' in args[0]:out=json.dumps([] if behavior=='unsupported' else ['manual-update-checkpoint-v1'])
+  elif args[0]=='journalctl':
+   assert '--boot' in args and '_TRANSPORT=stdout' in args
+   match=dict(x.split('=',1) for x in args if x.startswith(('_','MESSAGE=')))
+   match['__MONOTONIC_TIMESTAMP']=str(timer[0]//1000)
+   if behavior=='wrong-invocation':match['_SYSTEMD_INVOCATION_ID']='5'*32
+   out=json.dumps(match) if behavior!='missing' else ''
+  elif args[1]=='list-units':out='ultra-deploy-'+('a'*64)+'.service loaded active running fixture\nultra-postgres-replica.service loaded active running fixture\n'+('ultra-foreign.service loaded active running fixture\n' if foreign_unit else '')
   elif args[1]=='list-unit-files':out='';rc=1
-  elif args[1]=='show':out='LoadState='+('loaded' if active or (root/'etc/systemd/system'/args[2]).is_symlink() else 'not-found')+'\nActiveState='+('active' if active else 'inactive')+'\nMainPID='+('200' if active else '0')+'\nControlPID=0\nControlGroup=\n'
-  else:active=False;out=''
+  elif args[1]=='show':
+   name=args[2];is_relay=name==relay;path=unit_dir/name;running=is_relay and active
+   props=dict(LoadState='masked' if path.is_symlink() else 'loaded' if path.exists() else 'not-found',ActiveState='active' if running else 'inactive',SubState='running' if running else 'dead',MainPID='300' if running else '0',ControlPID='0',ControlGroup='/system.slice/'+relay if running else '',Job='')
+   if is_relay:props.update(InvocationID='2'*32,ExecMainPID='300',ExecMainStartTimestampMonotonic='10',ExecMainExitTimestampMonotonic=str(timer[0]//1000),ExecMainCode='1',ExecMainStatus='0',Result='success',KillMode='control-group',KillSignal='15',ExecStop='',ExecStopPost='',StandardError='inherit',StandardOutput='journal')
+   out='\n'.join(k+'='+v for k,v in props.items())
+  else:
+   assert relay not in args, args
+   out=''
   return types.SimpleNamespace(returncode=rc,stdout=out,stderr='')
  subprocess.run=run
  os.geteuid=lambda:0
  os.kill=lambda pid,sig:shutil.rmtree(root/'proc'/str(pid))
  source=sys.stdin.read()
  for path in ('/etc','/proc','/sys/fs/cgroup','/run','/opt','/var/lib','/usr/local/bin','/usr/lib','/lib'):source=source.replace("'"+path,"'"+str(root)+path)
- for mode in ('discover','fence','clean','clean'):
-  sys.argv=['fixture',mode,'bridge','b'*64,'192.0.2.40','[]']
-  exec(compile(source,'<replacement-host>','exec'),{})
+ def execute(mode,code=None,role='bridge',expected=True):
+  sys.argv=['fixture',mode,role,'b'*64,'192.0.2.40','[]',str(expected).lower()]
+  ns={}
+  try:exec(compile(source,'<replacement-host>','exec'),ns)
+  except ValueError as e:assert str(e)==code,(str(e),code)
+  else:assert code is None,code
+  finally:
+   if 'directory' in ns:os.close(ns['directory'])
+   sys.excepthook=sys.__excepthook__
+ foreign_unit=True
+ execute('discover','replacement_unknown_ultra_unit')
+ assert not (unit_dir/relay).is_symlink() and not fence_calls
+ foreign_unit=False
+ execute('discover','replacement_worker_requires_shutdown')
+ assert worker.exists()
+ for command in (b'/usr/bin/ansible-playbook\0foreign.yml\0',b'/usr/bin/python3\0/opt/ultra-recovery/reconcile.py\0',b'/usr/local/bin/ultra-install-linux-amd64\0'):
+  (worker/'cmdline').write_bytes(command)
+  execute('discover','replacement_worker_requires_shutdown')
+  assert worker.exists()
+ shutil.rmtree(worker)
+ foreign_unit=True
+ # A lookalike DB tunnel name is not an exempt retained unit.
+ previous_run=subprocess.run
+ def lookalike(args,**kw):
+  result=previous_run(args,**kw)
+  if len(args)>1 and args[1]=='list-units':result.stdout='ultra-db-tunnel.extra.service loaded active running fixture\n'
+  return result
+ subprocess.run=lookalike
+ execute('discover','replacement_unknown_ultra_unit')
+ subprocess.run=previous_run;foreign_unit=False
+ # Discovery must not parse or depend on the disposable legacy journal.
+ journal.unlink();execute('discover')
+ for data in (b'',b'broken',b'fixture-accounting-journal'.ljust(4096,b'x')):
+  journal.write_bytes(data);execute('discover')
+ assert not (unit_dir/relay).is_symlink() and not fence_calls
+ # Synthetic foreign ownership and a mount table with a nested bind mount:
+ # the fail-closed gate must run before inspecting or changing either.
+ foreign=root/'opt/ultra-ansible/foreign';foreign.mkdir(parents=True)
+ (foreign/'data').write_text('foreign-data')
+ mountinfo=root/'proc/self/mountinfo';mountinfo.parent.mkdir(parents=True)
+ mountinfo.write_text('42 1 8:1 /foreign '+str(foreign)+' rw - ext4 /dev/fixture rw\n')
+ pgdata=root/'var/lib/postgresql/16/ultra-replica';pgdata.mkdir(parents=True)
+ (pgdata/'PG_VERSION').write_text('fixture-db')
+ foreign_unit_path=unit_dir/'ultra-bot.service';foreign_unit_path.write_text('foreign-unit')
+ # Manual preparation or a non-bridge role must not bypass the ownership gate.
+ # In particular, exit TLS and retained DB objects are not cleanup authority.
+ for role,retained in (('bridge',True),('exit-0',False),('former-0',False)):
+  for mode in ('fence','clean'):
+   execute(mode,'replacement_ownership_boundary_unverified',role,retained)
+ assert not (unit_dir/relay).is_symlink() and not fence_calls
+ assert (foreign/'data').read_text()=='foreign-data' and mountinfo.exists()
+ assert (pgdata/'PG_VERSION').read_text()=='fixture-db' and foreign_unit_path.read_text()=='foreign-unit'
+ mountinfo.write_text('1 0 8:1 / / rw - ext4 /dev/fixture rw\n')
+ # Exercise the legacy implementation only in this synthetic fixture.
+ source=source.replace("need(mode=='discover','replacement_ownership_boundary_unverified')",'')
+ behavior='interrupted'
+ execute('discover')
+ try:execute('fence')
+ except KeyboardInterrupt:pass
+ else:raise AssertionError('interruption expected')
+ assert fence_calls==['term'] and (unit_dir/relay).is_symlink()
+ execute('clean','replacement_bridge_checkpoint_unverified')
+ for broken in ('missing','wrong-invocation'):
+  behavior=broken;execute('fence','replacement_bridge_checkpoint_unverified')
+  assert fence_calls==['term'] and (unit_dir/relay).is_symlink()
+ behavior='ok'
+ execute('fence')
+ mountinfo.write_text('1 0 8:1 / / rw - ext4 /dev/fixture rw\n42 1 8:1 /foreign '+str(foreign)+' rw - ext4 /dev/fixture rw\n')
+ execute('clean','replacement_cleanup_mount_present')
+ assert (foreign/'data').read_text()=='foreign-data' and (pgdata/'PG_VERSION').read_text()=='fixture-db'
+ mountinfo.write_text('1 0 8:1 / / rw - ext4 /dev/fixture rw\n')
+ for mode in ('fence','clean','clean'):
+  execute(mode)
   mask=root/'etc/systemd/system'/('ultra-deploy-'+('a'*64)+'.service')
-  if mode=='discover':
-   assert not mask.exists()
-   continue
+  assert (unit_dir/relay).is_symlink() and fence_calls==['term']
   assert mask.is_symlink() and os.readlink(mask)=='/dev/null'
   assert (root/'etc/ultra-relay/fullchain.pem').read_text()=='fixture-certificate'
   assert (root/'etc/ultra-db-tunnel/id_ed25519').read_text()=='fixture-tunnel-key'
+  assert journal.read_bytes()==b'fixture-accounting-journal'.ljust(4096,b'x')
   assert replica_unit.read_text()=='fixture-retained-replica-unit'
   assert replica_link.is_symlink() and os.readlink(replica_link)=='../ultra-postgres-replica.service'
   if mode=='clean':
@@ -501,12 +641,146 @@ try:
    inode=(root/'etc/ultra-relay/exit_nodes.bootstrap.json').stat().st_ino
    if 'old_inode' in globals():assert inode==old_inode
    old_inode=inode
+ with journal.open('rb') as f:
+  fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+  execute('clean','replacement_bridge_journal_busy')
+ journal.write_bytes(b'changed'.ljust(4096,b'x'))
+ execute('clean','replacement_bridge_journal_changed')
 finally:shutil.rmtree(root)
 `
 	cmd := exec.Command("python3", "-c", program)
 	cmd.Stdin = strings.NewReader(replacementHostProgram)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("remote fixture: %v\n%s", err, out)
+	}
+}
+
+func TestReplacementMountAdmission(t *testing.T) {
+	program := `import os,re,sys,tempfile,pathlib
+exec(sys.stdin.read())
+with tempfile.TemporaryDirectory() as d:
+ p=pathlib.Path(d)/'mountinfo'
+ def check(rows,target,expected=None):
+  p.write_text(rows)
+  try:require_no_mounts(target,p)
+  except ValueError as e:assert str(e)==expected,(str(e),expected)
+  else:assert expected is None,expected
+ root='1 0 8:1 / / rw - ext4 /dev/fixture rw\n'
+ check(root,'/opt/ultra')
+ check(root+'2 1 8:1 /foreign /opt/ultra/data rw - ext4 /dev/fixture rw\n','/opt/ultra','replacement_cleanup_mount_present')
+ check(root+'2 1 8:1 /foreign /opt/ultra rw - ext4 /dev/fixture rw\n','/opt/ultra','replacement_cleanup_mount_present')
+ check(root+'2 1 8:1 /foreign /opt/ultra\\040space/data rw - ext4 /dev/fixture rw\n','/opt/ultra space','replacement_cleanup_mount_present')
+ check(root+'2 1 8:1 /foreign /opt/ultra-other rw - ext4 /dev/fixture rw\n','/opt/ultra')
+ check(root+'malformed\n','/opt/ultra','replacement_mountinfo_unavailable')
+ check(root+'2 1 8:1 / /elsewhere rw optional extra -\n','/opt/ultra','replacement_mountinfo_unavailable')
+ check(root+'1 1 8:1 / /elsewhere rw - ext4 /dev/fixture rw\n','/opt/ultra','replacement_mountinfo_unavailable')
+ check(root+'0 1 8:1 / /elsewhere rw - ext4 /dev/fixture rw\n','/opt/ultra','replacement_mountinfo_unavailable')
+ check(root+'2 1 8:1 / /elsewhere rw shared:1 - ext4 /dev/fixture rw\n','/opt/ultra')
+ check('2 1 8:1 / /elsewhere rw - ext4 /dev/fixture rw\n','/opt/ultra','replacement_mountinfo_unavailable')
+ p.write_bytes(root.encode()+b'2 1 8:1 / /opt/ultra/\xff rw - ext4 /dev/fixture rw\n')
+ try:require_no_mounts('/opt/ultra',p)
+ except ValueError as e:assert str(e)=='replacement_cleanup_mount_present'
+ else:raise AssertionError('non-UTF8 mount missed')
+ check(root+'2 1 8:1 / /opt/ultra/\u00a0child rw - ext4 /dev/fixture rw\n','/opt/ultra','replacement_cleanup_mount_present')
+ check(root+'2 1 8:1 / /elsewhere/\u2028child rw - ext4 /dev/fixture rw\n','/opt/ultra')
+ check(root+'2 1 8:1 / /opt/ultra\\777x rw - ext4 /dev/fixture rw\n','/opt/ultra','replacement_mountinfo_unavailable')
+ check('','/opt/ultra','replacement_mountinfo_unavailable')
+ p.unlink()
+ try:require_no_mounts('/opt/ultra',p)
+ except ValueError as e:assert str(e)=='replacement_mountinfo_unavailable'
+ else:raise AssertionError('missing mountinfo accepted')
+`
+	cmd := exec.Command("python3", "-c", program)
+	cmd.Stdin = strings.NewReader(replacementMountDefinitions)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mount fixture: %v\n%s", err, out)
+	}
+}
+
+func TestReplacementDropinAdmission(t *testing.T) {
+	program := `import os,re,sys,stat,tempfile
+from pathlib import Path
+exec(sys.stdin.read())
+with tempfile.TemporaryDirectory() as d:
+ root=Path(d);mountinfo=root/'mountinfo';mountinfo.write_text('1 0 8:1 / / rw - ext4 /dev/fixture rw\n')
+ original=require_no_mounts
+ def require_no_mounts(path):return original(path,mountinfo)
+ names=['ultra-relay.service','ultra-bot.service','ultra-ansible-controller.service']
+ validate_dropins(root,names)
+ relay=root/'ultra-relay.service.d';relay.mkdir();(relay/'automation.conf').write_text('fixture')
+ validate_dropins(root,names)
+ def rejected():
+  try:validate_dropins(root,names)
+  except ValueError as e:assert str(e)=='replacement_unknown_unit_dropin'
+  else:raise AssertionError('unknown drop-in accepted')
+ (relay/'foreign.conf').write_text('fixture');rejected();(relay/'foreign.conf').unlink()
+ (relay/'automation.conf').unlink();(relay/'automation.conf').symlink_to('/dev/null');rejected()
+`
+	cmd := exec.Command("python3", "-c", program)
+	cmd.Stdin = strings.NewReader(replacementMountDefinitions + replacementDropinDefinitions)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("drop-in fixture: %v\n%s", err, out)
+	}
+}
+
+func TestReplacementFenceAdmissionModel(t *testing.T) {
+	program := `import sys
+exec(sys.stdin.read())
+name='ultra-relay.service';managed={name}
+base=dict(LoadState='loaded',ActiveState='inactive',SubState='dead',MainPID='0',ControlPID='0',ControlGroup='',Job='',ExecStop='',ExecStopPost='',KillMode='control-group',Requires='',Requisite='',BindsTo='',PartOf='',Conflicts='',RequiredBy='',RequisiteOf='',BoundBy='',ConsistsOf='',ConflictedBy='',TriggeredBy='',Triggers='')
+assert fence_admit_unit(name,base,[],managed)
+def reject(changes,code,pids=None,units=managed):
+ p=dict(base);p.update(changes)
+ try:fence_admit_unit(name,p,[] if pids is None else pids,units)
+ except ValueError as e:assert str(e)==code,(str(e),code)
+ else:raise AssertionError(code)
+for key in ('ExecStop','ExecStopPost'):reject({key:'/bin/false'},'replacement_fence_stop_hook_forbidden')
+for key in ('Requires','Requisite','BindsTo','PartOf','Conflicts','RequiredBy','RequisiteOf','BoundBy','ConsistsOf','ConflictedBy','TriggeredBy','Triggers'):reject({key:'ssh.service'},'replacement_fence_dependencies_unsupported')
+reject({'Job':'24/start'},'replacement_fence_job_pending')
+reject({'KillMode':'none'},'replacement_fence_kill_mode_unsupported')
+reject({'ActiveState':'active','SubState':'running','MainPID':'123'},'replacement_fence_unit_not_idle')
+reject({'ControlGroup':'/system.slice/ssh.service'},'replacement_fence_cgroup_unsupported')
+reject({},'replacement_fence_cgroup_not_empty',[12])
+reject({},'replacement_fence_cgroup_unavailable',['12'])
+reject({},'replacement_fence_unit_unknown',units=set())
+p=dict(base);del p['ExecStop']
+try:fence_admit_unit(name,p,[],managed)
+except ValueError as e:assert str(e)=='replacement_fence_properties_unavailable'
+else:raise AssertionError('missing properties accepted')
+`
+	cmd := exec.Command("python3", "-c", program)
+	cmd.Stdin = strings.NewReader(replacementFenceAdmissionDefinitions)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fence admission model: %v\n%s", err, out)
+	}
+}
+
+func TestReplacementHostReceiptRequiresBridgeCheckpoint(t *testing.T) {
+	for _, tc := range []struct {
+		mode, checkpoint string
+		bridge, accepted bool
+	}{
+		{"discover", "unassessed", true, true},
+		{"fence", "unassessed", true, false},
+		{"clean", "unassessed", false, false},
+		{"discover", "running", true, true},
+		{"discover", "pending", true, true},
+		{"fence", "pending", true, false},
+		{"fence", "verified", true, true},
+		{"fence", "not-required", true, false},
+		{"clean", "running", true, false},
+		{"clean", "", true, false},
+		{"clean", "empty", true, true},
+		{"clean", "not-required", false, true},
+	} {
+		raw := mustReplacementJSON(map[string]string{"state": tc.mode, "binding": "fixture", "bridge_checkpoint": tc.checkpoint})
+		if err := validateReplacementHostReceipt(raw, tc.mode, "fixture", tc.bridge); (err == nil) != tc.accepted {
+			t.Errorf("%+v: %v", tc, err)
+		}
+	}
+	if err := validateReplacementHostReceipt([]byte(`{"code":"replacement_bridge_checkpoint_unsupported"}`), "discover", "fixture", true); err == nil ||
+		err.Error() != "replacement_bridge_checkpoint_unsupported" {
+		t.Fatalf("missing actionable legacy diagnostic: %v", err)
 	}
 }
 

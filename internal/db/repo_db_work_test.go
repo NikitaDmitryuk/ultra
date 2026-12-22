@@ -85,8 +85,8 @@ func TestBatchSetWritesPreserveDestinationsAndBoundStatements(t *testing.T) {
 	if err := repo.RecordBatch(ctx, batch); err != nil {
 		t.Fatal(err)
 	}
-	if got := counter.count.Load(); got != 11 {
-		t.Fatalf("31 samples used %d statements; want 11", got)
+	if got := counter.count.Load(); got != 12 {
+		t.Fatalf("31 samples used %d statements; want 12", got)
 	}
 	var up, down, charge int64
 	if err := d.Pool.QueryRow(ctx, `SELECT uplink_bytes,downlink_bytes,charged_bytes FROM account_exit_usage WHERE account_id=$1 AND exit_id='exit' AND period='2026-01'`, u.AccountID).Scan(&up, &down, &charge); err != nil ||

@@ -403,7 +403,7 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 	receiverDB := &db.DB{Pool: receiverPool, Queries: sqlc.New(receiverPool)}
 	receiver := &loadTrafficReceiver{TrafficRepo: db.NewTrafficRepo(receiverDB)}
 	var shippingMu sync.Mutex
-	collector := stats.NewDurable(runner, receiver, loadUsers(users), store, nil)
+	collector := stats.NewDurable(runner, receiver, store, nil)
 	work, cancelWork := context.WithCancel(context.Background())
 	var background sync.WaitGroup
 	flows, cancelFlows := context.WithCancel(context.Background())
@@ -765,7 +765,7 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	finalCollector := stats.NewDurable(runner, receiver, loadUsers(users), store, nil)
+	finalCollector := stats.NewDurable(runner, receiver, store, nil)
 	if err = finalCollector.Replay(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -802,7 +802,3 @@ func TestFiveClientsDuringDurableShippingArtifactCopyAndFailover(t *testing.T) {
 		actual,
 	)
 }
-
-type loadUsers []auth.User
-
-func (u loadUsers) List() []auth.User { return u }

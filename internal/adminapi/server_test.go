@@ -3,6 +3,7 @@ package adminapi
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -126,6 +127,29 @@ func newHTTPTestServer(t *testing.T, users auth.UserManager, spec *config.Spec) 
 		t.Fatalf("NewServer: %v", err)
 	}
 	return httptest.NewServer(s.authMiddleware(s.mux))
+}
+
+func TestMutationRequiresAuthenticationWithoutSideEffects(t *testing.T) {
+	mgr := newFakeUserManager()
+	ts := newHTTPTestServer(t, mgr, nil)
+	defer ts.Close()
+	req, err := http.NewRequest(http.MethodPatch, ts.URL+"/v1/users/u1", bytes.NewBufferString(`{"name":"Changed"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			t.Errorf("close response body: %v", err)
+		}
+	}()
+	if resp.StatusCode != http.StatusUnauthorized || mgr.renameCalls != 0 || mgr.users["u1"].Name != "Alice" {
+		t.Fatalf("status=%d rename calls=%d name=%q", resp.StatusCode, mgr.renameCalls, mgr.users["u1"].Name)
+	}
 }
 
 func doAuthedJSON(
@@ -354,6 +378,46 @@ func TestGetClientIncludesCurrentFieldsAndXHTTPProfiles(t *testing.T) {
 	first := profiles[0].(map[string]any)
 	if first["id"] != "primary_xhttp_tls" {
 		t.Fatalf("first profile = %#v", first)
+	}
+	for _, entry := range []map[string]any{out, first} {
+		if _, ok := entry["xray_client_json"].(map[string]any); !ok {
+			t.Fatal("outbound JSON is not an object")
+		}
+		encoded, ok := entry["full_xray_config_base64"].(string)
+		if !ok {
+			t.Fatal("full profile is not a string")
+		}
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil || !json.Valid(decoded) {
+			t.Fatal("full profile must be base64 encoded JSON")
+		}
+	}
+}
+
+func TestRemovedAdminUIKeepsAPIProtected(t *testing.T) {
+	ts := newHTTPTestServer(t, newFakeUserManager(), &config.Spec{})
+	defer ts.Close()
+	for _, path := range []string{"/admin", "/admin/", "/admin/index.html", "/administrator", "/v1/users"} {
+		resp, err := ts.Client().Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := resp.Body.Close(); err != nil {
+			t.Error(err)
+		}
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s without token: %d", path, resp.StatusCode)
+		}
+	}
+	for _, path := range []string{"/admin", "/admin/", "/admin/index.html"} {
+		resp, _ := doAuthedJSON(t, ts.Client(), http.MethodGet, ts.URL+path, nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s with token: %d", path, resp.StatusCode)
+		}
+	}
+	resp, _ := doAuthedJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/users", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("users with token: %d", resp.StatusCode)
 	}
 }
 

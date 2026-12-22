@@ -22,7 +22,12 @@ import (
 type gamingConfigurer interface {
 	GamingReady(context.Context) error
 	ConfigurationSettled(context.Context, string) (deployansible.ConfigurationState, deployansible.Result)
-	SubmitExitConfiguration(context.Context, string, string, deployansible.ExitRequest) (deployansible.ConfigurationState, deployansible.Result)
+	SubmitExitConfiguration(
+		context.Context,
+		string,
+		string,
+		deployansible.ExitRequest,
+	) (deployansible.ConfigurationState, deployansible.Result)
 }
 
 type gamingJob struct {
@@ -264,7 +269,10 @@ func (p *Provisioner) failGaming(ctx context.Context, op db.GamingOperation, cod
 	return code
 }
 
-func (p *Provisioner) gamingTarget(ctx context.Context, op db.GamingOperation) (cloud.Operation, exits.Node, deployansible.ExitRequest, error) {
+func (p *Provisioner) gamingTarget(
+	ctx context.Context,
+	op db.GamingOperation,
+) (cloud.Operation, exits.Node, deployansible.ExitRequest, error) {
 	var request deployansible.ExitRequest
 	var node exits.Node
 	if !op.OrdinaryApplied || !canonicalGamingUUID(op.ExitID) {

@@ -32,6 +32,7 @@ class Host:
         self.polls = 0
         self.timer = 'active'
         self.unmanaged = False
+        self.recovery_units = {}
         write(root, fence.STATE + '/pair.lock', b'')
         (root / 'etc/systemd/system').mkdir(parents=True, mode=0o700)
         service = b'[Service]\nType=oneshot\nExecStart=/usr/bin/certbot -q renew\n'
@@ -56,6 +57,8 @@ class Host:
             if '-pubkey' in argv or '-pubout' in argv:
                 return 'public-key-fixture\n'
             return 'certificate-valid-fixture\n'
+        if argv[1] in ('list-units', 'list-unit-files'):
+            return self.recovery_units.get(argv[1], '')
         if argv[1] == 'show':
             name = argv[-1]
             masked = (self.root / 'etc/systemd/system' / name).is_symlink()
@@ -550,6 +553,80 @@ class FenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'busy'):
                     host.execute('acquire')
             self.assertEqual(host.execute('acquire')['state'], 'frozen')
+
+    def test_recovery_artifacts_rejected_before_any_fence_or_bootstrap_mutation(self):
+        for artifact in ('pending', '.candidate-orphan', '.retired-orphan', 'unit-file',
+                         'unit-dropin', 'loaded-unit', 'enabled-unit', 'hook', 'unmanaged'):
+            with self.subTest(artifact=artifact), tempfile.TemporaryDirectory() as tmp:
+                host = Host(Path(tmp))
+                host.closure()
+                if artifact in ('pending', '.candidate-orphan', '.retired-orphan'):
+                    host.tool.path(fence.STATE + '/' + artifact).symlink_to('/missing')
+                elif artifact in ('unit-file', 'unit-dropin'):
+                    suffix = '.d' if artifact == 'unit-dropin' else ''
+                    host.tool.path('/etc/systemd/system/' + fence.RECOVERY_UNITS[0] + suffix).symlink_to('/missing')
+                elif artifact in ('loaded-unit', 'enabled-unit'):
+                    host.recovery_units['list-units' if artifact == 'loaded-unit' else 'list-unit-files'] = 'unexpected unit\n'
+                elif artifact == 'hook':
+                    host.tool.path(fence.HOOK).write_bytes(host.hook + b'--reconcile\n')
+                else:
+                    host.unmanaged = True
+                for action in ('bootstrap', 'inspect', 'acquire'):
+                    with self.assertRaises(ValueError):
+                        if action == 'bootstrap':
+                            host.tool.bootstrap_preflight('tunnel.example.com')
+                        else:
+                            host.execute(action)
+                self.assertIsNone(host.tool.journal())
+                self.assertFalse(host.tool.path(fence.STATE + '/blocked').exists())
+                self.assertFalse(host.tool.path(fence.STATE + '/control.lock').exists())
+                self.assertFalse(any(cmd[1] in ('stop', 'start', 'daemon-reload') for cmd in host.calls))
+
+    def test_bootstrap_preflight_clean_retry_and_busy_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host(Path(tmp))
+            self.assertTrue(host.tool.bootstrap_preflight('tunnel.example.com')['verified'])
+            with host.tool.lock('pair.lock'):
+                with self.assertRaisesRegex(ValueError, 'busy'):
+                    host.tool.bootstrap_preflight('tunnel.example.com')
+            host.tool.path(fence.HOOK).unlink()
+            shutil.rmtree(host.tool.path(fence.STATE))
+            self.assertTrue(host.tool.bootstrap_preflight('tunnel.example.com')['verified'])
+            self.assertFalse(host.tool.path(fence.STATE).exists())
+
+    def test_recovery_child_and_managed_certbot_are_detected_without_hook_argv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host(Path(tmp))
+            proc = host.tool.path('/proc/42')
+            proc.mkdir(parents=True)
+            (proc / 'cmdline').write_bytes(b'nginx\0-t\0')
+            (proc / 'cgroup').write_bytes(b'0::/system.slice/ultra-tunnel-tls-reconcile.service\n')
+            host.tool.process_check = host.tool.owned_processes
+            host.tool.bootstrap_process_check = lambda: host.tool.owned_processes(allow_managed=False)
+            for action in ('bootstrap', 'acquire'):
+                with self.assertRaisesRegex(ValueError, 'recovery_process_present'):
+                    if action == 'bootstrap':
+                        host.tool.bootstrap_preflight('tunnel.example.com')
+                    else:
+                        host.execute(action)
+            self.assertIsNone(host.tool.journal())
+            (proc / 'cmdline').write_bytes(b'/usr/bin/python3\0/usr/bin/certbot\0renew\0')
+            (proc / 'cgroup').write_bytes(b'0::/system.slice/certbot.service\n')
+            with self.assertRaisesRegex(ValueError, 'unmanaged_renewal'):
+                host.tool.bootstrap_preflight('tunnel.example.com')
+            self.assertTrue(host.execute('acquire')['verified'])
+
+    def test_frozen_state_with_recovery_artifact_cannot_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host(Path(tmp))
+            host.closure()
+            host.execute('acquire')
+            host.tool.path(fence.STATE + '/pending').mkdir()
+            for action in ('status', 'capture', 'release', 'restore'):
+                with self.assertRaisesRegex(ValueError, 'recovery_state_present'):
+                    host.execute(action)
+            self.assertEqual(host.tool.journal()['state'], 'frozen')
+            self.assertTrue(host.tool.path(fence.STATE + '/blocked').exists())
 
     def test_real_shell_hook_refuses_fence_before_reading_pair(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -36,6 +36,7 @@
         not relay_unit_current.stat.exists or
         ((ultra_preserve_primary | default(false) | bool) and relay_unit_current.stat.islnk and relay_unit_current.stat.lnk_source == '/dev/null') or
         relay_unit_current.stat.checksum == (lookup('template', 'ultra-relay.service.j2') | hash('sha256')) or
+        relay_unit_current.stat.checksum == (lookup('template', 'ultra-relay.service.j2') | replace('CPUWeight=200\n', '') | hash('sha256')) or
         relay_unit_current.stat.checksum == (ultra_previous_relay_unit_sha256 | default('')) or
         relay_unit_current.stat.checksum == '22814726911fc15d6bf437a92adcd92fe6268acf2a6a00a3623562416a86d815'
     fail_msg: relay_service_definition_requires_explicit_adoption

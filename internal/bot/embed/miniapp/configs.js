@@ -22,7 +22,7 @@ function configControls(user) {
   const manualSubscription = user.enrolled
     ? '<button class="btn secondary" id="open-access-member">Управление подпиской участника</button>'
     : '<button class="btn secondary" id="issue-config-sub">Выдать / заменить ссылку Happ</button><button class="btn secondary" id="show-config-sub">Текущая подписка</button><button class="btn danger" id="reissue-config-sub">Аварийно перевыпустить подписку</button><button class="btn secondary" id="revoke-config-sub">Отозвать подписку</button>';
-  return `<div class="card"><div class="row wrap"><h2>Управление конфигом</h2><span id="config-access-status" class="badge ${user.is_active ? "good" : "bad"}">${user.is_active ? "Доступ разрешён" : "Доступ отключён"}</span></div><button class="btn secondary" id="rename-config">Переименовать</button>${vless && user.is_active ? `<button class="btn" id="export-config">Конфигурация и QR-код</button>${manualSubscription}` : ""}<details><summary>Изменить доступ</summary>${user.is_active ? `${vless ? '<button class="btn secondary" id="rotate-config">Перевыпустить ключ</button>' : ""}<button class="btn danger" id="disable-config">Отключить конфиг</button>` : `${vless ? '<button class="btn" id="enable-config">Включить конфиг</button>' : "<p>Архивный тип доступа. Доступно только чтение истории и удаление.</p>"}<button class="btn danger" id="purge-config">Удалить навсегда</button>`}</details><p id="config-reissue-status" role="status" hidden></p></div>`;
+  return `<div class="card"><div class="row wrap"><h2>Управление конфигом</h2><span id="config-access-status" class="badge ${user.is_active ? "good" : "bad"}">${user.is_active ? "Доступ разрешён" : "Доступ отключён"}</span></div><button class="btn secondary" id="copy-config-uuid">Скопировать UUID</button><button class="btn secondary" id="rename-config">Переименовать</button>${vless && user.is_active ? `<button class="btn" id="export-config">Конфигурация и QR-код</button>${manualSubscription}` : ""}<details><summary>Изменить доступ</summary>${user.is_active ? `${vless ? '<button class="btn secondary" id="rotate-config">Перевыпустить ключ</button>' : ""}<button class="btn danger" id="disable-config">Отключить конфиг</button>` : `${vless ? '<button class="btn" id="enable-config">Включить конфиг</button>' : "<p>Архивный тип доступа. Доступно только чтение истории и удаление.</p>"}<button class="btn danger" id="purge-config">Удалить навсегда</button>`}</details><p id="config-reissue-status" role="status" hidden></p></div>`;
 }
 function bindConfigControls(user) {
   const path = "/api/users/" + encodeURIComponent(user.uuid);
@@ -42,15 +42,25 @@ function bindConfigControls(user) {
       "Старая ссылка будет отозвана. Xray отключит доступ по скачанным профилям после применения. Пользователю понадобится новая ссылка.",
       "Перевыпустить и отозвать доступ",
       async () => {
-        const version = viewVersion;
+        const version = viewVersion, hideVersion = pageHideVersion;
         const result = await api(reissuePath, "POST");
         if (version !== viewVersion) return;
         if (!result.uuid) throw new Error("Сервер не вернул новый ключ");
-        void configDetail({ ...user, uuid: result.uuid }, true);
+        void configDetail({ ...user, uuid: result.uuid }, hideVersion === pageHideVersion);
       },
     ),
   );
   button("rename-config", () => editConfigName(user));
+  button("copy-config-uuid", async () => {
+    const version = viewVersion, dialogVersion = modalVersion;
+    const current = () => version === viewVersion && dialogVersion === modalVersion && !dialog.open;
+    try {
+      await navigator.clipboard.writeText(user.uuid);
+      if (current()) notice("Скопировано. Передавайте данные только доверенному получателю.");
+    } catch {
+      if (current()) notice("Не удалось скопировать. Проверьте доступ к буферу обмена.");
+    }
+  }, () => document.getElementById("copy-config-uuid")?.dataset.reissueBlocked === "true");
   button("export-config", () => exportConfig(user));
   button("disable-config", async () => {
     await api(path, "DELETE");
@@ -94,7 +104,9 @@ function bindConfigControls(user) {
       "Прежняя ссылка подписки перестанет обновляться. Уже скачанные VLESS-профили сохранятся.",
       "Выдать подписку",
       async () => {
+        const version = viewVersion, hideVersion = pageHideVersion, dialogVersion = modalVersion;
         const result = await api(path + "/subscription", "POST");
+        if (version !== viewVersion || hideVersion !== pageHideVersion || dialogVersion !== modalVersion || !dialog.open) return;
         showConfigSubscription(result.url);
       },
     ),
@@ -119,39 +131,49 @@ function showConfigSubscription(url) {
   button("open-config-happ", () => openExternal(importURL));
   button("copy-config-sub", () => copy(url));
 }
+let configReissueGeneration = 0;
 async function watchConfigReissue(path, show, awaitingApply = false) {
   const version = viewVersion;
+  const generation = ++configReissueGeneration;
+  const current = () => version === viewVersion && generation === configReissueGeneration;
+  const hideVersion = pageHideVersion;
   const status = document.getElementById("config-reissue-status");
   const badge = document.getElementById("config-access-status");
-  const controls = ["reissue-config-sub", "issue-config-sub", "revoke-config-sub", "rotate-config", "export-config"]
+  const controls = ["reissue-config-sub", "issue-config-sub", "revoke-config-sub", "rotate-config", "export-config", "copy-config-uuid"]
     .map((id) => document.getElementById(id))
     .filter(Boolean);
   clearTimeout(refreshTimer);
   function pending(value) {
-    for (const control of controls) control.disabled = value;
+    for (const control of controls) {
+      control.dataset.reissueBlocked = String(value);
+      control.disabled = value;
+    }
     badge.className = value ? "badge wait" : "badge good";
     badge.textContent = value ? "Ожидаем Xray" : "Доступ разрешён";
     status.hidden = !value;
     if (value) status.textContent = "Ждём подтверждения от Xray. Новая ссылка появится после применения.";
   }
   let waiting = awaitingApply;
-  for (const control of controls) control.disabled = true;
+  for (const control of controls) {
+    control.dataset.reissueBlocked = "true";
+    control.disabled = true;
+  }
   if (waiting) pending(true);
   else {
     badge.className = "badge wait";
     badge.textContent = "Проверяем доступ";
   }
   const poll = async () => {
-    if (version !== viewVersion) return;
+    if (!current()) return;
     try {
       const result = await api(show ? path + "?link=1" : path);
-      if (version !== viewVersion) return;
+      if (!current()) return;
       waiting = result.pending;
       pending(waiting);
       if (waiting) {
         refreshTimer = setTimeout(poll, 5000);
       } else if (result.url && show) {
-        if (dialog.open) {
+        if (dialog.open || hideVersion !== pageHideVersion) {
           status.hidden = false;
           status.textContent = "Подписка готова. Откройте «Текущая подписка», чтобы скопировать ссылку.";
         } else {
@@ -161,7 +183,7 @@ async function watchConfigReissue(path, show, awaitingApply = false) {
         notice("Сохранённая ссылка отсутствует. Выдайте ссылку Happ.");
       }
     } catch {
-      if (version !== viewVersion) return;
+      if (!current()) return;
       refreshTimer = setTimeout(poll, 5000);
       if (!waiting) badge.textContent = "Статус подписки недоступен";
       status.hidden = false;
@@ -181,18 +203,46 @@ function subscriptionImportURL(raw) {
   result.hash = subscription.pathname.split("/").pop();
   return result.href;
 }
+async function copyConfigSecret(value, isCurrent) {
+  if (!value) throw new Error("Данные недоступны");
+  const status = document.querySelector("#config-copy-status");
+  const error = document.querySelector("#dialog-error");
+  status.hidden = true;
+  error.hidden = true;
+  try {
+    await navigator.clipboard.writeText(value);
+  } catch {
+    if (isCurrent()) showActionError(new Error("Не удалось скопировать. Проверьте доступ к буферу обмена."), error);
+    return;
+  }
+  if (isCurrent()) {
+    status.textContent = "Скопировано. Передавайте данные только доверенному получателю.";
+    status.hidden = false;
+  }
+}
+
 async function exportConfig(user) {
   const version = viewVersion;
-  const data = await api(
-    "/api/users/" + encodeURIComponent(user.uuid) + "/config",
-  );
-  if (version !== viewVersion) return;
-  const profiles = data.profiles?.length
-    ? data.profiles
-    : [{ name: "Основной", vless_uri: data.vless_uri || data.VLESSURI }];
+  const dialogVersion = modalVersion;
+  let data;
+  try {
+    data = await api(
+      "/api/users/" + encodeURIComponent(user.uuid) + "/config",
+    );
+  } catch (error) {
+    if (version !== viewVersion || dialogVersion !== modalVersion) return;
+    throw error;
+  }
+  if (version !== viewVersion || dialogVersion !== modalVersion) return;
+  const profiles = Array.isArray(data.profiles) ? [...data.profiles] : [];
+  if (data.vless_uri || data.xray_client_json || data.full_xray_config_base64)
+    profiles.push({ ...data, name: "Основной · совместимость" });
+  if (!profiles.length) throw new Error("Профили недоступны");
   modal(
-    `<h2>Конфигурация VPN</h2><label for="export-profile">Профиль</label><select id="export-profile">${profiles.map((p, i) => `<option value="${i}">${esc(p.name || p.id || "Профиль")}</option>`).join("")}</select><div id="config-qr" class="qr-code"></div><p id="config-uri" class="secret"></p><button class="btn" id="copy-config-uri">Скопировать ссылку</button>`,
+    `<h2>Конфигурация VPN</h2><p>Данные содержат ключ доступа. Передавайте их только доверенному получателю.</p><p id="config-copy-status" role="status" hidden></p><label for="export-profile">Профиль</label><select id="export-profile">${profiles.map((p, i) => `<option value="${i}">${esc(p.name || p.id || "Профиль")}</option>`).join("")}</select><div id="config-qr" class="qr-code"></div><p id="config-uri" class="secret"></p><button class="btn" id="copy-config-uri">Скопировать ссылку</button><button class="btn secondary" id="copy-config-outbound">Скопировать Xray outbound JSON</button><button class="btn secondary" id="copy-config-base64">Скопировать полный профиль base64</button>`,
   );
+  const exportDialogVersion = modalVersion;
+  const isCurrent = () => version === viewVersion && exportDialogVersion === modalVersion && dialog.open;
   function render() {
     const profile =
       profiles[Number(document.querySelector("#export-profile").value) || 0];
@@ -213,7 +263,21 @@ async function exportConfig(user) {
     }
     const copyButton = document.querySelector("#copy-config-uri");
     copyButton.disabled = !uri;
-    button("copy-config-uri", () => copy(uri));
+    button("copy-config-uri", () => copyConfigSecret(uri, isCurrent), () => !isCurrent() || !selectedValue("uri"));
+    const outbound = profile?.xray_client_json;
+    const outboundJSON = outbound && typeof outbound === "object" && !Array.isArray(outbound) && Object.keys(outbound).length ? JSON.stringify(outbound) : "";
+    const base64 = typeof profile?.full_xray_config_base64 === "string" ? profile.full_xray_config_base64 : "";
+    document.querySelector("#copy-config-outbound").disabled = !outboundJSON;
+    document.querySelector("#copy-config-base64").disabled = !base64;
+    button("copy-config-outbound", () => copyConfigSecret(outboundJSON, isCurrent), () => !isCurrent() || !selectedValue("outbound"));
+    button("copy-config-base64", () => copyConfigSecret(base64, isCurrent), () => !isCurrent() || !selectedValue("base64"));
+  }
+  function selectedValue(kind) {
+    const profile = profiles[Number(document.querySelector("#export-profile").value) || 0];
+    if (kind === "uri") return profile?.hysteria_uri || profile?.vless_uri;
+    if (kind === "base64") return typeof profile?.full_xray_config_base64 === "string" && profile.full_xray_config_base64;
+    const outbound = profile?.xray_client_json;
+    return outbound && typeof outbound === "object" && !Array.isArray(outbound) && Object.keys(outbound).length;
   }
   document.querySelector("#export-profile").onchange = render;
   render();

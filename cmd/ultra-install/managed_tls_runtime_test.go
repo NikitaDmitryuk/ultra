@@ -122,7 +122,7 @@ func TestManagedTLSNativePrepareApplyRollbackRetryPreservesPair(t *testing.T) {
 }
 
 func TestManagedTLSNativeRejectsDriftBeforeMutation(t *testing.T) {
-	for _, change := range []string{"generation", "domain", "request", "pair", "marker", "mask", "checkpoint", "lock"} {
+	for _, change := range []string{"generation", "domain", "request", "pair", "marker", "mask", "checkpoint", "lock", "pending", "recovery-unit", "candidate-orphan"} {
 		t.Run(change, func(t *testing.T) {
 			s, r := managedTLSRuntimeFixture(t)
 			before, _ := os.ReadFile(s.path(runtimeHostFiles[0]))
@@ -137,6 +137,18 @@ func TestManagedTLSNativeRejectsDriftBeforeMutation(t *testing.T) {
 				_ = os.WriteFile(s.path("etc/ultra-relay/privkey.pem"), []byte("foreign"), 0600)
 			case "marker":
 				_ = os.WriteFile(s.path(managedTunnelState+"/blocked"), []byte("foreign"), 0600)
+			case "pending":
+				if err := os.Mkdir(s.path(managedTunnelState+"/pending"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "candidate-orphan":
+				if err := os.Symlink("/missing", s.path(managedTunnelState+"/.candidate-orphan")); err != nil {
+					t.Fatal(err)
+				}
+			case "recovery-unit":
+				if err := os.Symlink("/missing", s.path("etc/systemd/system/ultra-tunnel-tls-reconcile.timer")); err != nil {
+					t.Fatal(err)
+				}
 			case "mask":
 				_ = os.Remove(s.path("etc/systemd/system/certbot.timer"))
 			case "checkpoint":

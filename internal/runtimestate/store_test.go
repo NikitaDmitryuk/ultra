@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -611,6 +611,94 @@ func TestFailedAppendDoesNotPublishJournalSize(t *testing.T) {
 	}
 }
 
+func TestRejectedBatchClosesAdmissionUntilRetried(t *testing.T) {
+	s, _, now, limits := fixture(t, ReservationChunk)
+	defer func() { _ = s.Close() }()
+	batch := TrafficBatch{NodeID: s.NodeID(), BatchID: uuid.NewString(), CollectedAt: *now,
+		Samples: []Sample{{AccountID: "account", ExitID: "exit", ExitTag: strings.Repeat("x", 2*1024*1024), UplinkBytes: 1}}}
+	if err := s.AppendBatch(batch); err != nil {
+		t.Fatal(err)
+	}
+	prior := int64(MaxPendingBytes - 1024*1024 - 1)
+	if err := s.db.Update(func(tx *bolt.Tx) error { return putJournalBytes(tx, prior) }); err != nil {
+		t.Fatal(err)
+	}
+	s.journalSize = prior
+	pending := batch
+	pending.BatchID = uuid.NewString()
+	if err := s.AppendBatch(pending); !errors.Is(err, ErrJournalFull) {
+		t.Fatalf("append: %v", err)
+	}
+	if s.journalSize != prior {
+		t.Fatal("rejected append changed journal size")
+	}
+	if _, err := s.BeginTransfer(context.Background(), "account", "exit", 1); !errors.Is(err, ErrJournalFull) {
+		t.Fatalf("transfer: %v", err)
+	}
+	if err := s.ValidateTransferAuthorization("account"); !errors.Is(err, ErrJournalFull) {
+		t.Fatalf("direct: %v", err)
+	}
+	if err := s.SetQuotaLimits(limits); err != nil {
+		t.Fatalf("policy refresh: %v", err)
+	}
+	if _, err := s.BeginTransfer(context.Background(), "account", "exit", 1); !errors.Is(err, ErrJournalFull) {
+		t.Fatalf("transfer after policy refresh: %v", err)
+	}
+	if err := s.ValidateTransferAuthorization("account"); !errors.Is(err, ErrJournalFull) {
+		t.Fatalf("direct after policy refresh: %v", err)
+	}
+	if err := s.AckBatch(batch.BatchID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BeginTransfer(context.Background(), "account", "exit", 1); !errors.Is(err, ErrJournalFull) {
+		t.Fatalf("after ack: %v", err)
+	}
+	if err := s.AppendBatch(pending); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	// The successful retry may bring the journal above the ordinary threshold.
+	if err := s.AckBatch(pending.BatchID); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := s.BeginTransfer(context.Background(), "account", "exit", 1)
+	if err != nil {
+		t.Fatalf("after retry and ack: %v", err)
+	}
+	tr.Complete(false)
+}
+
+func TestRejectedBatchIsNotDurableAcrossReopen(t *testing.T) {
+	s, path, now, _ := fixture(t, ReservationChunk)
+	batch := TrafficBatch{NodeID: s.NodeID(), BatchID: uuid.NewString(), CollectedAt: *now,
+		Samples: []Sample{{AccountID: "account", ExitID: "exit", ExitTag: strings.Repeat("x", 2*1024*1024), UplinkBytes: 1}}}
+	prior := int64(MaxPendingBytes - 1024*1024 - 1)
+	if err := s.db.Update(func(tx *bolt.Tx) error { return putJournalBytes(tx, prior) }); err != nil {
+		t.Fatal(err)
+	}
+	s.journalSize = prior
+	if err := s.AppendBatch(batch); !errors.Is(err, ErrJournalFull) {
+		t.Fatalf("append: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	s.now = func() time.Time { return *now }
+	batches, err := s.PendingBatches(0)
+	if err != nil || len(batches) != 0 {
+		t.Fatalf("reopened batches: %v, %v", batches, err)
+	}
+	tr, err := s.BeginTransfer(context.Background(), "account", "exit", 1)
+	if err != nil {
+		t.Fatalf("admission after reopen: %v", err)
+	}
+	tr.Complete(false)
+}
+
 func TestTruncatedExistingJournalCannotForgiveReservedTraffic(t *testing.T) {
 	s, path, _, _ := fixture(t, ReservationChunk*2)
 	if _, e := s.Reserve("account", "exit", 1); e != nil {
@@ -718,7 +806,7 @@ func TestDirtyCheckpointIdleHistoricalRestartAndRetryIdentity(t *testing.T) {
 	// Historical states remain as conservative accounting evidence after expiry.
 	if err := s.db.Update(func(tx *bolt.Tx) error {
 		for i := 1; i <= 24; i++ {
-			q := quotaState{QuotaLimit: QuotaLimit{AccountID: "historical", ExitID: "exit", Period: fmt.Sprintf("2024-%02d", i), ExpiresAt: now.Add(-time.Hour)}, Spent: int64(i)}
+			q := quotaState{QuotaLimit: QuotaLimit{AccountID: "historical", ExitID: "exit", Period: time.Date(2024, time.Month(i), 1, 0, 0, 0, 0, time.UTC).Format("2006-01"), ExpiresAt: now.Add(-time.Hour)}, Spent: int64(i)}
 			raw, _ := json.Marshal(q)
 			if err := tx.Bucket(quotaBucket).Put([]byte(quotaKey(q.AccountID, q.ExitID, q.Period)), raw); err != nil {
 				return err

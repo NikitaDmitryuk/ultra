@@ -233,7 +233,7 @@ class SafeJournal:
         self._degraded = False
         return True
 
-LOCAL_OPERATIONS = {'bootstrap-recovery-tools', 'retain-artifacts', 'resume-schedules', 'rollback-adoption', 'reserve-rolledback-bootstrap', 'resume-adoption', 'lifecycle', 'prepare-controller', 'status-automation', 'resume-automation', 'configure-bot', 'configure-exit-operator', 'inspect-bootstrap', 'bootstrap', 'bootstrap-postgres', 'bootstrap-exit', 'bootstrap-bridge', 'bootstrap-automation', 'verify-bootstrap-automation', 'adopt', 'adopt-topology', 'ingress', 'reconcile', 'restore', 'restore-database', 'restore-peer', 'domain-cutover', 'backend-domain'}
+LOCAL_OPERATIONS = {'bootstrap-recovery-tools', 'retain-artifacts', 'resume-schedules', 'rollback-adoption', 'reserve-rolledback-bootstrap', 'resume-adoption', 'lifecycle', 'prepare-controller', 'preflight-legacy-controller', 'status-automation', 'resume-automation', 'configure-bot', 'configure-exit-operator', 'inspect-bootstrap', 'bootstrap', 'bootstrap-postgres', 'bootstrap-exit', 'bootstrap-bridge', 'bootstrap-automation', 'verify-bootstrap-automation', 'adopt', 'adopt-topology', 'ingress', 'reconcile', 'restore', 'restore-database', 'restore-peer', 'domain-cutover', 'backend-domain'}
 OPERATIONS = {'configure-exit'} | LOCAL_OPERATIONS
 
 # Operation identities and authorization stay distinct even when implementation
@@ -414,7 +414,7 @@ EXECUTION_ROOT = Path('/var/lib/ultra-ansible')
 if os.geteuid() != 0 and not TEST_EXECUTION_NAMESPACE:
     EXECUTION_ROOT = Path(pwd.getpwuid(os.geteuid()).pw_dir) / '.local/state/ultra-ansible'
 READ_ONLY_OPERATIONS = frozenset({
-    'inspect-bootstrap', 'status-automation',
+    'inspect-bootstrap', 'preflight-legacy-controller', 'status-automation',
 })
 
 
@@ -703,6 +703,8 @@ def execute(directory, executable, bundle, diagnostics_root=None, execution_root
                 raise ValueError('invalid_certificate_pin')
             if job['operation'] in ('bootstrap-postgres', 'bootstrap-exit', 'bootstrap-bridge') and result.get('verified') is not True:
                 raise ValueError('invalid_bootstrap_component_acknowledgement')
+            if job['operation'] == 'preflight-legacy-controller' and result != {'verified': True}:
+                raise ValueError('invalid_legacy_controller_preflight_acknowledgement')
             if job['operation'] == 'bootstrap-exit' and result.get('exit_host') != variables.get('ultra_bootstrap_exit_host'):
                 raise ValueError('invalid_bootstrap_exit_identity')
             state.update(state='succeeded', result=result)

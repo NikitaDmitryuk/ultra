@@ -57,7 +57,12 @@ func (c *gamingConfigReceipt) ConfigurationSettled(context.Context, string) (dep
 	return c.state, deployansible.Result{}
 }
 
-func (c *gamingConfigReceipt) SubmitExitConfiguration(context.Context, string, string, deployansible.ExitRequest) (deployansible.ConfigurationState, deployansible.Result) {
+func (c *gamingConfigReceipt) SubmitExitConfiguration(
+	context.Context,
+	string,
+	string,
+	deployansible.ExitRequest,
+) (deployansible.ConfigurationState, deployansible.Result) {
 	c.submissions++
 	return deployansible.ConfigurationUnknown, deployansible.Result{}
 }

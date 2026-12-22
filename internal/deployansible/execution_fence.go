@@ -46,6 +46,7 @@ func productionExecutionFenceDirectory(string) string {
 func executionReadOnly(operation string) bool {
 	switch operation {
 	case "inspect-bootstrap",
+		"preflight-legacy-controller",
 		"status-automation":
 		return true
 	}

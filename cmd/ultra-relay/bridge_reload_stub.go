@@ -3,11 +3,10 @@
 package main
 
 import (
-	"log/slog"
-
-	"github.com/NikitaDmitryuk/ultra/internal/auth"
+	"context"
+	"sync"
 )
 
-func registerSplitRoutingUSR1(_ *slog.Logger, _ func([]auth.User), _ auth.UserManager) {
+func registerSplitRoutingUSR1(_ context.Context, _ *sync.WaitGroup, _ func()) {
 	// ultra-relay is intended for Linux servers; non-Unix builds omit SIGUSR1 reload.
 }

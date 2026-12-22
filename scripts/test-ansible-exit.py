@@ -32,6 +32,7 @@ DIAGNOSTIC_CODES = {
     'ssh_banner_timeout', 'ssh_connection_refused', 'ssh_connect_timeout',
     'ssh_connection_reset', 'ssh_control_path_too_long', 'ssh_temporary_directory_failed',
     'execution_runtime_limit', 'execution_failed', 'ansible_failed', 'job_validation_failed',
+    'experimental_retirement_full_refresh_proof_unavailable',
     'ingress_tls_hostname_mismatch', 'ingress_tls_certificate_verification_failed',
     'ingress_tls_listener_unavailable', 'ingress_tls_timeout', 'ingress_tls_handshake_failed',
     'ingress_tls_probe_failed', 'ingress_probe_failed', 'invalid_dump_exit_identity_input',

@@ -1,19 +1,29 @@
 #!/usr/bin/env python3
 """Verify the actual release publication against generated manifest/checksums."""
 import argparse
+import errno
 import hashlib
 import importlib.util
 import json
+import os
+import fcntl
 from pathlib import Path
 import re
+import select
 import shlex
+import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
+_release_spec = importlib.util.spec_from_file_location('release_builder', ROOT / 'scripts/build-release.py')
+release_builder = importlib.util.module_from_spec(_release_spec)
+_release_spec.loader.exec_module(release_builder)
 
 _bundle_spec = importlib.util.spec_from_file_location('ansible_bundle', ROOT / 'scripts/build-ansible-bundle.py')
 ansible_bundle = importlib.util.module_from_spec(_bundle_spec)
@@ -21,33 +31,19 @@ _bundle_spec.loader.exec_module(ansible_bundle)
 
 
 def release_inventory(makefile):
-    variables = dict(re.findall(r'^([A-Z_]+)=([^\n]+)$', makefile, re.MULTILINE))
-    match = re.search(r'\(cd dist && sha256sum\s+(.*?)> checksums\.txt\)', makefile, re.DOTALL)
-    if not match:
-        raise AssertionError('release-dist checksum inventory not found')
-    body = match[1].replace('\\\n', ' ')
-    body = re.sub(r'\$\(([A-Z_]+)\)', lambda m: variables[m[1]], body)
-    names = shlex.split(body)
+    names = release_builder.ASSETS
     if not names or any(Path(name).name != name for name in names):
         raise AssertionError('expected literal release asset basenames')
     return names
 
 
 def published_assets(workflow):
-    # This is intentionally a narrow reader for the checked-in literal block,
-    # not a second YAML implementation. Unsupported syntax fails the contract.
-    steps = re.split(r'^      - ', workflow, flags=re.MULTILINE)
-    published = set()
-    for step in steps:
-        if not re.search(r'^        uses: softprops/action-gh-release@', step, re.MULTILINE):
-            continue
-        match = re.search(r'^          files: \|\n((?:            [^\n]+\n)+)', step, re.MULTILINE)
-        if not match:
-            raise AssertionError('literal release publication files block required')
-        published.update(line.strip() for line in match[1].splitlines())
-    if not published:
-        raise AssertionError('GitHub Release publication step not found')
-    return published
+    if 'scripts/publish-release.py --repository "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --directory release-upload' not in workflow:
+        raise AssertionError('create-only release publication step not found')
+    spec = importlib.util.spec_from_file_location('release_publisher', ROOT / 'scripts/publish-release.py')
+    publisher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(publisher)
+    return {'release-upload/' + name for name in publisher.ASSETS}
 
 
 def assert_publication(workflow, manifest, checksums):
@@ -57,7 +53,7 @@ def assert_publication(workflow, manifest, checksums):
     if missing_manifest:
         raise AssertionError('checksum assets absent from manifest: ' + ', '.join(sorted(missing_manifest)))
     required = manifest_names | checksum_names | {'checksums.txt', 'release-manifest.json', 'checksums.txt.minisig', 'release-manifest.json.minisig'}
-    missing = {'dist/' + name for name in required} - published_assets(workflow)
+    missing = {'release-upload/' + name for name in required} - published_assets(workflow)
     if missing:
         raise AssertionError('release assets not published: ' + ', '.join(sorted(missing)))
 
@@ -87,6 +83,8 @@ def highest_migration_version():
 
 def validate_bundle(directory, workflow):
     """Inspect actual build output without executing downloaded binaries or wheels."""
+    if not __debug__:
+        raise RuntimeError('release validation requires assertions enabled')
     manifest = json.loads((directory / 'release-manifest.json').read_text())
     checksums = (directory / 'checksums.txt').read_text()
     expected = set(release_inventory((ROOT / 'Makefile').read_text())) | {'checksums.txt'}
@@ -155,6 +153,52 @@ def validate_bundle(directory, workflow):
     assert (directory / 'ssh-direct-socket.py').read_bytes() == (ROOT / 'scripts/ssh-direct-socket.py').read_bytes(), 'direct SSH helper differs from source'
 
 
+class ReleaseBuilderProvenance(unittest.TestCase):
+    def test_builder_must_match_selected_commit_before_assembly(self):
+        with tempfile.TemporaryDirectory(prefix='ultra-builder-provenance-') as temporary:
+            repo = Path(temporary) / 'repo'
+            scripts = repo / 'scripts'
+            scripts.mkdir(parents=True)
+            builder = scripts / 'build-release.py'
+            builder.write_bytes((ROOT / 'scripts/build-release.py').read_bytes())
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            subprocess.run(['git', 'add', 'scripts/build-release.py'], cwd=repo, check=True)
+            subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                            'commit', '-qm', 'fixture'], cwd=repo, check=True)
+            bin_dir = Path(temporary) / 'bin'
+            bin_dir.mkdir()
+            make = bin_dir / 'make'
+            make.write_text('#!/bin/sh\nexit 47\n')
+            make.chmod(0o755)
+            environment = os.environ.copy()
+            environment['PATH'] = str(bin_dir) + os.pathsep + environment.get('PATH', '')
+            environment.pop('PYTHONOPTIMIZE', None)
+            command = [sys.executable, str(builder)]
+            clean = subprocess.run(command, cwd=repo, env=environment, capture_output=True, text=True)
+            self.assertNotEqual(clean.returncode, 0)
+            self.assertIn('exit status 47', clean.stderr)
+            builder.write_bytes(builder.read_bytes() + b'\n# changed builder\n')
+            dirty = subprocess.run(command, cwd=repo, env=environment, capture_output=True, text=True)
+            self.assertNotEqual(dirty.returncode, 0)
+            self.assertIn('release builder differs from selected commit', dirty.stderr)
+            self.assertNotIn('exit status 47', dirty.stderr)
+            self.assertFalse((repo / 'dist').exists())
+
+            original = builder.read_text().removesuffix('\n# changed builder\n')
+            dirty_code = original.replace(
+                "        if Path(__file__).read_bytes() !=",
+                "        Path(__file__).write_bytes((source / 'scripts/build-release.py').read_bytes())\n"
+                "        globals()['assemble'] = lambda *args: Path('dirty-assemble').write_text('ran')\n"
+                "        if Path(__file__).read_bytes() !=", 1)
+            self.assertNotEqual(dirty_code, original)
+            builder.write_text(dirty_code)
+            raced = subprocess.run(command, cwd=repo, env=environment, capture_output=True, text=True)
+            self.assertNotEqual(raced.returncode, 0)
+            self.assertIn('exit status 47', raced.stderr)
+            self.assertFalse((repo / 'dirty-assemble').exists())
+            self.assertFalse((repo / 'dist').exists())
+
+
 class ReleaseAssets(unittest.TestCase):
     def setUp(self):
         self.workflow = (ROOT / '.github/workflows/release.yml').read_text()
@@ -180,13 +224,302 @@ class ReleaseAssets(unittest.TestCase):
             self.assertEqual(row['sha256'], hashlib.sha256(raw).hexdigest())
             self.assertEqual(row['size'], len(raw))
 
+    def test_release_build_uses_commit_not_dirty_or_untracked_sources(self):
+        repo = self.directory / 'repo'
+        (repo / 'scripts').mkdir(parents=True)
+        shutil.copy(ROOT / 'scripts/build-release.py', repo / 'scripts')
+        (repo / 'scripts/test-release-assets.py').write_text('pass\n')
+        (repo / 'scripts/build-release-manifest.sh').write_text('printf \'{"source_commit":"%s"}\\n\' "$(git rev-parse HEAD)" > dist/release-manifest.json\n')
+        (repo / '.gitignore').write_text('dist/\nultra-*-linux-*\n*.lock\n')
+        (repo / 'deploy/recovery').mkdir(parents=True)
+        (repo / 'deploy/recovery/tool.py').write_text('pass\n')
+        (repo / 'deploy/mobile-bootstrap.sh').write_text('fixture\n')
+        (repo / 'scripts/ssh-direct-socket.py').write_text('fixture\n')
+        (repo / 'source.txt').write_text('committed\n')
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
+        subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.com',
+                        'commit', '-qm', 'fixture'], cwd=repo, check=True)
+        commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
+        (repo / 'source.txt').write_text('dirty\n')
+        (repo / 'untracked.txt').write_text('untracked\n')
+        bindir = self.directory / 'bin'
+        bindir.mkdir()
+        make = bindir / 'make'
+        make.write_text('#!/bin/sh\nset -eu\nmkdir dist\ntest ! -e untracked.txt\n'
+                        'for arch in amd64 arm64; do\n'
+                        '  for app in relay install bot client; do cp source.txt ultra-$app-linux-$arch; done\n'
+                        '  cp source.txt dist/ultra-ansible-runtime-linux-$arch.tar.gz\n'
+                        'done\ncp source.txt dist/ultra-ansible.tar.gz\n')
+        make.chmod(0o755)
+        env = dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH'])
+        env.pop('PYTHONOPTIMIZE', None)
+        subprocess.run(['python3', str(repo / 'scripts/build-release.py')], cwd=repo, env=env, check=True)
+        self.assertEqual((repo / 'dist/ultra-relay-linux-amd64').read_text(), 'committed\n')
+        self.assertEqual(json.loads((repo / 'dist/release-manifest.json').read_text())['source_commit'], commit)
+
+    def test_optimized_python_rejects_validation(self):
+        result = subprocess.run([sys.executable, '-O', str(ROOT / 'scripts/test-release-assets.py'), '--dist', str(self.directory)], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('release validation requires assertions enabled', result.stderr)
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts/build-release.py')],
+                                env=dict(os.environ, PYTHONOPTIMIZE='1'), capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('release validation requires assertions enabled', result.stderr)
+
+    def test_forged_isolated_flag_does_not_enable_internal_release(self):
+        env = dict(os.environ, ULTRA_RELEASE_ISOLATED='1')
+        result = subprocess.run(['make', '-n', 'release-dist-internal'], cwd=ROOT, env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_publish_removes_stale_signatures(self):
+        source = self.directory / 'source-dist'
+        target = self.directory / 'target-dist'
+        source.mkdir()
+        target.mkdir()
+        for name in release_builder.ASSETS + ['release-manifest.json', 'checksums.txt']:
+            (source / name).write_text('new')
+        for name in ('release-manifest.json.minisig', 'checksums.txt.minisig'):
+            (target / name).write_text('old')
+        release_builder.publish(source, target, self.directory / 'lock')
+        self.assertFalse((target / 'release-manifest.json.minisig').exists())
+        self.assertFalse((target / 'checksums.txt.minisig').exists())
+        self.assertEqual((target / 'release-manifest.json').read_text(), 'new')
+
+    def test_concurrent_publishers_serialize(self):
+        source = self.directory / 'source-dist'
+        target = self.directory / 'target-dist'
+        source.mkdir()
+        target.mkdir()
+        for name in release_builder.ASSETS + ['release-manifest.json', 'checksums.txt']:
+            (source / name).write_text('new')
+        (target / 'release-manifest.json').write_text('old')
+        lock_path = self.directory / 'lock'
+        code = ('import importlib.util, pathlib, sys; '
+                's=importlib.util.spec_from_file_location("builder",sys.argv[1]); '
+                'm=importlib.util.module_from_spec(s); s.loader.exec_module(m); '
+                'print("ready",flush=True); '
+                'm.publish(pathlib.Path(sys.argv[2]),pathlib.Path(sys.argv[3]),pathlib.Path(sys.argv[4])); '
+                'print("done",flush=True)')
+        with lock_path.open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = subprocess.Popen([sys.executable, '-u', '-c', code, str(ROOT / 'scripts/build-release.py'),
+                                        str(source), str(target), str(lock_path)], stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(process.stdout.readline().strip(), 'ready')
+                self.assertFalse(select.select([process.stdout], [], [], 0.2)[0])
+                self.assertEqual((target / 'release-manifest.json').read_text(), 'old')
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                self.assertEqual(process.stdout.readline().strip(), 'done')
+                self.assertEqual(process.wait(timeout=10), 0)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                process.stdout.close()
+        self.assertEqual((target / 'release-manifest.json').read_text(), 'new')
+
+    def test_manifest_generator_waits_for_lock_and_invalidates_signatures(self):
+        lock_path = ROOT / release_builder.LOCK_NAME
+        manifest = self.directory / 'release-manifest.json'
+        for name in ('release-manifest.json.minisig', 'checksums.txt.minisig'):
+            (self.directory / name).write_text('old signature')
+        before = manifest.read_bytes()
+        with lock_path.open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = subprocess.Popen(['bash', str(ROOT / 'scripts/build-release-manifest.sh'),
+                                        str(self.directory), 'replacement'], cwd=ROOT)
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    process.wait(timeout=0.3)
+                self.assertEqual(manifest.read_bytes(), before)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                self.assertEqual(process.wait(timeout=60), 0)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        self.assertEqual(json.loads(manifest.read_text())['version'], 'replacement')
+        self.assertFalse((self.directory / 'release-manifest.json.minisig').exists())
+        self.assertFalse((self.directory / 'checksums.txt.minisig').exists())
+
+    def test_workflow_snapshots_before_signing_and_publishes_snapshot(self):
+        self.assertIn("flock .release-publish.lock sh -ec 'rm -rf release-upload; cp -a dist release-upload; rm -f release-upload/*.minisig; python3 scripts/test-release-assets.py --dist release-upload;", self.workflow)
+        self.assertIn('m["version"] == os.environ["GITHUB_REF_NAME"]', self.workflow)
+        self.assertIn('ULTRA_RELEASE_VERSION: ${{ github.ref_name }}', self.workflow)
+        self.assertIn('-m release-upload/checksums.txt -x release-upload/checksums.txt.minisig', self.workflow)
+        self.assertIn('-m release-upload/release-manifest.json -x release-upload/release-manifest.json.minisig', self.workflow)
+        self.assertTrue(all(path.startswith('release-upload/') for path in published_assets(self.workflow)))
+
+    def test_workflow_rejects_invalid_release_tags(self):
+        match = re.search(r"^        run: '(\[\[.*Invalid stable release tag.*)'$", self.workflow, re.MULTILINE)
+        self.assertIsNotNone(match)
+        for tag, valid in [('v1.2.3', True), ('v-test', False), ('v1.2.3-rc1', False), ('v1.2.3\n', False)]:
+            result = subprocess.run(['bash', '-c', match.group(1)], env=dict(os.environ, RELEASE_TAG=tag), capture_output=True)
+            self.assertEqual(result.returncode == 0, valid, tag)
+
+    def test_manifest_replacement_failure_invalidates_manifest(self):
+        bindir = self.directory / 'failure-bin'
+        bindir.mkdir()
+        real_rm = shutil.which('rm')
+        self.assertIsNotNone(real_rm)
+        for command in ('mv', 'rm'):
+            fake = bindir / command
+            fake.write_text('#!/bin/sh\n' + ('exit 1\n' if command == 'mv' else
+                'case "$*" in *minisig*) exit 1;; esac\nexec ' + shlex.quote(real_rm) + ' "$@"\n'))
+            fake.chmod(0o755)
+            (self.directory / 'release-manifest.json').write_text('old manifest')
+            result = subprocess.run(['bash', str(ROOT / 'scripts/build-release-manifest.sh'), str(self.directory), 'new'],
+                                    env=dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH']), capture_output=True)
+            self.assertNotEqual(result.returncode, 0, command)
+            self.assertFalse((self.directory / 'release-manifest.json').exists(), command)
+            fake.unlink()
+
+    def test_manifest_rejects_hash_and_size_command_failures(self):
+        bindir = self.directory / 'failure-bin'
+        bindir.mkdir()
+        manifest = self.directory / 'release-manifest.json'
+        for command in ('sha256sum', 'wc'):
+            with self.subTest(command=command):
+                fake = bindir / command
+                fake.write_text('#!/bin/sh\nexit 1\n')
+                fake.chmod(0o755)
+                manifest.write_text('old manifest')
+                result = subprocess.run(['bash', str(ROOT / 'scripts/build-release-manifest.sh'), str(self.directory), 'new'],
+                                        env=dict(os.environ, PATH=str(bindir) + os.pathsep + os.environ['PATH']), capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(manifest.read_text(), 'old manifest')
+                self.assertEqual(list(self.directory.glob('release-manifest.json.tmp.*')), [])
+                fake.unlink()
+
+    def publication_fixture(self):
+        source = self.directory / 'source-dist'
+        target = self.directory / 'dist'
+        source.mkdir()
+        target.mkdir()
+        names = release_builder.ASSETS + ['release-manifest.json', 'checksums.txt']
+        for name in names:
+            (source / name).write_text('new')
+            (target / name).write_text('old')
+        for name in ('release-manifest.json.minisig', 'checksums.txt.minisig', 'unrelated'):
+            (target / name).write_text('old')
+        return source, target
+
+    def test_staging_failure_preserves_previous_release(self):
+        source, target = self.publication_fixture()
+        old = {path.name: path.read_bytes() for path in target.iterdir()}
+        for operation in ('copyfileobj', 'fsync'):
+            module = release_builder.shutil if operation == 'copyfileobj' else release_builder.os
+            with self.subTest(operation=operation), patch.object(module, operation,
+                    side_effect=OSError(errno.ENOSPC, 'injected full disk')):
+                with self.assertRaises(OSError):
+                    release_builder.publish(source, target, self.directory / release_builder.LOCK_NAME)
+            self.assertEqual({path.name: path.read_bytes() for path in target.iterdir()}, old)
+
+    def test_interrupted_publication_remains_without_manifest_and_retries(self):
+        source, target = self.publication_fixture()
+        lock = self.directory / release_builder.LOCK_NAME
+        code = '''import importlib.util, os, pathlib, sys
+s=importlib.util.spec_from_file_location('builder',sys.argv[1])
+m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
+original=os.replace
+def interrupted(source, destination):
+    original(source, destination)
+    os._exit(77)
+m.os.replace=interrupted
+m.publish(*map(pathlib.Path,sys.argv[2:]))
+'''
+        result = subprocess.run([sys.executable, '-c', code, str(ROOT / 'scripts/build-release.py'),
+                                 str(source), str(target), str(lock)], check=False)
+        self.assertEqual(result.returncode, 77)
+        for name in ('release-manifest.json', 'checksums.txt', 'release-manifest.json.minisig', 'checksums.txt.minisig'):
+            self.assertFalse((target / name).exists())
+        self.assertEqual((target / 'unrelated').read_text(), 'old')
+        release_builder.publish(source, target, lock)
+        for path in source.iterdir():
+            self.assertEqual((target / path.name).read_bytes(), path.read_bytes())
+        self.assertFalse(list(target.glob('.release-stage-*')))
+
+    def test_rename_failure_does_not_expose_new_manifest(self):
+        source, target = self.publication_fixture()
+        lock = self.directory / release_builder.LOCK_NAME
+        replace = os.replace
+
+        def fail_at_manifest(origin, destination):
+            if destination.name == 'release-manifest.json':
+                raise OSError(errno.ENOSPC, 'injected full disk')
+            replace(origin, destination)
+
+        with patch.object(release_builder.os, 'replace', side_effect=fail_at_manifest):
+            with self.assertRaises(OSError):
+                release_builder.publish(source, target, lock)
+        self.assertFalse((target / 'release-manifest.json').exists())
+        for name in ('release-manifest.json.minisig', 'checksums.txt.minisig'):
+            self.assertFalse((target / name).exists())
+        self.assertFalse(list(target.glob('.release-stage-*')))
+        release_builder.publish(source, target, lock)
+        self.assertEqual((target / 'release-manifest.json').read_text(), 'new')
+
+    def test_make_ansible_dist_and_clean_share_publication_lock(self):
+        source, target = self.publication_fixture()
+        repo = self.directory
+        scripts = repo / 'scripts'
+        scripts.mkdir()
+        shutil.copy(ROOT / 'Makefile', repo)
+        shutil.copy(ROOT / 'scripts/build-release.py', scripts)
+        for name in ('build-ansible-bundle.py', 'manual-deploy-runtime.py'):
+            (scripts / name).write_text('import pathlib, sys\n'
+                'pathlib.Path(sys.argv[-1]).write_text("ansible")\n'
+                'print("staged", flush=True)\n')
+        old = {path.name: path.read_bytes() for path in target.iterdir()}
+        lock_path = repo / release_builder.LOCK_NAME
+        with lock_path.open('w') as lock:
+            inode = lock_path.stat().st_ino
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = subprocess.Popen(['make', '--no-print-directory', 'ansible-dist'], cwd=repo,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                self.assertIn('--ansible-only', process.stdout.readline())
+                for _ in range(3):
+                    self.assertEqual(process.stdout.readline().strip(), 'staged')
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    process.wait(timeout=0.2)
+                self.assertEqual((target / 'release-manifest.json').read_text(), 'old')
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                self.assertNotEqual(process.wait(timeout=10), 0)
+                self.assertIn('cannot publish ansible-only assets', process.stderr.read())
+            finally:
+                if process.poll() is None:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    process.wait(timeout=10)
+                process.stdout.close()
+                process.stderr.close()
+            self.assertEqual({path.name: path.read_bytes() for path in target.iterdir()}, old)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            process = subprocess.Popen(['make', '--no-print-directory', 'clean'], cwd=repo,
+                                       stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertIn(release_builder.LOCK_NAME, process.stdout.readline())
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    process.wait(timeout=0.2)
+                self.assertEqual((target / 'release-manifest.json').read_text(), 'old')
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                self.assertEqual(process.wait(timeout=10), 0)
+            finally:
+                if process.poll() is None:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                    process.wait(timeout=10)
+                process.stdout.close()
+            self.assertFalse((target / 'release-manifest.json').exists())
+            self.assertEqual((target / 'unrelated').read_text(), 'old')
+            self.assertEqual(lock_path.stat().st_ino, inode)
+            release_builder.publish(source, target, lock_path)
+            self.assertEqual((target / 'release-manifest.json').read_text(), 'new')
+
     def test_missing_required_uploads_are_detected(self):
-        for name in ['ultra-client-linux-amd64', 'ultra-client-linux-arm64', 'ultra-recovery.tar.gz', 'checksums.txt', 'release-manifest.json', 'checksums.txt.minisig', 'release-manifest.json.minisig']:
-            with self.subTest(asset=name):
-                altered = self.workflow.replace('            dist/' + name + '\n', '')
-                self.assertNotEqual(altered, self.workflow)
-                with self.assertRaisesRegex(AssertionError, 'release assets not published'):
-                    assert_publication(altered, self.manifest, self.checksums)
+        altered = self.workflow.replace('scripts/publish-release.py', 'scripts/missing-publisher.py')
+        with self.assertRaisesRegex(AssertionError, 'publication step not found'):
+            assert_publication(altered, self.manifest, self.checksums)
 
     def test_manifest_generator_rejects_missing_and_empty_assets_atomically(self):
         original = (self.directory / 'release-manifest.json').read_bytes()
@@ -206,8 +539,108 @@ class ReleaseAssets(unittest.TestCase):
                     path.write_bytes(raw)
 
     def test_actual_bundle_validation_rejects_synthetic_binaries(self):
-        with self.assertRaisesRegex(AssertionError, 'wrong ELF architecture'):
+        error, message = ((AssertionError, 'wrong ELF architecture') if __debug__ else
+                          (RuntimeError, 'release validation requires assertions enabled'))
+        with self.assertRaisesRegex(error, message):
             validate_bundle(self.directory, self.workflow)
+
+    def test_migration_manifest_uses_validated_embedded_catalog(self):
+        fixture = self.directory / 'source'
+        (fixture / 'scripts').mkdir(parents=True)
+        shutil.copy(ROOT / 'scripts/build-release-manifest.sh', fixture / 'scripts')
+        shutil.copytree(ROOT / 'internal/db/migrations', fixture / 'internal/db/migrations')
+        shutil.copytree(ROOT / 'cmd/ultra-schema-max', fixture / 'cmd/ultra-schema-max')
+        go_directive = re.search(r'^go \S+$', (ROOT / 'go.mod').read_text(), re.MULTILINE)
+        self.assertIsNotNone(go_directive)
+        (fixture / 'go.mod').write_text('module github.com/NikitaDmitryuk/ultra\n\n' + go_directive.group() + '\n')
+        subprocess.run(['git', 'init', '-q', str(fixture)], check=True)
+        subprocess.run(['git', '-C', str(fixture), '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'fixture'], check=True)
+        migrations = fixture / 'internal/db/migrations'
+        maximum = highest_migration_version()
+        new_file = migrations / f'{maximum + 1:03d}_fixture.sql'
+        manifest = self.directory / 'release-manifest.json'
+        old_manifest = manifest.read_bytes()
+
+        def build():
+            return subprocess.run(['bash', str(fixture / 'scripts/build-release-manifest.sh'), str(self.directory), 'fixture'], cwd=ROOT, capture_output=True, text=True)
+
+        new_file.write_text('SELECT 1;\n')
+        result = build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        expected_commit = subprocess.check_output(['git', '-C', str(fixture), 'rev-parse', 'HEAD'], text=True).strip()
+        self.assertEqual(json.loads(manifest.read_text())['source_commit'], expected_commit)
+        self.assertEqual(json.loads(manifest.read_text())['database_schema_max'], maximum + 1)
+        valid_manifest = manifest.read_bytes()
+        duplicate = migrations / f'{maximum + 1:03d}_duplicate.sql'
+        duplicate.write_text('SELECT 1;\n')
+        self.assertNotEqual(build().returncode, 0)
+        self.assertEqual(manifest.read_bytes(), valid_manifest)
+        duplicate.unlink()
+        new_file.rename(migrations / f'{maximum + 2:03d}_gap.sql')
+        self.assertNotEqual(build().returncode, 0)
+        self.assertEqual(manifest.read_bytes(), valid_manifest)
+        self.assertNotEqual(old_manifest, valid_manifest)
+
+    def test_clean_preserves_operator_state_and_unknown_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            shutil.copy(ROOT / 'Makefile', repo / 'Makefile')
+            dist = repo / 'dist'
+            for name in ['manual/last-deployed.config', 'manual/replacement-attempts/attempt',
+                         'manual-update-candidate/release.json', 'other-file']:
+                path = dist / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('preserve')
+            for name in release_builder.ASSETS + ['checksums.txt', 'checksums.txt.minisig',
+                                                   'release-manifest.json', 'release-manifest.json.minisig']:
+                (dist / name).write_text('remove')
+            for name in ('ultra-client', 'ultra-bench'):
+                (repo / name).write_text('remove')
+            subprocess.run(['make', 'clean'], cwd=repo, check=True, capture_output=True)
+            for name in ('ultra-client', 'ultra-bench'):
+                self.assertFalse((repo / name).exists())
+            self.assertEqual((dist / 'manual/last-deployed.config').read_text(), 'preserve')
+            self.assertEqual((dist / 'manual/replacement-attempts/attempt').read_text(), 'preserve')
+            self.assertEqual((dist / 'manual-update-candidate/release.json').read_text(), 'preserve')
+            self.assertEqual((dist / 'other-file').read_text(), 'preserve')
+            for name in release_builder.ASSETS + ['checksums.txt', 'checksums.txt.minisig',
+                                                   'release-manifest.json', 'release-manifest.json.minisig']:
+                self.assertFalse((dist / name).exists(), name)
+
+    def test_clean_ignores_binary_name_overrides(self):
+        for variable in ('BINARY', 'INSTALL_BINARY', 'BOT_BINARY'):
+            with self.subTest(variable=variable), tempfile.TemporaryDirectory() as temporary:
+                repo = Path(temporary)
+                shutil.copy(ROOT / 'Makefile', repo / 'Makefile')
+                operator_file = repo / 'dist/manual/last-deployed.config'
+                operator_file.parent.mkdir(parents=True)
+                operator_file.write_text('preserve')
+                names = [base + suffix for base in ('ultra-relay', 'ultra-install', 'ultra-bot')
+                         for suffix in ('', '-linux-amd64', '-linux-arm64')]
+                for name in names:
+                    (repo / name).write_text('remove')
+                subprocess.run(['make', 'clean', f'{variable}=dist/manual/last-deployed.config'],
+                               cwd=repo, check=True, capture_output=True)
+                self.assertEqual(operator_file.read_text(), 'preserve')
+                for name in names:
+                    self.assertFalse((repo / name).exists(), name)
+
+    def test_clean_rejects_external_working_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            repo, other = base / 'repo', base / 'other'
+            repo.mkdir()
+            other.mkdir()
+            shutil.copy(ROOT / 'Makefile', repo / 'Makefile')
+            (other / 'ultra-client').write_text('keep')
+            (other / 'dist').mkdir()
+            (other / 'dist/release-manifest.json').write_text('keep')
+            result = subprocess.run(['make', '-f', str(repo / 'Makefile'), 'clean'], cwd=other, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual((other / 'ultra-client').read_text(), 'keep')
+            self.assertEqual((other / 'dist/release-manifest.json').read_text(), 'keep')
+            self.assertFalse((other / '.release-publish.lock').exists())
+            self.assertFalse((repo / '.release-publish.lock').exists())
 
     def test_checksum_asset_missing_from_manifest_is_detected(self):
         manifest = dict(self.manifest, assets=[row for row in self.manifest['assets'] if row['name'] != 'ultra-recovery.tar.gz'])

@@ -26,28 +26,39 @@ def safe(p,private=False):
  return p
 need(os.geteuid()==0,'exit_ping_root_required')
 r=json.loads(sys.argv[1]);fallback=sys.argv[2] if len(sys.argv)>2 else ''
-r['controller_architecture']=verify_current_installer();r['controller_layout_verified']=True
+machine=os.uname()
+need(machine.sysname=='Linux' and machine.machine in ('x86_64','amd64'),'exit_ping_controller_architecture_unsupported')
+r['bridge_architecture']='linux-amd64'
 for n in r['nodes']:
  if not n.get('retained'):continue
  key=safe('/etc/ultra-fleet/id_ed25519',True)
  need(re.fullmatch('[a-fA-F0-9-]{36}',n['operation_id']),'exit_ping_operation_invalid')
  ipaddress.ip_address(n['address'])
  p=Path('/var/lib/ultra-relay/vultr')/n['operation_id']/'known_hosts'
- candidates=[]
- if p.exists():candidates.append(safe(p).read_text())
+ candidates=[];operation_exists=os.path.lexists(p)
+ if operation_exists:candidates.append(safe(p).read_text())
  if fallback:candidates.append(fallback)
- selected=''
- for candidate in candidates:
+ selected='';sources=[]
+ for candidate_index,candidate in enumerate(candidates):
   with tempfile.NamedTemporaryFile(mode='w+',prefix='ultra-exit-ping-pins-') as f:
    f.write(candidate);f.flush()
    q=subprocess.run(['ssh-keygen','-F',n['address'],'-f',f.name],capture_output=True,text=True,timeout=5)
    lines=[line for line in q.stdout.splitlines() if line and not line.startswith('#')]
-   if q.returncode or not lines:continue
+   need(q.returncode in (0,1),'exit_ping_host_pin_lookup_failed')
+   if q.returncode or not lines:
+    need(not (operation_exists and candidate_index==0),'exit_ping_verified_host_pin_unavailable')
+    continue
    # Never promote a wildcard/CA/global match into host-bound trust.
-   if any(len(line.split())<3 or (not line.split()[0].startswith('|1|') and line.split()[0] not in (n['address'],'['+n['address']+']:22')) for line in lines):continue
-   exact='\n'.join(lines)+'\n';f.seek(0);f.truncate();f.write(exact);f.flush()
+   need(not any(len(line.split())<3 or (not line.split()[0].startswith('|1|') and line.split()[0] not in (n['address'],'['+n['address']+']:22')) for line in lines),'exit_ping_ambiguous_host_pin')
+   keys={tuple(line.split()[1:3]) for line in lines}
+   sources.append((keys,'\n'.join(lines)+'\n'))
+ need(not sources or all(keys==sources[0][0] for keys,_ in sources),'exit_ping_ambiguous_host_pin')
+ if sources:
+  exact=sources[0][1]
+  with tempfile.NamedTemporaryFile(mode='w+',prefix='ultra-exit-ping-pins-') as f:
+   f.write(exact);f.flush()
    q=subprocess.run(['ssh','-F','/dev/null','-T','-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UpdateHostKeys=no','-o','GlobalKnownHostsFile=/dev/null','-o','ControlMaster=no','-o','ConnectTimeout=5','-o','UserKnownHostsFile='+f.name,'-i',str(key),'root@'+n['address'],'true'],capture_output=True,timeout=10)
-   if q.returncode==0:selected=exact;break
+   if q.returncode==0:selected=exact
  need(bool(selected),'exit_ping_verified_host_pin_unavailable')
  n['known_hosts']=selected
 print(json.dumps(r))
@@ -137,10 +148,16 @@ def main():
  binary=Path('/usr/local/bin/ultra-relay');spec=Path('/etc/ultra-relay/spec.json')
  if mode=='apply':apply(d,binary,spec)
  elif mode in ('recover','rollback'):
-  if (d/'receipt.json').exists() and (mode=='rollback' or json.loads((d/'receipt.json').read_text()).get('state') not in ('succeeded','rolled_back')):
-   if mode=='rollback':save(d,'applying',binding=json.loads((d/'request.json').read_text())['binding'])
-   try:restore(d,binary,spec)
-   except BaseException:save(d,'rollback_failed');raise
+  receipt=d/'receipt.json'
+  if os.path.lexists(receipt):
+   state=json.loads(regular(receipt).read_text());binding=json.loads(regular(d/'request.json').read_text())['binding']
+   need(state.get('binding')==binding==d.name,'exit_ping_rollback_binding_changed')
+   if mode=='rollback' or state.get('state') not in ('succeeded','rolled_back'):
+    need(json.loads(regular(d/'prior.json').read_text()).get('binding')==binding,'exit_ping_rollback_binding_changed')
+    if mode=='rollback':save(d,'applying',binding=binding)
+    try:restore(d,binary,spec)
+    except BaseException:save(d,'rollback_failed',binding=binding);raise
+  else:need(mode=='recover','exit_ping_rollback_receipt_missing')
  else:raise ValueError('exit_ping_mode_invalid')
 if __name__=='__main__':
  try:main()
@@ -148,22 +165,28 @@ if __name__=='__main__':
   print('exit_ping_worker_failed',file=sys.stderr);sys.exit(1)
 `
 
-const replacementPingExitDispatch = `import os,sys,json,base64,stat,subprocess,hashlib
+const replacementPingExitDispatch = `import os,sys,json,base64,stat,subprocess,hashlib,fcntl
 from pathlib import Path
 def need(v,c):
  if not v:raise ValueError(c)
+` + replacementPingDispatchLockProgram + `
 need(os.geteuid()==0,'exit_ping_root_required')
 r=json.load(sys.stdin);binding=r['binding']
 need(len(binding)==64 and all(c in '0123456789abcdef' for c in binding),'exit_ping_binding_invalid')
 base=Path('/var/lib/ultra-exit-ping')
 for p in [base,*base.parents]:
  if p.exists():need(not p.is_symlink() and not p.stat().st_mode&0o022 and p.stat().st_uid==0,'exit_ping_directory_unsafe')
-base.mkdir(mode=0o700,exist_ok=True);d=base/binding;d.mkdir(mode=0o700)
+base.mkdir(mode=0o700,exist_ok=True);d=base/binding;d.mkdir(mode=0o700,exist_ok=True)
+dispatchlock=dispatch_lock(d,'update');fcntl.flock(dispatchlock,fcntl.LOCK_EX)
+need(not path_present(d/'cancelled'),'exit_ping_transaction_cancelled')
 for name,data,mode in [('worker.py',r.pop('program').encode(),0o600),('candidate',base64.b64decode(r.pop('binary'),validate=True),0o700),('request.json',json.dumps(r).encode(),0o600)]:
  fd=os.open(d/name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,mode)
  with os.fdopen(fd,'wb') as f:f.write(data);f.flush();os.fsync(f.fileno())
+for parent in (d,base,base.parent):
+ fd=os.open(parent,os.O_DIRECTORY);os.fsync(fd);os.close(fd)
 unit='ultra-exit-ping-'+binding
-q=subprocess.run(['systemd-run','--quiet','--collect','--unit='+unit,'--property=Type=exec','--property=RuntimeMaxSec=150','--property=TimeoutStopSec=120','--property=KillMode=control-group','--property=ExecStopPost=/usr/bin/python3 '+str(d/'worker.py')+' recover '+str(d),'/usr/bin/python3',str(d/'worker.py'),'apply',str(d)],capture_output=True,timeout=10)
+need(not path_present(d/'cancelled'),'exit_ping_transaction_cancelled')
+q=subprocess.run(['systemd-run','--quiet','--collect','--unit='+unit,'--property=Type=exec','--property=RuntimeMaxSec=150','--property=TimeoutStopSec=120','--property=KillMode=control-group','--property=ExecStopPost=/usr/bin/python3 '+str(d/'worker.py')+' recover '+str(d),'/usr/bin/python3',str(d/'worker.py'),'apply',str(d)],capture_output=True,timeout=10,pass_fds=(dispatchlock,))
 need(q.returncode==0,'exit_ping_transaction_start_failed')
 print(json.dumps({'state':'running','binding':binding}))
 `
@@ -204,15 +227,19 @@ if mode.startswith('status-') or mode in ('stop-stage','stop-publish','stop-upda
  target=mode[7:] if mode.startswith('status-') else mode
  if target in ('update','rollback','stop-update'):
   node=r['nodes'][index];pins=Path('/var/lib/ultra-replacement-ping')/binding/('pins-'+str(index))
+  if mode=='stop-update' and not pins.exists():
+   need(node.get('retained') and node.get('known_hosts'),'exit_ping_retained_pins_required')
+   try:write(pins,node['known_hosts'].encode())
+   except FileExistsError:pass
   code=status_program
   if mode=='stop-update':
-   code=code.split("if __name__=='__main__':")[0]+"\nstop_worker('exit','update',sys.argv[3])\nprint(json.dumps(observe('exit','stop-update',sys.argv[3],1)))"
+   code=code.split("if __name__=='__main__':")[0]+"\nstop_worker('exit','update',sys.argv[3])\nprint('{}')\n"
   command='python3 -c '+__import__('shlex').quote(code)+' exit '+__import__('shlex').quote(target)+' '+binding+' 1'
   answer=remote(node,pins,command)
  else:
-  if mode=='stop-stage':status_ns['stop_worker']('publication','stage',binding)
-  if mode=='stop-publish':status_ns['stop_worker']('publication','publish',binding)
-  answer=status_ns['observe']('publication',target,binding,len(r['nodes']))
+  if mode in ('stop-stage','stop-publish'):
+   status_ns['stop_worker']('publication',mode[5:],binding);answer={}
+  else:answer=status_ns['observe']('publication',target,binding,len(r['nodes']))
  print(json.dumps(answer));sys.exit(0)
 base=Path('/var/lib/ultra-replacement-ping')
 for a in [base]+list(base.parents):
@@ -224,11 +251,11 @@ binary=safe('/usr/local/bin/ultra-relay');need(digest(binary.read_bytes())==r['b
 node=r['nodes'][index]
 if mode=='disable':
  request=d/'publication-publish.json';workerpath=d/'publication-publish.py'
- if (d/'bridge-prior-metadata.json').exists():
+ if status_ns['path_present'](d/'bridge-prior-metadata.json'):
   q=subprocess.run(['systemd-run','--quiet','--collect','--unit=ultra-ping-disable-'+binding,'--property=RuntimeMaxSec=240','--property=TimeoutStopSec=240','--property=KillMode=control-group','--property=ExecStopPost=/usr/bin/python3 '+str(workerpath)+' recover '+str(request),'/usr/bin/python3',str(workerpath),'rollback',str(request)],capture_output=True,timeout=10)
   need(q.returncode==0,'exit_ping_disable_start_failed')
   print(json.dumps({'state':'running','binding':binding}));sys.exit(0)
- else:need(not j.get('happ_exit_ping',False),'exit_ping_disable_without_backup')
+ else:need(not j.get('happ_exit_ping',False) and not status_ns['path_present'](d/'publication-publish-receipt.json'),'exit_ping_disable_without_backup')
  print(json.dumps({'verified':True,'binding':binding}));sys.exit(0)
 if mode in ('update','rollback'):
  need(node.get('retained') and node.get('known_hosts'),'exit_ping_retained_pins_required')
@@ -261,9 +288,9 @@ elif mode in ('stage','publish'):
  # The dispatch lock also covers synchronous acquisition before a unit exists.
  # Inherit it into the installer so loss of this SSH process cannot hide an
  # acquisition that is still running from stop-stage observation.
- if mode=='stage':
-  dispatchlock=status_ns['stage_dispatch_lock'](d)
-  fcntl.flock(dispatchlock,fcntl.LOCK_EX)
+ dispatchlock=status_ns['dispatch_lock'](d,mode)
+ fcntl.flock(dispatchlock,fcntl.LOCK_EX)
+ need(not status_ns['path_present'](d/('cancelled-'+mode)),'exit_ping_'+mode+'_cancelled')
  if mode=='publish':
   for i,n in enumerate(r['nodes']):
    proof=json.loads(safe(d/('coverage-'+str(i)+'.json')).read_text())
@@ -272,12 +299,14 @@ elif mode in ('stage','publish'):
  request=d/('publication-'+mode+'.json');write(request,json.dumps({'binding':binding,'bot_enabled':r['bot_enabled'],'mode':mode,'spec_sha256':digest(before),'installer':r['installer'],'installer_sha256':r['installer_sha256']}).encode())
  if mode=='stage':
   # Persist the exact installer identity before acquisition can persist a lease.
-  fd=os.open(d,os.O_DIRECTORY);os.fsync(fd);os.close(fd)
+  for parent in (d,base,base.parent):
+   fd=os.open(parent,os.O_DIRECTORY);os.fsync(fd);os.close(fd)
   need(not (d/'cancelled-stage').exists(),'exit_ping_stage_cancelled')
   q=subprocess.run([scoped_installer(binding),'replacement-exit-ping-lease',binding,'acquire'],capture_output=True,timeout=28,pass_fds=(dispatchlock,))
   need(q.returncode==0,'exit_ping_topology_lease_failed')
   need(not (d/'cancelled-stage').exists(),'exit_ping_stage_cancelled')
- q=subprocess.run(['systemd-run','--quiet','--collect','--unit=ultra-ping-publication-'+mode+'-'+binding,'--property=Type=exec','--property=RuntimeMaxSec=240','--property=TimeoutStopSec=240','--property=KillMode=control-group','--property=ExecStopPost=/usr/bin/python3 '+str(workerpath)+' recover '+str(request),'/usr/bin/python3',str(workerpath),'apply',str(request)],capture_output=True,timeout=10)
+ need(not status_ns['path_present'](d/('cancelled-'+mode)),'exit_ping_'+mode+'_cancelled')
+ q=subprocess.run(['systemd-run','--quiet','--collect','--unit=ultra-ping-publication-'+mode+'-'+binding,'--property=Type=exec','--property=RuntimeMaxSec=240','--property=TimeoutStopSec=240','--property=KillMode=control-group','--property=ExecStopPost=/usr/bin/python3 '+str(workerpath)+' recover '+str(request),'/usr/bin/python3',str(workerpath),'apply',str(request)],capture_output=True,timeout=10,pass_fds=(dispatchlock,))
  need(q.returncode==0,'exit_ping_publication_start_failed')
  print(json.dumps({'state':'running','binding':binding}))
 else:raise ValueError('exit_ping_mode_invalid')

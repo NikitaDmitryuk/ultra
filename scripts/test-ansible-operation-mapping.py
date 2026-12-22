@@ -14,10 +14,10 @@ spec.loader.exec_module(controller)
 
 class OperationMappingTests(unittest.TestCase):
     def test_every_operation_resolves_to_one_existing_implementation(self):
-        self.assertEqual(len(controller.OPERATIONS), 29)
+        self.assertEqual(len(controller.OPERATIONS), 30)
         self.assertEqual(set(controller.PLAYBOOKS), controller.OPERATIONS)
         selected = {controller.operation_playbook(op) for op in controller.OPERATIONS}
-        self.assertEqual(len(selected), 27)
+        self.assertEqual(len(selected), 28)
         self.assertNotIn(controller.GAMING_EXIT_PLAYBOOK, selected)
         selected.add(controller.GAMING_EXIT_PLAYBOOK)
         retired = {

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -108,24 +107,22 @@ func TestFrozenLocalBootstrapRetryAttachesSameBrokerLease(t *testing.T) {
 					}
 					return context.WithValue(ctx, retryAttachmentTestKey{}, id), func() { released = true }, nil
 				},
-				replay: func(ctx context.Context, path, python, exe string) (deployansible.Receipt, error) {
-					replayed = true
-					if ctx.Value(retryAttachmentTestKey{}) != lifecycleID(attempt) || path != directory {
-						t.Fatal("attached lease not reused")
-					}
-					return deployansible.Receipt{State: "succeeded"}, nil
-				},
 				remoteLock: func(ctx context.Context, lock string) (context.Context, func(), error) {
 					remote = true
 					return ctx, func() {}, nil
 				},
 			}
-			_, err := retryFrozenBootstrapOperatorWith(
+			_, err := withFrozenBootstrapStageLeaseWith(
 				context.Background(),
 				directory,
-				"/usr/bin/python3",
-				"/usr/bin/ansible-playbook",
 				deps,
+				func(ctx context.Context) (deployansible.Receipt, error) {
+					replayed = true
+					if ctx.Value(retryAttachmentTestKey{}) != lifecycleID(attempt) {
+						t.Fatal("attached lease not reused")
+					}
+					return deployansible.Receipt{State: "succeeded"}, nil
+				},
 			)
 			if fault == "none" {
 				if err != nil || !attached || !replayed || !released {
@@ -188,16 +185,55 @@ func TestFrozenRemoteBootstrapRetryRejectsBeforeLocksOrAction(t *testing.T) {
 					t.Fatal("unsupported remote retry attached a broker lease")
 					return ctx, func() {}, nil
 				},
-				replay: func(context.Context, string, string, string) (deployansible.Receipt, error) {
+			}
+			_, err := withFrozenBootstrapStageLeaseWith(
+				context.Background(),
+				"/tmp/legacy-fixture/apply",
+				deps,
+				func(context.Context) (deployansible.Receipt, error) {
 					t.Fatal("unsupported remote retry reached action")
 					return deployansible.Receipt{}, nil
 				},
-			}
-			_, err := retryFrozenBootstrapOperatorWith(context.Background(), "/tmp/legacy-fixture/apply", "python", "ansible", deps)
+			)
 			if err == nil || err.Error() != "retry_remote_lifecycle_attachment_unsupported" {
 				t.Fatalf("unexpected rejection: %v", err)
 			}
 		})
+	}
+}
+
+func TestFrozenLegacyControllerPreflightRetryRejected(t *testing.T) {
+	request := []byte(`{"inventory":{},"variables":{"ultra_lock_directory":"/fixture"}}`)
+	digest := sha256.Sum256(request)
+	id := hex.EncodeToString(digest[:])
+	job, err := json.Marshal(
+		map[string]any{"schema_version": 1, "operation": "preflight-legacy-controller", "request_sha256": id, "binary_sha256": id},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := frozenBootstrapRetryDependencies{readPrivate: func(path string) ([]byte, error) {
+		switch filepath.Base(path) {
+		case "request.json":
+			return request, nil
+		case "job.json":
+			return job, nil
+		default:
+			t.Fatalf("unexpected read: %s", path)
+			return nil, os.ErrNotExist
+		}
+	}}
+	_, err = withFrozenBootstrapStageLeaseWith(
+		context.Background(),
+		"/fixture/attempt/preflight",
+		deps,
+		func(context.Context) (deployansible.Receipt, error) {
+			t.Fatal("stale preflight reached action")
+			return deployansible.Receipt{}, nil
+		},
+	)
+	if err == nil || err.Error() != "retry_bootstrap_operation_required" {
+		t.Fatalf("unexpected rejection: %v", err)
 	}
 }
 
@@ -268,101 +304,20 @@ func TestFrozenRemoteInspectionRetryUsesOriginalLocksAndPinnedTarget(t *testing.
 			t.Fatal("read-only remote inspection must not attach broker")
 			return nil, nil, nil
 		},
-		replay: func(ctx context.Context, path, _, _ string) (deployansible.Receipt, error) {
-			if path != directory || ctx.Value(retryAttachmentTestKey{}) != lock {
-				t.Fatal("retry did not retain frozen stage and original state lock")
+	}
+	receiptResult, err := withFrozenBootstrapStageLeaseWith(
+		context.Background(),
+		directory,
+		deps,
+		func(ctx context.Context) (deployansible.Receipt, error) {
+			if ctx.Value(retryAttachmentTestKey{}) != lock {
+				t.Fatal("original state lock not retained")
 			}
 			return deployansible.Receipt{State: "succeeded"}, nil
 		},
-	}
-	receiptResult, err := retryFrozenBootstrapOperatorWith(context.Background(), directory, "python", "ansible", deps)
+	)
 	if err != nil || receiptResult.State != "succeeded" {
 		t.Fatalf("frozen remote inspection retry failed: receipt=%#v err=%v", receiptResult, err)
-	}
-}
-
-func TestFrozenRemoteInspectionRetryReplaysFailedFrozenStage(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python unavailable")
-	}
-	root := t.TempDir()
-	if err = os.Chmod(root, 0700); err != nil {
-		t.Fatal(err)
-	}
-	operator := filepath.Join(root, "operator")
-	if err = os.Mkdir(operator, 0700); err != nil {
-		t.Fatal(err)
-	}
-	planRoot := filepath.Join(root, "bootstrap-plan")
-	attempt := filepath.Join(planRoot, "attempt-frozen")
-	if err = os.MkdirAll(attempt, 0700); err != nil {
-		t.Fatal(err)
-	}
-	stage := filepath.Join(attempt, "inspect")
-	if err = os.WriteFile(filepath.Join(planRoot, "attempt.json"), []byte(`{"active":"attempt-frozen","complete":false}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	inventory := map[string]any{"all": map[string]any{
-		"vars": map[string]any{
-			"ultra_inspect_dir":       filepath.Join(attempt, "inspection"),
-			"ansible_ssh_common_args": "-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o UserKnownHostsFile=/tmp/pinned-hosts",
-		},
-		"children": map[string]any{"bridge": map[string]any{"hosts": map[string]any{"bridge": map[string]any{
-			"ansible_host": "bridge.example",
-		}}}},
-	}}
-	variables := map[string]any{"ultra_lock_directory": root}
-	mode, _ := json.Marshal(frozenExecution{
-		Schema: 1, Target: "bridge.example|203.0.113.8", LockDirectory: root, OperatorDirectory: operator,
-	})
-	if err = os.WriteFile(filepath.Join(attempt, "execution-mode.json"), mode, 0600); err != nil {
-		t.Fatal(err)
-	}
-	executable := filepath.Join(root, "ansible-playbook")
-	source := "#!" + python + `
-import json,pathlib,sys
-job=pathlib.Path(sys.argv[-1][1:]).parent
-count=job/'calls'
-n=int(count.read_text())+1 if count.exists() else 1
-count.write_text(str(n))
-if n == 1: sys.exit(1)
-variables=json.loads((job/'variables.json').read_text())
-result=pathlib.Path(variables['ultra_result_file'])
-result.write_text(json.dumps({'verified': True}))
-result.chmod(0o600)
-inspection=pathlib.Path(json.loads((job/'inventory.json').read_text())['all']['vars']['ultra_inspect_dir'])
-inspection.mkdir(parents=True,exist_ok=True)
-(inspection/'bridge.json').write_text('{}')
-`
-	if err = os.WriteFile(executable, []byte(source), 0700); err != nil {
-		t.Fatal(err)
-	}
-	ctx, release, err := deployansible.WithOperationLock(context.Background(), root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = deployansible.RunLocal(ctx, "inspect-bootstrap", inventory, variables, stage, python, executable); err == nil {
-		t.Fatal("initial failure missing")
-	}
-	release()
-	originalRequest, err := os.ReadFile(filepath.Join(stage, "request.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = retryFrozenBootstrapOperator(context.Background(), stage, python, executable); err != nil {
-		t.Fatal("retry frozen remote inspection:", err)
-	}
-	requestAfter, err := os.ReadFile(filepath.Join(stage, "request.json"))
-	if err != nil || string(requestAfter) != string(originalRequest) {
-		t.Fatal("frozen inspection request changed during retry", err)
-	}
-	calls, err := os.ReadFile(filepath.Join(stage, "calls"))
-	if err != nil || string(calls) != "2" {
-		t.Fatalf("inspection replay count = %q, err=%v", calls, err)
-	}
-	if _, err = os.Stat(filepath.Join(stage, "history", "attempt-1.json")); err != nil {
-		t.Fatal("failed receipt was not archived before retry:", err)
 	}
 }
 
@@ -457,18 +412,16 @@ func TestFrozenLocalBootstrapRetrySerializesTwoInvocations(t *testing.T) {
 			return ctx, func() {}, nil
 		},
 	}
-	deps.replay = func(ctx context.Context, path, python, executable string) (deployansible.Receipt, error) {
-		second := deps
-		second.replay = func(context.Context, string, string, string) (deployansible.Receipt, error) {
-			t.Fatal("second invocation replayed before operator release")
+	action := func(ctx context.Context) (deployansible.Receipt, error) {
+		if _, err := withFrozenBootstrapStageLeaseWith(context.Background(), directory, deps, func(context.Context) (deployansible.Receipt, error) {
+			t.Fatal("second invocation ran before operator release")
 			return deployansible.Receipt{}, nil
-		}
-		if _, err := retryFrozenBootstrapOperatorWith(context.Background(), directory, python, executable, second); err == nil {
+		}); err == nil {
 			t.Fatal("second invocation shared operator lease")
 		}
 		return deployansible.Receipt{State: "succeeded"}, nil
 	}
-	if _, err := retryFrozenBootstrapOperatorWith(context.Background(), directory, "/usr/bin/python3", "/usr/bin/ansible-playbook", deps); err != nil {
+	if _, err := withFrozenBootstrapStageLeaseWith(context.Background(), directory, deps, action); err != nil {
 		t.Fatal(err)
 	}
 	if attached != 1 {

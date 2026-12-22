@@ -170,30 +170,6 @@ func (q *Queries) GetTrafficCompactionAllowsDelete(ctx context.Context) (bool, e
 	return allow_delete, err
 }
 
-const insertTrafficSample = `-- name: InsertTrafficSample :exec
-INSERT INTO traffic_stats(user_uuid, collected_at, uplink_bytes, downlink_bytes,exit_tag)
-VALUES($1, $2, $3, $4,$5)
-`
-
-type InsertTrafficSampleParams struct {
-	UserUuid      pgtype.UUID        `json:"user_uuid"`
-	CollectedAt   pgtype.Timestamptz `json:"collected_at"`
-	UplinkBytes   int64              `json:"uplink_bytes"`
-	DownlinkBytes int64              `json:"downlink_bytes"`
-	ExitTag       string             `json:"exit_tag"`
-}
-
-func (q *Queries) InsertTrafficSample(ctx context.Context, arg InsertTrafficSampleParams) error {
-	_, err := q.db.Exec(ctx, insertTrafficSample,
-		arg.UserUuid,
-		arg.CollectedAt,
-		arg.UplinkBytes,
-		arg.DownlinkBytes,
-		arg.ExitTag,
-	)
-	return err
-}
-
 const pruneOldTrafficSamples = `-- name: PruneOldTrafficSamples :execrows
 DELETE FROM traffic_stats WHERE collected_at < $1
 `
@@ -357,59 +333,4 @@ func (q *Queries) TrafficTimeline6h(ctx context.Context, arg TrafficTimeline6hPa
 		return nil, err
 	}
 	return items, nil
-}
-
-const upsertDailyRouteTraffic = `-- name: UpsertDailyRouteTraffic :exec
-INSERT INTO daily_route_traffic(user_uuid,day,exit_tag,uplink_bytes,downlink_bytes)
-VALUES($1,$2,$3,$4,$5)
-ON CONFLICT(user_uuid,day,exit_tag) DO UPDATE SET
- uplink_bytes=daily_route_traffic.uplink_bytes+EXCLUDED.uplink_bytes,
- downlink_bytes=daily_route_traffic.downlink_bytes+EXCLUDED.downlink_bytes
-`
-
-type UpsertDailyRouteTrafficParams struct {
-	UserUuid      pgtype.UUID `json:"user_uuid"`
-	Day           pgtype.Date `json:"day"`
-	ExitTag       string      `json:"exit_tag"`
-	UplinkBytes   int64       `json:"uplink_bytes"`
-	DownlinkBytes int64       `json:"downlink_bytes"`
-}
-
-func (q *Queries) UpsertDailyRouteTraffic(ctx context.Context, arg UpsertDailyRouteTrafficParams) error {
-	_, err := q.db.Exec(ctx, upsertDailyRouteTraffic,
-		arg.UserUuid,
-		arg.Day,
-		arg.ExitTag,
-		arg.UplinkBytes,
-		arg.DownlinkBytes,
-	)
-	return err
-}
-
-const upsertMonthlyTraffic = `-- name: UpsertMonthlyTraffic :exec
-INSERT INTO monthly_traffic(user_uuid, year, month, uplink_bytes, downlink_bytes, updated_at)
-VALUES($1, $2, $3, $4, $5, NOW())
-ON CONFLICT(user_uuid, year, month) DO UPDATE SET
-  uplink_bytes = monthly_traffic.uplink_bytes + EXCLUDED.uplink_bytes,
-  downlink_bytes = monthly_traffic.downlink_bytes + EXCLUDED.downlink_bytes,
-  updated_at = NOW()
-`
-
-type UpsertMonthlyTrafficParams struct {
-	UserUuid      pgtype.UUID `json:"user_uuid"`
-	Year          int32       `json:"year"`
-	Month         int32       `json:"month"`
-	UplinkBytes   int64       `json:"uplink_bytes"`
-	DownlinkBytes int64       `json:"downlink_bytes"`
-}
-
-func (q *Queries) UpsertMonthlyTraffic(ctx context.Context, arg UpsertMonthlyTrafficParams) error {
-	_, err := q.db.Exec(ctx, upsertMonthlyTraffic,
-		arg.UserUuid,
-		arg.Year,
-		arg.Month,
-		arg.UplinkBytes,
-		arg.DownlinkBytes,
-	)
-	return err
 }

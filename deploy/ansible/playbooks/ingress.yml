@@ -116,7 +116,6 @@
         receipt: /var/lib/ultra-ingress/managed.json
         state: absent
       loop: "{{ ingress_retirement.aliases | default([]) }}"
-      register: ingress_retired_aliases
       no_log: true
       when: ultra_ingress_action == 'retire'
     - name: Validate ingress after old aliases are retired
@@ -128,9 +127,7 @@
       ansible.builtin.systemd_service:
         name: nginx.service
         state: reloaded
-      when:
-        - ultra_ingress_action == 'retire'
-        - ingress_retired_aliases.changed | default(false)
+      when: ultra_ingress_action == 'retire'
     - name: Verify target ingress TLS after old aliases are retired
       ultra_ingress_probe:
         kind: tls
@@ -166,6 +163,21 @@
         name: ingress
         tasks_from: adopt
       when: ultra_ingress_action == 'adopt'
+    - name: Inspect pending ownership transaction for a renewal hook
+      ultra_retire_experiment:
+        phase: pending-hook
+      register: ingress_experiment_pending
+      no_log: true
+      when: ultra_ingress_action == 'retire-experiment'
+    - name: Reconcile pending renewal-hook ownership before retirement discovery
+      ultra_owned_file:
+        path: "{{ ingress_experiment_pending.path }}"
+        receipt: /var/lib/ultra-ingress/managed.json
+        state: reconcile
+      no_log: true
+      when:
+        - ultra_ingress_action == 'retire-experiment'
+        - ingress_experiment_pending.path is string
     - name: Discover existing experimental state before optional retirement
       ultra_retire_experiment:
         phase: discover
@@ -174,14 +186,14 @@
       when: ultra_ingress_action == 'retire-experiment'
     - name: Retire obsolete owned renewal branch when no experiment was installed
       ultra_owned_file:
-        path: "{{ ingress_experiment_discovery.hook.path }}"
+        path: "{{ item.path }}"
         receipt: /var/lib/ultra-ingress/managed.json
-        content: "{{ ingress_experiment_discovery.hook.content }}"
+        content: "{{ item.content }}"
         mode: "0755"
+      loop: "{{ ingress_experiment_discovery.hooks | default([]) }}"
       when:
         - ultra_ingress_action == 'retire-experiment'
         - not ingress_experiment_discovery.needed
-        - ingress_experiment_discovery.hook | default({}) | length > 0
       no_log: true
     - name: Validate legacy experimental ownership and recovery metadata
       ultra_retire_experiment:
@@ -195,25 +207,21 @@
         state: absent
       no_log: true
       when: ultra_ingress_action == 'retire-experiment' and ingress_experiment_discovery.needed
-    - name: Require persisted subscription cache refreshed after unpublication
+    - name: Require proof of a full subscription cache refresh after unpublication
       ultra_retire_experiment:
         phase: verify
       register: ingress_experiment_retirement
-      until: ingress_experiment_retirement is succeeded
-      retries: 20
-      delay: 3
-      no_log: true
       when: ultra_ingress_action == 'retire-experiment' and ingress_experiment_discovery.needed
     - name: Remove experimental restart from the exact owned renewal hook
       ultra_owned_file:
-        path: "{{ ingress_experiment_retirement.hook.path }}"
+        path: "{{ item.path }}"
         receipt: /var/lib/ultra-ingress/managed.json
-        content: "{{ ingress_experiment_retirement.hook.content }}"
+        content: "{{ item.content }}"
         mode: "0755"
+      loop: "{{ ingress_experiment_retirement.hooks | default([]) }}"
       when:
         - ultra_ingress_action == 'retire-experiment'
         - ingress_experiment_discovery.needed
-        - ingress_experiment_retirement.hook | default({}) | length > 0
       no_log: true
     - name: Inspect retained experimental unit before stopping
       ansible.builtin.stat:

@@ -1,13 +1,17 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/quota"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // PoolQuota exposes a single owner's ceiling; physical route statistics stay separate.
@@ -407,27 +411,145 @@ func (r *QuotaRepo) poolRuntimeLimits(
 	return out, nil
 }
 
-// PreflightBatches checks all pending periods before any can be acknowledged.
-func (r *QuotaRepo) PreflightBatches(ctx context.Context, batches []runtimestate.TrafficBatch) error {
-	ids := make([]string, 0)
-	seen := map[string]bool{}
-	for _, batch := range batches {
-		for _, sample := range batch.Samples {
-			id := sample.ExitID
-			if id != "" && id != "direct" && id != "block" && !seen[id] {
-				ids = append(ids, id)
-				seen[id] = true
+// PreflightBatches checks a replay snapshot before any of it can be acknowledged.
+func (r *TrafficRepo) PreflightBatches(ctx context.Context, batches []runtimestate.TrafficBatch) error {
+	if len(batches) == 0 {
+		return nil
+	}
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err = tx.Exec(ctx, `LOCK TABLE quota_exit_membership IN SHARE MODE`); err != nil {
+		return err
+	}
+	type identityKey struct{ node, batch pgtype.UUID }
+	identities := make(map[identityKey][32]byte, len(batches))
+	var routes pendingBatchRoutes
+	const pageSize = 1024
+	for start := 0; start < len(batches); start += pageSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page := batches[start:min(start+pageSize, len(batches))]
+		nodes, ids := make([]pgtype.UUID, 0, len(page)), make([]pgtype.UUID, 0, len(page))
+		unique := make([]runtimestate.TrafficBatch, 0, len(page))
+		for _, batch := range page {
+			identity, err := validateTrafficBatch(batch)
+			if err != nil {
+				return err
+			}
+			key := identityKey{identity.node, identity.batch}
+			if previous, ok := identities[key]; ok {
+				if previous != identity.digest {
+					return errors.New("traffic batch identity conflict")
+				}
+				continue
+			}
+			identities[key] = identity.digest
+			nodes, ids = append(nodes, identity.node), append(ids, identity.batch)
+			unique = append(unique, batch)
+		}
+		if len(unique) == 0 {
+			continue
+		}
+		rows, err := tx.Query(
+			ctx,
+			`SELECT b.node_id,b.batch_id,b.digest FROM unnest($1::uuid[], $2::uuid[]) p(node_id,batch_id) JOIN traffic_batches b USING(node_id,batch_id)`,
+			nodes,
+			ids,
+		)
+		if err != nil {
+			return err
+		}
+		committed := make(map[identityKey]bool)
+		for rows.Next() {
+			var key identityKey
+			var digest []byte
+			if err := rows.Scan(&key.node, &key.batch, &digest); err != nil {
+				rows.Close()
+				return err
+			}
+			want := identities[key]
+			if !bytes.Equal(digest, want[:]) {
+				rows.Close()
+				return errors.New("traffic batch identity conflict")
+			}
+			committed[key] = true
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for i, batch := range unique {
+			if !committed[identityKey{nodes[i], ids[i]}] {
+				if err := routes.collect(batch.Samples, false); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	if len(ids) == 0 {
+	if err := routes.validate(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+type pendingBatchRoutes struct {
+	ids, legacy map[string]struct{}
+}
+
+func (r *pendingBatchRoutes) collect(samples []runtimestate.Sample, normalize bool) error {
+	for i := range samples {
+		s := &samples[i]
+		exitID := s.ExitID
+		const prefix = "gaming-to-exit-"
+		if strings.HasPrefix(s.ExitID, prefix) {
+			physical := strings.TrimPrefix(s.ExitID, prefix)
+			parsed, err := uuid.Parse(physical)
+			if err != nil || parsed.String() != physical || s.ExitTag != s.ExitID || s.ChargeTotalBytes != 0 {
+				return errors.New("unclassified legacy gaming route")
+			}
+			if r.legacy == nil {
+				r.legacy = make(map[string]struct{})
+			}
+			r.legacy[physical] = struct{}{}
+			exitID = physical
+			if normalize {
+				s.ExitID = physical
+			}
+		}
+		if exitID != "" && exitID != "direct" && exitID != "block" {
+			if r.ids == nil {
+				r.ids = make(map[string]struct{})
+			}
+			r.ids[exitID] = struct{}{}
+		}
+	}
+	return nil
+}
+
+// Caller holds a SHARE table lock until its transaction commits.
+func (r *pendingBatchRoutes) validate(ctx context.Context, tx pgx.Tx) error {
+	if len(r.ids) == 0 {
 		return nil
 	}
+	ids := make([]string, 0, len(r.ids))
+	for id := range r.ids {
+		ids = append(ids, id)
+	}
+	legacy := make([]string, 0, len(r.legacy))
+	for id := range r.legacy {
+		legacy = append(legacy, id)
+	}
 	var unknown bool
-	err := r.db.Pool.QueryRow(ctx, `SELECT
- EXISTS(SELECT 1 FROM quota_exit_membership WHERE scope='vultr') AND
+	err := tx.QueryRow(ctx, `SELECT
+ (EXISTS(SELECT 1 FROM quota_exit_membership WHERE scope='vultr') AND
  EXISTS(SELECT 1 FROM unnest($1::text[]) AS pending(exit_id)
- WHERE NOT EXISTS(SELECT 1 FROM quota_exit_membership m WHERE m.exit_id=pending.exit_id))`, ids).Scan(&unknown)
+ WHERE NOT EXISTS(SELECT 1 FROM quota_exit_membership m WHERE m.exit_id=pending.exit_id))) OR
+ EXISTS(SELECT 1 FROM unnest($2::text[]) AS legacy(exit_id)
+ WHERE NOT EXISTS(SELECT 1 FROM quota_exit_membership m WHERE m.exit_id=legacy.exit_id)
+ OR EXISTS(SELECT 1 FROM quota_exit_membership m WHERE m.exit_id='gaming-to-exit-' || legacy.exit_id))`, ids, legacy).Scan(&unknown)
 	if err != nil {
 		return err
 	}

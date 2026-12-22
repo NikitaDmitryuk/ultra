@@ -56,6 +56,7 @@ type replacementSteps struct {
 	Clean                func(context.Context, replacementTarget, []exits.BootstrapEntry) error
 	RetireJournal        func() error
 	Bootstrap            func(context.Context) error
+	Finalize             func(context.Context, func() error) error
 	Checkpoint           func(string) error
 }
 
@@ -154,6 +155,11 @@ func executeProductionReplacement(
 		return err
 	}
 	for _, target := range targets {
+		// A previous cleanup can take long enough for another session or primary
+		// transaction to appear. Recheck the whole fleet before each mutation.
+		if err := quiescent("quiescence-before-clean-" + target.Role); err != nil {
+			return err
+		}
 		if err := run("clean-"+target.Role, func() error { return steps.Clean(ctx, target, expected.Routes) }); err != nil {
 			return err
 		}
@@ -170,10 +176,16 @@ func executeProductionReplacement(
 	if err := run("bootstrap", func() error { return steps.Bootstrap(ctx) }); err != nil {
 		return err
 	}
-	if err := run("primary-after-bootstrap", check); err != nil {
-		return err
+	finalize := func() error {
+		if err := run("primary-after-bootstrap", check); err != nil {
+			return err
+		}
+		return steps.Checkpoint("completed")
 	}
-	return steps.Checkpoint("completed")
+	if steps.Finalize != nil {
+		return steps.Finalize(ctx, finalize)
+	}
+	return finalize()
 }
 
 func replacementTargets(p *installplan.InstallPlan) ([]replacementTarget, error) {
@@ -181,12 +193,12 @@ func replacementTargets(p *installplan.InstallPlan) ([]replacementTarget, error)
 		return nil, errors.New("replacement_remote_dedicated_primary_required")
 	}
 	targets := []replacementTarget{{p.Bridge.SSHHost, p.BridgeSSHIdentity(), "bridge"}}
-	seen := map[string]bool{p.Bridge.SSHHost: true}
 	for n, exit := range p.Exits {
-		if seen[exit.SSHHost] {
-			return nil, errors.New("replacement_duplicate_target")
+		for _, target := range targets {
+			if samePreservedPrimaryHost(target.Address, exit.SSHHost) {
+				return nil, errors.New("replacement_duplicate_target")
+			}
 		}
-		seen[exit.SSHHost] = true
 		targets = append(targets, replacementTarget{exit.SSHHost, p.ExitSSHIdentity(exit), "exit-" + strconv.Itoa(n)})
 	}
 	for _, target := range targets {
@@ -438,6 +450,14 @@ func runProductionReplacement(args []string, output io.Writer) (result error) {
 		}
 	}
 	routesRaw, _ := json.Marshal(before.Routes)
+	knownBridges := make(map[string]bool)
+	for _, target := range targets {
+		for _, plan := range scopePlans {
+			if samePreservedPrimaryHost(target.Address, plan.Bridge.SSHHost) {
+				knownBridges[target.Address] = true
+			}
+		}
+	}
 	targetsRaw, _ := json.Marshal(targets)
 	if err = replaceUpgradeMetadata(filepath.Join(*state, "targets.json"), targetsRaw); err != nil {
 		return err
@@ -473,7 +493,9 @@ func runProductionReplacement(args []string, output io.Writer) (result error) {
 		}
 	}()
 	remote := func(ctx context.Context, target replacementTarget, mode string) error {
-		parameters := []string{mode, target.Role, digestSHA256(configRaw), p.Database.PrimaryHost, string(routesRaw)}
+		bridge := knownBridges[target.Address]
+		remoteBinding := digestSHA256(configRaw)
+		parameters := []string{mode, target.Role, remoteBinding, p.Database.PrimaryHost, string(routesRaw), strconv.FormatBool(bridge)}
 		var raw []byte
 		var err error
 		if mode == "discover" {
@@ -484,12 +506,8 @@ func runProductionReplacement(args []string, output io.Writer) (result error) {
 		if err != nil {
 			return err
 		}
-		var receipt struct {
-			State   string `json:"state"`
-			Binding string `json:"binding"`
-		}
-		if json.Unmarshal(raw, &receipt) != nil || receipt.State != mode || receipt.Binding != digestSHA256(configRaw) {
-			return errors.New("replacement_host_receipt_invalid")
+		if err := validateReplacementHostReceipt(raw, mode, remoteBinding, bridge); err != nil {
+			return err
 		}
 		return replaceUpgradeMetadata(filepath.Join(*state, mode+"-"+target.Role+".json"), raw)
 	}
@@ -603,35 +621,70 @@ func runProductionReplacement(args []string, output io.Writer) (result error) {
 			if err := child.Run(); err != nil {
 				return err
 			}
-			if err := stepsObserveReplacement(ctx, observe, before); err != nil {
-				return err
-			}
-			return finishReplacementPing(
-				ctx,
-				p,
-				pingRollout,
-				*state,
-				func(ctx context.Context) error { return stepsObserveReplacement(ctx, observe, before) },
-			)
+			return stepsObserveReplacement(ctx, observe, before)
 		},
+	}
+	if pingRollout != nil {
+		steps.Finalize = func(ctx context.Context, finalize func() error) error {
+			return finishReplacementPing(ctx, p, pingRollout, *state,
+				func(ctx context.Context) error { return stepsObserveReplacement(ctx, observe, before) }, finalize)
+		}
 	}
 	if failedExecution != nil {
 		steps.AdmitFailedExecution = admitReplacementFailedExecution(*failedExecution, failedScope, before, steps)
 	}
 	executionErr := executeProductionReplacement(ctx, targets, before, steps)
-	if executionErr == nil && pingRollout != nil {
-		_, executionErr = retainedMutation(
-			ctx,
-			p,
-			p.Bridge.SSHHost,
-			p.BridgeSSHIdentity(),
-			false,
-			replacementPingReleaseProgram,
-			[]string{pingRollout.Binding},
-		)
-	}
 	completed = executionErr == nil
 	return executionErr
+}
+
+func validateReplacementHostReceipt(raw []byte, mode, binding string, bridge bool) error {
+	var receipt struct {
+		State      string `json:"state"`
+		Binding    string `json:"binding"`
+		Checkpoint string `json:"bridge_checkpoint"`
+		Code       string `json:"code"`
+	}
+	if retainedReconcileUniqueJSON(raw) != nil || json.Unmarshal(raw, &receipt) != nil {
+		return errors.New("replacement_host_receipt_invalid")
+	}
+	if receipt.Code != "" {
+		switch receipt.Code {
+		case "replacement_bridge_checkpoint_unsupported", "replacement_bridge_stop_unit_unsupported",
+			"replacement_bridge_pidfd_unavailable", "replacement_bridge_unit_pin_unavailable",
+			"replacement_bridge_layout_unsupported", "replacement_bridge_pending_unresolved",
+			"replacement_bridge_stop_record_invalid", "replacement_bridge_invocation_unverified",
+			"replacement_bridge_invocation_changed", "replacement_bridge_stop_unverified",
+			"replacement_bridge_checkpoint_unverified", "replacement_bridge_unmanaged_relay",
+			"replacement_bridge_fence_directory_invalid", "replacement_bridge_fence_busy",
+			"replacement_bridge_fence_lost", "replacement_bridge_boot_unavailable",
+			"replacement_bridge_signal_failed", "replacement_bridge_journal_unavailable",
+			"replacement_bridge_journal_busy", "replacement_bridge_journal_changed":
+			return errors.New(receipt.Code)
+		default:
+			return errors.New("replacement_host_receipt_invalid")
+		}
+	}
+	if receipt.State != mode || receipt.Binding != binding {
+		return errors.New("replacement_host_receipt_invalid")
+	}
+	switch receipt.Checkpoint {
+	case "unassessed":
+		if mode == "discover" {
+			return nil
+		}
+	case "verified", "empty":
+		return nil
+	case "not-required":
+		if !bridge {
+			return nil
+		}
+	case "running", "pending":
+		if mode == "discover" {
+			return nil
+		}
+	}
+	return errors.New("replacement_bridge_checkpoint_unverified")
 }
 
 func removeProductionReplacementJournal(path string) error {

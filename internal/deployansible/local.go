@@ -141,6 +141,7 @@ func runLocal(
 		"resume-adoption":              true,
 		"lifecycle":                    true,
 		"prepare-controller":           true,
+		"preflight-legacy-controller":  true,
 		"inspect-bootstrap":            true,
 		"status-automation":            true,
 		"resume-automation":            true,

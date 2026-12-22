@@ -24,7 +24,6 @@ ADR фиксирует долгосрочный выбор границ комп
 
 | ADR | Статус |
 | --- | --- |
-| [0001 — Контекст Codex в репозитории](0001-codex-context.md) | accepted |
 | [0002 — Failover по передаче полезных данных](0002-exit-failover.md) | accepted |
 | [0003 — Отзываемая подписка Happ](0003-happ-subscription.md) | superseded |
 | [0004 — Резерв по месту измеренного отказа](0004-reserve-topology.md) | superseded |

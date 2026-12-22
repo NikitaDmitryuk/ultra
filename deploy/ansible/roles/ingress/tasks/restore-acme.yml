@@ -1,0 +1,36 @@
+---
+- name: Restore the durable ACME before image
+  ultra_owned_file:
+    path: /etc/nginx/conf.d/ultra-acme.conf
+    receipt: /var/lib/ultra-ingress/managed.json
+    journal: /var/lib/ultra-ingress/acme.json
+    state: temporary-restore
+  register: ingress_acme_restoration
+- name: Apply restored ACME routing before discarding its receipt
+  when: ingress_acme_restoration.pending and not ansible_check_mode
+  block:
+    - name: Validate restored ACME listener configuration
+      ansible.builtin.command:
+        argv: [nginx, -t]
+      changed_when: false
+    - name: Inspect Nginx service state for ACME restoration
+      ansible.builtin.command:
+        argv: [systemctl, show, --property=ActiveState, --value, nginx.service]
+      register: ingress_acme_nginx_state
+      changed_when: false
+      failed_when: ingress_acme_nginx_state.rc != 0 or ingress_acme_nginx_state.stdout not in ['active', 'inactive']
+    - name: Restore active challenge routing if Nginx is running
+      ansible.builtin.command:
+        argv: [systemctl, reload, nginx.service]
+      changed_when: true
+      when: ingress_acme_nginx_state.stdout == 'active'
+    - name: Require proof that active Nginx applied the restored routing
+      ansible.builtin.fail:
+        msg: "Nginx reload completion does not prove routing was applied; ACME recovery receipt retained for operator verification."
+      when: ingress_acme_nginx_state.stdout == 'active'
+    - name: Complete ACME restoration after successful reload
+      ultra_owned_file:
+        path: /etc/nginx/conf.d/ultra-acme.conf
+        receipt: /var/lib/ultra-ingress/managed.json
+        journal: /var/lib/ultra-ingress/acme.json
+        state: temporary-finish

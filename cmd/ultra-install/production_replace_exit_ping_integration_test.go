@@ -10,12 +10,16 @@ import (
 	"crypto/x509/pkix"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,6 +27,92 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 )
+
+func TestReplacementPingTransactionGatesAndRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name, fail string
+		want       []string
+	}{
+		{"success", "", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "publish:0", "primary-after-bootstrap", "completed", "release"}},
+		{"uncertain stage", "stage:0", []string{"stage:0", "stop-stage:0", "disable:0", "release"}},
+		{"snapshot changed after drain", "verify:1", []string{"stage:0", "verify:1", "stop-stage:0", "disable:0", "release"}},
+		{"uncertain update", "update:1", []string{"stage:0", "verify:1", "update:1", "stop-stage:0", "disable:0", "rollback:1", "release"}},
+		{"unverified exit", "probe:1", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "stop-stage:0", "disable:0", "rollback:1", "release"}},
+		{"snapshot changed before publish", "verify:2", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "stop-stage:0", "disable:0", "rollback:1", "release"}},
+		{"uncertain publication", "publish:0", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "publish:0", "stop-stage:0", "disable:0", "rollback:1", "release"}},
+		{"post-publication primary failed", "primary-after-bootstrap", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "publish:0", "primary-after-bootstrap", "stop-stage:0", "disable:0", "rollback:1", "release"}},
+		{"completion checkpoint failed", "completed", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "publish:0", "primary-after-bootstrap", "completed", "stop-stage:0", "disable:0", "rollback:1", "release"}},
+		{"uncertain commit release", "release", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "publish:0", "primary-after-bootstrap", "completed", "release"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binding := strings.Repeat("a", 64)
+			rollout := &replacementPingRollout{Binding: binding, Nodes: []replacementPingRoute{{}, {Retained: true}}}
+			var calls []string
+			checks := 0
+			invoke := func(call string) error {
+				calls = append(calls, call)
+				if call == tc.fail {
+					return errors.New("injected uncertain outcome")
+				}
+				return nil
+			}
+			err := finishReplacementPingTransaction(context.Background(), rollout, t.TempDir(),
+				func(context.Context) error { checks++; return invoke(fmt.Sprintf("verify:%d", checks)) },
+				func(_ context.Context, mode string, index int) ([]byte, error) {
+					if err := invoke(fmt.Sprintf("%s:%d", mode, index)); err != nil {
+						return nil, err
+					}
+					return []byte(fmt.Sprintf(`{"binding":%q,"verified":true,"count":2}`, binding)), nil
+				},
+				func(context.Context) error { return invoke("release") },
+				func() error {
+					if err := invoke("primary-after-bootstrap"); err != nil {
+						return err
+					}
+					return invoke("completed")
+				},
+			)
+			if (err == nil) != (tc.fail == "") {
+				t.Fatalf("transaction error: %v", err)
+			}
+			if !reflect.DeepEqual(calls, tc.want) {
+				t.Fatalf("calls = %v, want %v", calls, tc.want)
+			}
+		})
+	}
+}
+
+func TestReplacementPingSnapshotRejectsBindingChanges(t *testing.T) {
+	expected := replacementPrimary{
+		SystemIdentifier: "primary",
+		DatabaseOID:      42,
+		Migrations:       "fixture",
+		PingRoutes:       []replacementPingRoute{{ID: "exit", OperationID: "op", InstanceID: "instance", Pin: "pin"}},
+	}
+	for _, field := range []string{"primary", "schema", "exit", "operation", "instance", "pin"} {
+		t.Run(field, func(t *testing.T) {
+			actual := expected
+			actual.PingRoutes = append([]replacementPingRoute(nil), expected.PingRoutes...)
+			switch field {
+			case "primary":
+				actual.SystemIdentifier = "other"
+			case "schema":
+				actual.Migrations = "other"
+			case "exit":
+				actual.PingRoutes[0].ID = "other"
+			case "operation":
+				actual.PingRoutes[0].OperationID = "other"
+			case "instance":
+				actual.PingRoutes[0].InstanceID = "other"
+			case "pin":
+				actual.PingRoutes[0].Pin = "other"
+			}
+			if err := stepsObserveReplacement(context.Background(), func(context.Context) (replacementPrimary, error) { return actual, nil }, expected); err == nil {
+				t.Fatal("changed snapshot accepted")
+			}
+		})
+	}
+}
 
 func TestReplacementPingIsolatedXrayCoverage(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

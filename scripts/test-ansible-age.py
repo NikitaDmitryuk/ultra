@@ -110,7 +110,8 @@ class AgeRoleTest(unittest.TestCase):
                     name = 'roles/age/files/' + BUNDLE.age_name(architecture)
                     self.assertEqual(archive.extractfile(name).read(), architecture.encode())
                 self.assertIn('roles/age/tasks/main.yml', archive.getnames())
-        self.assertIn('python3 scripts/build-ansible-bundle.py --output dist/ultra-ansible.tar.gz', (ROOT / 'Makefile').read_text())
+        self.assertIn('python3 scripts/build-release.py --ansible-only', (ROOT / 'Makefile').read_text())
+        self.assertIn("'scripts/build-ansible-bundle.py', '--output'", (ROOT / 'scripts/build-release.py').read_text())
 
     def test_all_callers_use_shared_role_without_apt_age(self):
         for caller in ['host/tasks/main.yml', 'recovery/tasks/receiver.yml', 'restore/tasks/main.yml']:

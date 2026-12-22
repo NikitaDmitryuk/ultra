@@ -28,6 +28,7 @@ type shutdownRunner struct {
 	state      *runtimestate.Store
 	transfer   runtimestate.Transfer
 	closeState bool
+	closeErr   error
 }
 
 func (r *shutdownRunner) ConfigureAccounting(s *runtimestate.Store, users []auth.User) error {
@@ -47,7 +48,7 @@ func (r *shutdownRunner) Close() error {
 	if r.closeState {
 		_ = r.state.Close()
 	}
-	return r.testRuntimeRunner.Close()
+	return errors.Join(r.testRuntimeRunner.Close(), r.closeErr)
 }
 func (r *shutdownRunner) GetStatsManager() xraystats.Manager                  { return nil }
 func (r *shutdownRunner) DrainAccountTraffic() map[string]map[string][2]int64 { return nil }
@@ -98,7 +99,26 @@ func TestBridgeStartupFailureClosesRunnerBeforeState(t *testing.T) {
 	}
 }
 
-func TestBridgeReportsFinalCheckpointFailure(t *testing.T) {
+func TestBridgeFinalCheckpointEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		closeState bool
+		closedOnly bool
+		closeErr   error
+	}{
+		{name: "success"},
+		{name: "checkpoint failure", closeState: true},
+		{name: "diagnostics only", closedOnly: true},
+		{name: "proxy close failure", closeErr: errors.New("fixture close failure")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testBridgeFinalCheckpointEvidence(t, tc.closeState, tc.closedOnly, tc.closeErr)
+		})
+	}
+}
+
+func testBridgeFinalCheckpointEvidence(t *testing.T, closeState, closedOnly bool, closeErr error) {
+	t.Helper()
 	r, _, payload := runtimeFixture(t)
 	r.spec.Database = &config.DatabaseSpec{DSN: "unused"}
 	payload.Fingerprint = runtimeFingerprint(r.spec)
@@ -117,12 +137,25 @@ func TestBridgeReportsFinalCheckpointFailure(t *testing.T) {
 	if err = state.Close(); err != nil {
 		t.Fatal(err)
 	}
-	runner := &shutdownRunner{testRuntimeRunner: &testRuntimeRunner{}, closeState: true}
+	if closedOnly {
+		path = filepath.Join(t.TempDir(), "missing.db")
+	}
+	runner := &shutdownRunner{testRuntimeRunner: &testRuntimeRunner{}, closeState: closeState, closeErr: closeErr}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err = runBridge(ctx, r.spec, "unused", path, "", runner, "error", r.log, bridgeOptions{CacheOnly: true})
-	if err == nil || !strings.Contains(err.Error(), "final stats checkpoint failed") {
+	checkpointed := false
+	err = runBridge(ctx, r.spec, "unused", path, "", runner, "error", r.log, bridgeOptions{CacheOnly: true, checkpointed: &checkpointed})
+	if closeState && (err == nil || !strings.Contains(err.Error(), "final stats checkpoint failed")) {
 		t.Fatalf("checkpoint error not propagated: %v", err)
+	}
+	if closeErr != nil && (err == nil || !strings.Contains(err.Error(), "proxy shutdown failed")) {
+		t.Fatalf("proxy shutdown error not propagated: %v", err)
+	}
+	if !closeState && closeErr == nil && err != nil {
+		t.Fatal(err)
+	}
+	if checkpointed != (!closeState && !closedOnly && closeErr == nil) {
+		t.Fatalf("unexpected final checkpoint evidence: %t", checkpointed)
 	}
 }
 

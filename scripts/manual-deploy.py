@@ -192,47 +192,27 @@ def prepare_runtime_environment(repo, source):
     environment['GOCACHE'] = str(go_cache)
     # Never inherit an unchecked runtime override into a candidate build.
     environment.pop('ULTRA_VERIFIED_RUNTIME_DIR', None)
-    cached = repo / 'dist'
-    if (cached / 'release-manifest.json').is_file():
-        spec = importlib.util.spec_from_file_location('manual_runtime', source / 'scripts/manual-deploy-runtime.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        module.validate_pair(cached, source / 'deploy/ansible/requirements.txt')
-        frozen = source / '.manual-runtime-inputs'
-        frozen.mkdir(mode=0o700)
-        for name in ['release-manifest.json', 'checksums.txt', 'ultra-ansible-runtime-linux-amd64.tar.gz', 'ultra-ansible-runtime-linux-arm64.tar.gz']:
-            shutil.copyfile(cached / name, frozen / name)
-        module.validate_pair(frozen, source / 'deploy/ansible/requirements.txt')
-        environment['ULTRA_VERIFIED_RUNTIME_DIR'] = str(frozen)
-    else:
-        run([sys.executable, '-m', 'pip', '--version'], repo, 'pip_prerequisite')
+    run([sys.executable, '-m', 'pip', '--version'], repo, 'pip_prerequisite')
     return environment
 
 
 
 def build_candidate(repo, root, commit, version):
-    bundle = root / version
     with tempfile.TemporaryDirectory(prefix='.source-', dir=root) as temporary:
         source = Path(temporary) / 'source'
         run(['git', 'clone', '--quiet', '--no-hardlinks', '--no-checkout', str(repo), str(source)], repo, 'source_clone')
         run(['git', 'checkout', '--quiet', '--detach', commit], source, 'source_checkout')
-        if bundle.exists() or bundle.is_symlink():
-            identity_path = bundle / 'candidate.json'
-            require(identity_path.is_file() and not identity_path.is_symlink(), 'candidate_identity_missing')
-            identity = json.loads(identity_path.read_bytes())
-            require(identity == {'schema': 1, 'commit': commit, 'version': version,
-                    'manifest_sha256': sha((bundle / 'release-manifest.json').read_bytes())}, 'candidate_identity_mismatch')
-            verify_bundle(source, bundle, commit, version)
-            return bundle
         environment = prepare_runtime_environment(repo, source)
+        environment.update(ULTRA_RELEASE_VERSION=version, GOENV='off', GOWORK='off')
+        for name in ('GOFLAGS', 'GOOS', 'GOARCH'):
+            environment.pop(name, None)
         # Some /tmp mounts prohibit executable Go build helpers. Use only our
         # private scratch directory when the operator did not select TMPDIR.
         with contextlib.ExitStack() as scratch:
             if not environment.get('TMPDIR'):
                 temporary_build = scratch.enter_context(tempfile.TemporaryDirectory(prefix='.build-tmp-', dir=root))
                 environment['TMPDIR'] = str(Path(temporary_build).resolve())
-            run(['make', 'release-dist'], source, 'release_build', env=environment)
-        run(['bash', 'scripts/build-release-manifest.sh', 'dist', version], source, 'manifest_build')
+            run([sys.executable, 'scripts/build-release.py'], source, 'release_build', env=environment)
         verify_bundle(source, source / 'dist', commit, version)
         pending = Path(tempfile.mkdtemp(prefix='.candidate-', dir=root))
         try:
@@ -244,6 +224,7 @@ def build_candidate(repo, root, commit, version):
                 require(path.is_file() and not path.is_symlink(), 'candidate_unexpected_file')
                 path.chmod(0o500 if path.name.startswith('ultra-') and '-linux-' in path.name and not path.name.endswith('.gz') else 0o400)
             pending.chmod(0o500)
+            bundle = root / (version + '-' + pending.name.removeprefix('.candidate-'))
             os.rename(pending, bundle)
         finally:
             if pending.exists():
@@ -311,9 +292,46 @@ def attempted_configs(root):
 def remember_attempt(root, raw):
     directory = root / 'replacement-attempts'
     path = directory / (sha(raw) + '.config')
-    if not path.exists():
+    try:
+        existing = canonical_file(path)
+    except FileNotFoundError:
         atomic_write(path, raw)
+    else:
+        require(existing == raw, 'replacement_attempt_inventory_conflict')
     return path
+
+
+def clear_pending(path):
+    raw = canonical_file(path)
+    try:
+        path.unlink()
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except OSError:
+        if not path.exists() and not path.is_symlink():
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+        raise
+
+
+def record_replacement_snapshot(root, state, pending):
+    require_manual_state_directory(state)
+    raw = canonical_file(state / 'config.original')
+    validate_config_policy(raw)
+    remember_attempt(root, raw)
+    directory = os.open(root / 'replacement-attempts', os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    clear_pending(pending)
+    return raw
 
 
 def replacement_may_have_mutated(state):
@@ -374,6 +392,8 @@ def main():
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     require_manual_state_directory(root)
     with lock(root / 'deploy.lock'):
+        pending = root / 'replacement-pending'
+        require(not pending.exists() and not pending.is_symlink(), 'replacement_pending_manual_recovery_required')
         bundle = build_candidate(repo, root, commit, version)
         print('manual-deploy: verified ' + version, flush=True)
         if not arguments.build_only:
@@ -414,18 +434,30 @@ def main():
             state = Path(tempfile.mkdtemp(prefix='replacement-', dir=root))
             state.rmdir()
             command = replacement_command(bundle, config, commit, state, previous_configs)
+            dispatched = False
             try:
                 output_path, output = replacement_output_file(root, state)
                 with output:
+                    atomic_write(pending, (state.name + '\n').encode())
+                    dispatched = True
                     run(command, repo, 'replace_production', output=output)
             except (DeployError, OSError):
-                if not attempt_preexisted and not replacement_may_have_mutated(state):
+                applied_raw = None
+                if pending.exists():
+                    try:
+                        applied_raw = record_replacement_snapshot(root, state, pending)
+                    except (DeployError, OSError, ValueError):
+                        print('manual-deploy: replacement_pending_manual_recovery_required', file=sys.stderr)
+                if not dispatched and not pending.exists() and not attempt_preexisted:
                     attempted.unlink(missing_ok=True)
                 raise
+            applied_raw = record_replacement_snapshot(root, state, pending)
             with lock(canonical_config_lock(config)):
-                atomic_write(deployed_config, canonical_file(config))
-            for path in attempted_configs(root):
-                path.unlink()
+                require(applied_raw == candidate_raw and canonical_file(config) == applied_raw,
+                        'replacement_config_conflict_after_deploy')
+                atomic_write(deployed_config, applied_raw)
+                for path in attempted_configs(root):
+                    path.unlink()
     print('manual-deploy: complete', flush=True)
 
 

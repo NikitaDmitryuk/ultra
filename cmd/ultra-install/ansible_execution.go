@@ -53,6 +53,17 @@ func withBootstrapOperatorLock(ctx context.Context, stateRoot string) (context.C
 }
 
 func freezeBootstrapExecution(p *installplan.InstallPlan, directory, stateRoot string) (string, error) {
+	lock, err := freezeBootstrapExecutionWith(p, directory, stateRoot, attestNativeAdoption)
+	if err != nil {
+		return "", err
+	}
+	if _, err = bootstrapUsesComponents(directory); err != nil {
+		return "", err
+	}
+	return lock, nil
+}
+
+func freezeLifecycleExecution(p *installplan.InstallPlan, directory, stateRoot string) (string, error) {
 	return freezeBootstrapExecutionWith(p, directory, stateRoot, attestNativeAdoption)
 }
 
@@ -86,9 +97,6 @@ func freezeBootstrapExecutionWith(
 		}
 		if frozen.Native != p.BridgeNative || frozen.NativeMachineSHA != nativeMachine || (frozen.Native && frozen.Local) {
 			return "", errors.New("frozen native execution identity changed")
-		}
-		if frozen.BootstrapEngine != "" && frozen.BootstrapEngine != "components-v1" {
-			return "", errors.New("frozen bootstrap engine unsupported")
 		}
 		expected := stateRoot
 		if frozen.Local {

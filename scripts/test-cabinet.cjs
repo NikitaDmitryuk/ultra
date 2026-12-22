@@ -2,6 +2,9 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const os = require("node:os");
+const path = require("node:path");
 const dashboard = fs.readFileSync(
   require("node:path").join(
     __dirname,
@@ -17,6 +20,8 @@ const configs = fs.readFileSync(
   "utf8",
 );
 const source =
+  fs.readFileSync(require("node:path").join(__dirname, "../internal/bot/embed/miniapp/vendor/qrcode.js"), "utf8") +
+  "\n" +
   configs +
   "\n" +
   dashboard +
@@ -34,13 +39,17 @@ function page(self, responses) {
     calls = [],
     copied = [],
     opened = [],
-    timers = [];
+    timers = [],
+    events = {};
   function el(id) {
-    if (!elements.has(id))
+    if (!elements.has(id)) {
+      const listeners = {};
       elements.set(id, {
         insertAdjacentHTML(position, html) {
           this.innerHTML += html;
         },
+        insertAdjacentElement(position, element) { elements.set("#" + element.id, element); element.parentElement = this; },
+        appendChild(element) { element.parentElement = this; },
         innerHTML: "",
         value: "",
         checked: false,
@@ -51,6 +60,7 @@ function page(self, responses) {
         },
         parentElement: {},
         isConnected: true,
+        contains(child) { return id === "#dialog" && [...elements.entries()].some(([key, value]) => value === child && key.startsWith("#") && this.innerHTML.includes(`id="${key.slice(1)}"`)); },
         closest(selector) { return el(selector); },
         dataset: {},
         classList: { toggle() {} },
@@ -62,7 +72,7 @@ function page(self, responses) {
         querySelectorAll() {
           return [];
         },
-        addEventListener() {},
+        addEventListener(type, handler) { (listeners[type] ||= []).push(handler); },
         async click() {
           if (this.disabled || typeof this.onclick !== "function") return;
           return this.onclick({ currentTarget: this, target: this });
@@ -72,8 +82,10 @@ function page(self, responses) {
         },
         close() {
           this.open = false;
+          for (const handler of listeners.close || []) handler();
         },
       });
+    }
     return elements.get(id);
   }
   const context = vm.createContext({
@@ -101,12 +113,13 @@ function page(self, responses) {
           },
         },
       },
-      addEventListener() {},
+      addEventListener(name, callback) { (events[name] ||= []).push(callback); },
       open() {
         throw new Error("unexpected fallback");
       },
     },
     document: {
+      createElement: () => ({ innerHTML: "", hidden: false, setAttribute() {}, querySelector: el }),
       activeElement: null,
       querySelector: el,
       getElementById: (id) => el("#" + id),
@@ -133,13 +146,214 @@ function page(self, responses) {
           return { ok: true, status: 200, json: async () => ({ credentials: false, access: false, quota: false, availability: false }) };
         throw new Error("unexpected request " + path);
       }
-      if (responses[path] instanceof Error) throw responses[path];
-      return { ok: true, status: 200, json: async () => responses[path] };
+      const response = await responses[path];
+      if (response instanceof Error) throw response;
+      return { ok: true, status: 200, json: async () => response };
     },
   });
   vm.runInContext(source, context);
-  return { context, el, calls, copied, opened, responses, timers };
+  function detachDialogNodes() {
+    for (const id of ["#confirm-action", "#dialog-error", "#close-dialog"]) {
+      if (elements.has(id)) elements.get(id).isConnected = false;
+      elements.delete(id);
+    }
+  }
+  return { context, el, calls, copied, opened, responses, timers, events, detachDialogNodes };
 }
+test("config export copies selected profile artifacts without disclosing them in the UI", async () => {
+  const p = page(false, { "/api/users/u1/config": {
+    vless_uri: "vless://legacy-secret", xray_client_json: { tag: "legacy" }, full_xray_config_base64: "bGVnYWN5",
+    profiles: [
+      { name: "First", vless_uri: "vless://first-secret", xray_client_json: { tag: "first" }, full_xray_config_base64: "Zmlyc3Q=" },
+      { name: "Second", hysteria_uri: "hysteria://second-secret", xray_client_json: { tag: "second" }, full_xray_config_base64: "c2Vjb25k" },
+      { name: "Unavailable" },
+    ],
+  }});
+  await flush();
+  vm.runInContext("bindConfigControls({uuid:'u1',kind:'vless',is_active:true})", p.context);
+  await p.el("#copy-config-uuid").click();
+  await p.el("#export-config").click();
+  assert.match(p.el("#config-qr").innerHTML, /<img[^>]+src="data:image\/gif;base64,/);
+  assert.match(p.el("#dialog").innerHTML, /id="config-copy-status" role="status"/);
+  await p.el("#copy-config-uri").click();
+  assert.match(p.el("#config-copy-status").textContent, /Скопировано/);
+  assert.equal(p.el("#config-copy-status").hidden, false);
+  p.copied.length = 1;
+  assert.ok(p.calls.find((c) => c.path === "/api/users/u1/config").options.cache === "no-store");
+  assert.ok(!p.el("#dialog").innerHTML.includes("Zmlyc3Q="));
+  await p.el("#copy-config-outbound").click();
+  await p.el("#copy-config-base64").click();
+  p.el("#export-profile").value = "1";
+  p.el("#export-profile").onchange();
+  await p.el("#copy-config-uri").click();
+  await p.el("#copy-config-outbound").click();
+  await p.el("#copy-config-base64").click();
+  p.el("#export-profile").value = "3";
+  p.el("#export-profile").onchange();
+  await p.el("#copy-config-base64").click();
+  assert.deepEqual(p.copied, ["u1", '{"tag":"first"}', "Zmlyc3Q=", "hysteria://second-secret", '{"tag":"second"}', "c2Vjb25k", "bGVnYWN5"]);
+  p.el("#export-profile").value = "2";
+  p.el("#export-profile").onchange();
+  assert.equal(p.el("#copy-config-uri").disabled, true);
+  assert.equal(p.el("#copy-config-outbound").disabled, true);
+  assert.equal(p.el("#copy-config-base64").disabled, true);
+});
+
+test("local QR encodes the exported URI when ZXingReader is available", async (t) => {
+  if (spawnSync("ZXingReader", ["-version"]).error?.code === "ENOENT") return t.skip("ZXingReader is not installed");
+  const uri = "vless://test-profile@example.com:443?security=tls#test";
+  const p = page(false, { "/api/users/u1/config": { profiles: [{ vless_uri: uri }] } });
+  await flush();
+  vm.runInContext("bindConfigControls({uuid:'u1',kind:'vless',is_active:true})", p.context);
+  await p.el("#export-config").click();
+  const match = p.el("#config-qr").innerHTML.match(/src="data:image\/gif;base64,([^"]+)"/);
+  assert.ok(match);
+  let dir;
+  try {
+    dir = fs.mkdtempSync(path.join("/tmp/opencode", "qr-test-"));
+  } catch {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "qr-test-"));
+  }
+  try {
+    const image = path.join(dir, "qr.gif");
+    fs.writeFileSync(image, Buffer.from(match[1], "base64"));
+    const decoded = spawnSync("ZXingReader", ["-bytes", image], { encoding: "utf8" });
+    assert.equal(decoded.status, 0, decoded.stderr);
+    assert.equal(decoded.stdout.trim(), uri);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("late clipboard results do not affect a replacement or closed dialog", async () => {
+  for (const outcome of ["resolve", "reject"]) for (const replacement of [true, false]) {
+    const p = page(false, { "/api/users/u1/config": { vless_uri: "vless://first" } });
+    await flush();
+    vm.runInContext("bindConfigControls({uuid:'u1',kind:'vless',is_active:true})", p.context);
+    await p.el("#export-config").click();
+    let resolve, reject;
+    p.context.navigator.clipboard.writeText = () => new Promise((a, b) => { resolve = a; reject = b; });
+    const pending = p.el("#copy-config-uri").click();
+    if (replacement) vm.runInContext("modal('<h2>Other dialog</h2>')", p.context);
+    else p.el("#dialog").close();
+    p.el("#dialog-error").textContent = "untouched";
+    p.el("#config-copy-status").textContent = "untouched";
+    p.el("#notice").textContent = "untouched";
+    if (outcome === "resolve") resolve(); else reject(new Error("secret"));
+    await pending;
+    assert.equal(p.el("#dialog-error").textContent, "untouched");
+    assert.equal(p.el("#config-copy-status").textContent, "untouched");
+    assert.equal(p.el("#notice").textContent, "untouched");
+  }
+});
+
+test("pagehide invalidates pending export and clipboard operations", async () => {
+  for (const outcome of ["resolve", "reject"]) {
+    const p = page(false, {});
+    await flush();
+    vm.runInContext("bindConfigControls({uuid:'u1',kind:'vless',is_active:true})", p.context);
+    let resolve, reject;
+    p.context.fetch = () => new Promise((a, b) => { resolve = a; reject = b; });
+    const pending = p.el("#export-config").click();
+    for (const handler of p.events.pagehide) handler({ persisted: true });
+    if (outcome === "resolve") resolve({ ok: true, status: 200, json: async () => ({ vless_uri: "vless://old" }) });
+    else reject(new Error("late failure"));
+    await pending;
+    assert.notEqual(p.el("#dialog").open, true);
+    assert.notEqual(p.el("#notice").textContent, "late failure");
+  }
+  const p = page(false, { "/api/users/u1/config": { vless_uri: "vless://first" } });
+  await flush();
+  vm.runInContext("bindConfigControls({uuid:'u1',kind:'vless',is_active:true})", p.context);
+  await p.el("#export-config").click();
+  let complete;
+  p.context.navigator.clipboard.writeText = () => new Promise((resolve) => { complete = resolve; });
+  const pending = p.el("#copy-config-uri").click();
+  for (const handler of p.events.pagehide) handler({ persisted: true });
+  complete();
+  await pending;
+  assert.notEqual(p.el("#config-copy-status").hidden, false);
+  assert.equal(p.el("#dialog").open, false);
+});
+
+test("pending clipboard completion preserves unavailable profile controls", async () => {
+  const p = page(false, { "/api/users/u1/config": { profiles: [
+    { vless_uri: "vless://first", xray_client_json: { tag: "first" }, full_xray_config_base64: "e30=" }, {},
+  ] } });
+  await flush();
+  vm.runInContext("bindConfigControls({uuid:'u1',kind:'vless',is_active:true})", p.context);
+  await p.el("#export-config").click();
+  for (const id of ["uri", "outbound", "base64"]) {
+    p.el("#export-profile").value = "0";
+    p.el("#export-profile").onchange();
+    let complete;
+    p.context.navigator.clipboard.writeText = () => new Promise((resolve) => { complete = resolve; });
+    const pending = p.el("#copy-config-" + id).click();
+    p.el("#export-profile").value = "1";
+    p.el("#export-profile").onchange();
+    complete();
+    await pending;
+    assert.equal(p.el("#copy-config-" + id).disabled, true);
+  }
+});
+
+test("UUID copying works without export dialog elements and reports failures", async () => {
+  const p = page(false, {});
+  await flush();
+  const originalQuery = p.context.document.querySelector;
+  p.context.document.querySelector = (selector) =>
+    ["#config-copy-status", "#dialog-error"].includes(selector) ? null : originalQuery(selector);
+  vm.runInContext("bindConfigControls({uuid:'u1',kind:'vless',is_active:true})", p.context);
+  await p.el("#copy-config-uuid").click();
+  assert.deepEqual(p.copied, ["u1"]);
+  assert.match(p.el("#notice").textContent, /Скопировано/);
+  p.context.navigator.clipboard.writeText = async () => { throw new Error("private detail"); };
+  await p.el("#copy-config-uuid").click();
+  assert.match(p.el("#notice").textContent, /Не удалось скопировать/);
+  assert.doesNotMatch(p.el("#notice").textContent, /private detail/);
+});
+
+test("pending export does not replace a newer dialog", async () => {
+  const p = page(false, {});
+  await flush();
+  vm.runInContext("bindConfigControls({uuid:'u1',kind:'vless',is_active:true})", p.context);
+  let complete;
+  p.context.fetch = () => new Promise((resolve) => { complete = resolve; });
+  const pending = p.el("#export-config").click();
+  vm.runInContext("modal('<h2>Other dialog</h2>')", p.context);
+  complete({ ok: true, status: 200, json: async () => ({ vless_uri: "vless://old" }) });
+  await pending;
+  assert.match(p.el("#dialog").innerHTML, /Other dialog/);
+});
+
+test("config export handles request and clipboard failures without leaking secrets", async () => {
+  const p = page(false, { "/api/users/u1/config": new Error("network unavailable") });
+  await flush();
+  vm.runInContext("bindConfigControls({uuid:'u1',kind:'vless',is_active:true})", p.context);
+  await p.el("#export-config").click();
+  assert.equal(p.el("#notice").textContent, "network unavailable");
+  p.responses["/api/users/u1/config"] = { profiles: [{ name: "Test", xray_client_json: { password: "synthetic-secret" }, full_xray_config_base64: "c2VjcmV0" }] };
+  await p.el("#export-config").click();
+  vm.runInContext("navigator.clipboard.writeText = async () => { throw new Error('synthetic-secret') }", p.context);
+  await p.el("#copy-config-outbound").click();
+  assert.match(p.el("#dialog-error").textContent, /Не удалось скопировать/);
+  assert.ok(!p.el("#dialog-error").textContent.includes("synthetic-secret"));
+});
+
+test("config export ignores a response after navigation and supports legacy-only responses", async () => {
+  const p = page(false, {});
+  await flush();
+  let complete;
+  vm.runInContext("bindConfigControls({uuid:'u1',kind:'vless',is_active:true})", p.context);
+  p.context.fetch = () => new Promise((resolve) => { complete = resolve; });
+  const pending = p.el("#export-config").click();
+  vm.runInContext("viewVersion++", p.context);
+  complete({ ok: true, status: 200, json: async () => ({ vless_uri: "vless://old" }) });
+  await pending;
+  assert.notEqual(p.el("#dialog").open, true);
+  p.context.fetch = async () => ({ ok: true, status: 200, json: async () => ({ vless_uri: "vless://legacy", xray_client_json: { tag: "legacy" }, full_xray_config_base64: "e30=" }) });
+  await p.el("#export-config").click();
+  await p.el("#copy-config-base64").click();
+  assert.deepEqual(p.copied, ["e30="]);
+});
 test("personal cabinet reuses subscription and opens HTTPS import without admin APIs", async () => {
   const p = page(true, {
     "/api/self": {
@@ -209,13 +423,13 @@ test("uncertain mutation shows a support ID and offers a read-only refresh inste
   const mutation = p.calls.find((call) => call.path === "/api/test-mutation");
   assert.ok(mutation.options.headers["X-Ultra-Action-ID"]);
   assert.equal(p.calls.filter((call) => call.path === "/api/test-mutation").length, 1);
-  assert.match(p.el("#notice").innerHTML, /Результат действия неизвестен/);
-  assert.match(p.el("#notice").innerHTML, /Код обращения:/);
-  assert.match(p.el("#notice").innerHTML, /Обновить состояние/);
+  assert.match(p.el("#unknown-actions").innerHTML, /Результат действия неизвестен/);
+  assert.match(p.el("#unknown-actions").innerHTML, /Коды обращения:/);
+  assert.match(p.el("#unknown-actions").innerHTML, /Обновить состояние/);
   assert.equal(p.el("#test-action").disabled, true);
   assert.equal(p.el("#test-action").textContent, "Проверьте результат");
   await p.el("#test-action").click();
-  await p.el("button").click();
+  await p.el("[data-refresh]").click();
   assert.equal(p.calls.filter((call) => call.path === "/api/test-mutation").length, 1);
 });
 
@@ -515,6 +729,100 @@ test("gaming location controls use relay location_id", () => {
   const render = (state) => vm.runInContext(`gamingLocationsHTML(${JSON.stringify({locations: [{location_id: "location-1", name: "Test", ordinary_applied: true, gaming_toggle_supported: true, gaming: {state, generation: 4, applied_generation: state === "failed" ? 3 : 4, desired_enabled: false}}]})})`, p.context);
   assert.match(render("disabled"), /data-gaming-location="location-1"/);
   assert.match(render("failed"), /data-gaming-retry="location-1"/);
+});
+
+test("replacement reads current gaming state and fails closed when unavailable", async () => {
+  const p = page(false, {
+    "/api/me": { is_admin: true },
+    "/api/cloud/locations": { locations: [{ exit_id: "exit", gaming: { desired_enabled: true, generation: 3 } }] },
+    "/api/cloud/catalog": { gaming_ready: true, regions: [] },
+  });
+  await flush();
+  vm.runInContext('currentTab = "service"', p.context);
+  await vm.runInContext('replaceServer("op", "exit")', p.context);
+  assert.match(p.el("#dialog").innerHTML, /gaming-enabled[^>]*checked/);
+  p.responses["/api/cloud/locations"] = new Error("offline");
+  await assert.rejects(vm.runInContext('replaceServer("op", "exit")', p.context));
+  p.responses["/api/cloud/locations"] = { locations: [] };
+  await assert.rejects(vm.runInContext('replaceServer("op", "exit")', p.context));
+});
+
+test("late replacement requests cannot open a stale dialog", async () => {
+  const p = page(false, { "/api/me": { is_admin: true }, "/api/cloud/catalog": { gaming_ready: true, regions: [] } });
+  await flush();
+  vm.runInContext('currentTab = "service"', p.context);
+  let resolve;
+  p.responses["/api/cloud/locations"] = new Promise((r) => { resolve = r; });
+  const pending = vm.runInContext('replaceServer("old", "exit")', p.context);
+  vm.runInContext('viewVersion++; currentTab = "overview"', p.context);
+  resolve({ locations: [{ exit_id: "exit", gaming: { desired_enabled: true, generation: 1 } }] });
+  await pending;
+  assert.doesNotMatch(p.el("#dialog").innerHTML, /Сменить регион/);
+  vm.runInContext('viewVersion++; currentTab = "service"', p.context);
+  p.responses["/api/cloud/locations"] = { locations: [{ exit_id: "exit", gaming: { desired_enabled: true, generation: 1 } }] };
+  p.responses["/api/cloud/catalog"] = new Promise((r) => { resolve = r; });
+  const catalog = vm.runInContext('replaceServer("old", "exit")', p.context);
+  await flush();
+  vm.runInContext('viewVersion++; currentTab = "overview"', p.context);
+  resolve({ gaming_ready: true, regions: [] });
+  await catalog;
+  assert.doesNotMatch(p.el("#dialog").innerHTML, /Сменить регион/);
+});
+
+test("late gaming POST schedules reconciliation after a newer stable result", async () => {
+  const p = page(false, { "/api/me": { is_admin: true }, "/b": {}, "/api/cloud/locations": { locations: [] } });
+  await flush();
+  vm.runInContext('currentTab = "service"', p.context);
+  let resolve;
+  p.responses["/a"] = new Promise((r) => { resolve = r; });
+  const a = vm.runInContext('updateGamingLocation("/a", {}, "error")', p.context);
+  await vm.runInContext('updateGamingLocation("/b", {}, "error")', p.context);
+  const count = p.timers.length;
+  resolve({});
+  await a;
+  assert.equal(p.timers.length, count + 1);
+  p.responses["/api/cloud/locations"] = { locations: [{ name: "Reconciled", gaming: { state: "disabled", generation: 1, applied_generation: 1 } }] };
+  await p.timers.at(-1).callback();
+  assert.match(p.el("#cloud-locations").innerHTML, /Reconciled/);
+});
+
+test("gaming location polling retries transient failures", async () => {
+  const p = page(false, { "/api/me": { is_admin: true }, "/api/cloud/locations": new Error("offline") });
+  await flush();
+  vm.runInContext('currentTab = "service"; scheduleLocationRefresh(viewVersion)', p.context);
+  const timer = p.timers.at(-1);
+  await timer.callback();
+  assert.notEqual(p.timers.at(-1), timer);
+  assert.equal(p.timers.at(-1).delay, 5000);
+  p.responses["/api/cloud/locations"] = { locations: [{ name: "Recovered", gaming: { state: "disabled", generation: 1, applied_generation: 1 } }] };
+  await p.timers.at(-1).callback();
+  assert.match(p.el("#cloud-locations").innerHTML, /Recovered/);
+});
+
+test("late gaming mutations cannot overwrite a later view or newer response", async () => {
+  const p = page(false, { "/api/me": { is_admin: true }, "/gaming": {} });
+  await flush();
+  vm.runInContext('currentTab = "service"', p.context);
+  let resolve;
+  p.responses["/api/cloud/locations"] = new Promise((r) => { resolve = r; });
+  const old = vm.runInContext('updateGamingLocation("/gaming", {}, "error")', p.context);
+  await flush();
+  vm.runInContext('viewVersion++; currentTab = "service"; renderGamingLocations({locations: [{name:"New view", gaming:{state:"disabled",generation:1,applied_generation:1}}]})', p.context);
+  resolve({ locations: [{ name: "Old view", gaming: { state: "disabled", generation: 1, applied_generation: 1 } }] });
+  await old;
+  assert.match(p.el("#cloud-locations").innerHTML, /New view/);
+  assert.doesNotMatch(p.el("#cloud-locations").innerHTML, /Old view/);
+
+  let resolveOlder;
+  p.responses["/api/cloud/locations"] = new Promise((r) => { resolveOlder = r; });
+  const older = vm.runInContext('updateGamingLocation("/gaming", {}, "error")', p.context);
+  await flush();
+  p.responses["/api/cloud/locations"] = { locations: [{ name: "Latest", gaming: { state: "disabled", generation: 2, applied_generation: 2 } }] };
+  await vm.runInContext('updateGamingLocation("/gaming", {}, "error")', p.context);
+  resolveOlder({ locations: [{ name: "Stale", gaming: { state: "disabled", generation: 1, applied_generation: 1 } }] });
+  await older;
+  assert.match(p.el("#cloud-locations").innerHTML, /Latest/);
+  assert.doesNotMatch(p.el("#cloud-locations").innerHTML, /Stale/);
 });
 
 test("gaming controls fail closed for unsafe generation numbers", () => {
@@ -1807,6 +2115,391 @@ test("reopening a manual config disables credential controls until Xray status i
   p.responses[path] = { pending: false };
   await p.timers.at(-1).callback();
   assert.equal(p.el("#reissue-config-sub").disabled, false);
+});
+
+test("manual config polling survives a persisted hide and show", async () => {
+  const endpoint = "/api/users/manual/subscription/reissue";
+  const p = page(false, { "/api/me": { is_admin: true }, [endpoint]: { pending: true } });
+  await flush();
+  p.context.user = { uuid: "manual", name: "Manual", is_active: true, kind: "vless" };
+  await vm.runInContext("configDetail(user)", p.context);
+  const timer = p.timers.at(-1);
+  assert.equal(p.el("#reissue-config-sub").disabled, true);
+  for (const handler of p.events.pagehide || []) handler({ persisted: true });
+  for (const handler of p.events.pageshow || []) handler({ persisted: true });
+  assert.equal(timer.cancelled, false);
+  p.responses[endpoint] = { pending: false };
+  await timer.callback();
+  assert.equal(p.el("#reissue-config-sub").disabled, false);
+  assert.match(p.el("#config-access-status").textContent, /Доступ разрешён/);
+});
+
+test("in-flight reissue poll never reopens a secret after pagehide", async () => {
+  const endpoint = "/api/users/manual/subscription/reissue";
+  const linkEndpoint = endpoint + "?link=1";
+  const p = page(false, { "/api/me": { is_admin: true }, [endpoint]: { pending: false }, [linkEndpoint]: { pending: true } });
+  await flush();
+  p.context.user = { uuid: "manual", name: "Manual", is_active: true, kind: "vless" };
+  await vm.runInContext("configDetail(user)", p.context);
+  await p.el("#show-config-sub").click();
+  let resolve;
+  const fetch = p.context.fetch;
+  p.context.fetch = (path, options) => path === linkEndpoint
+    ? new Promise((r) => { resolve = r; }) : fetch(path, options);
+  const poll = p.timers.at(-1).callback();
+  for (const handler of p.events.pagehide || []) handler({ persisted: true });
+  for (const handler of p.events.pageshow || []) handler({ persisted: true });
+  resolve({ ok: true, status: 200, json: async () => ({ pending: false, url: "https://example.invalid/sub/" + "A".repeat(43) }) });
+  await poll;
+  assert.equal(!!p.el("#dialog").open, false);
+  assert.doesNotMatch(p.el("#dialog").innerHTML, /example\.invalid/);
+  assert.match(p.el("#config-reissue-status").textContent, /Подписка готова/);
+});
+
+test("UUID clipboard completion cannot unlock a pending reissue", async () => {
+  const endpoint = "/api/users/manual/subscription/reissue";
+  const p = page(false, { "/api/me": { is_admin: true }, [endpoint]: { pending: false } });
+  await flush();
+  p.context.user = { uuid: "manual", name: "Manual", is_active: true, kind: "vless" };
+  await vm.runInContext("configDetail(user)", p.context);
+  let complete;
+  p.context.navigator.clipboard.writeText = () => new Promise((resolve) => { complete = resolve; });
+  const copying = p.el("#copy-config-uuid").click();
+  p.responses[endpoint] = { pending: true };
+  await vm.runInContext(`watchConfigReissue(${JSON.stringify(endpoint)}, false)`, p.context);
+  const poll = p.timers.at(-1);
+  complete();
+  await copying;
+  assert.equal(p.el("#copy-config-uuid").disabled, true);
+  p.responses[endpoint] = { pending: false };
+  await poll.callback();
+  assert.equal(p.el("#copy-config-uuid").disabled, false);
+});
+
+test("late manual subscription POST cannot reopen the secret dialog", async () => {
+  const endpoint = "/api/users/manual/subscription/reissue";
+  const p = page(false, { "/api/me": { is_admin: true }, [endpoint]: { pending: false } });
+  await flush();
+  p.context.user = { uuid: "manual", name: "Manual", is_active: true, kind: "vless" };
+  await vm.runInContext("configDetail(user)", p.context);
+  let complete;
+  const fetch = p.context.fetch;
+  p.context.fetch = (path, options) => path === "/api/users/manual/subscription" ? new Promise((r) => { complete = r; }) : fetch(path, options);
+  await p.el("#issue-config-sub").click();
+  const pending = p.el("#confirm-action").click();
+  for (const handler of p.events.pagehide || []) handler({ persisted: true });
+  complete({ ok: true, status: 200, json: async () => ({ url: "https://example.invalid/sub/" + "A".repeat(43) }) });
+  await pending;
+  assert.equal(p.el("#dialog").open, false);
+  assert.doesNotMatch(p.el("#dialog").innerHTML, /example\.invalid/);
+});
+
+test("late personal subscription is neither used nor cached across pagehide", async () => {
+  for (const action of ["#connect", "#copy-sub"]) {
+    const p = page(true, { "/api/self": { registered: true, member: { uuid: "owner", active: true } }, "/api/self/exits": { exits: [], profiles: [] } });
+    await flush();
+    let complete;
+    const fetch = p.context.fetch;
+    p.context.fetch = (path, options) => path === "/api/self/subscription" ? new Promise((r) => { complete = r; }) : fetch(path, options);
+    const pending = p.el(action).click();
+    for (const handler of p.events.pagehide || []) handler({ persisted: true });
+    complete({ ok: true, status: 200, json: async () => ({ url: "https://example.invalid/secret", import_url: "https://example.invalid/import" }) });
+    await pending;
+    assert.deepEqual(p.opened, []);
+    assert.deepEqual(p.copied, []);
+    assert.equal(vm.runInContext("subscription", p.context), null);
+    assert.equal(vm.runInContext("subscriptionRequest", p.context), null);
+  }
+});
+
+test("late clipboard success and rejection do not show UI after pagehide", async () => {
+  for (const reject of [false, true]) {
+    const p = page(false, { "/api/me": { is_admin: true } });
+    await flush();
+    let complete;
+    p.context.navigator.clipboard.writeText = () => new Promise((resolve, fail) => { complete = reject ? () => fail(new Error("denied")) : resolve; });
+    p.context.secret = "https://example.invalid/secret";
+    const pending = vm.runInContext("copy(secret)", p.context);
+    for (const handler of p.events.pagehide || []) handler({ persisted: true });
+    p.el("#notice").hidden = true;
+    complete();
+    await pending;
+    assert.equal(!!p.el("#dialog").open, false);
+    assert.doesNotMatch(p.el("#dialog").innerHTML, /example\.invalid/);
+    assert.equal(p.el("#notice").hidden, true);
+  }
+});
+
+test("subscription clipboard completion cannot revive a closed or replaced dialog", async () => {
+  for (const outcome of ["resolve", "reject"]) for (const replacement of [false, true]) {
+    const p = page(false, { "/api/me": { is_admin: true } });
+    await flush();
+    p.context.url = "https://example.invalid/sub/" + "A".repeat(43);
+    vm.runInContext("showConfigSubscription(url)", p.context);
+    let resolve, reject;
+    p.context.navigator.clipboard.writeText = () => new Promise((a, b) => { resolve = a; reject = b; });
+    const pending = p.el("#copy-config-sub").click();
+    if (replacement) vm.runInContext("modal('<h2>Replacement</h2>')", p.context);
+    else p.el("#dialog").close();
+    p.el("#notice").textContent = "unchanged";
+    if (outcome === "resolve") resolve(); else reject(new Error("denied"));
+    await pending;
+    assert.equal(!!p.el("#dialog").open, replacement);
+    assert.doesNotMatch(p.el("#dialog").innerHTML, /example\.invalid/);
+    if (replacement) assert.match(p.el("#dialog").innerHTML, /Replacement/);
+    assert.equal(p.el("#notice").textContent, "unchanged");
+  }
+});
+
+test("late admin invite cannot expose token after hide or navigation", async () => {
+  for (const transition of ["hide", "navigate", "replacement"]) {
+    const p = page(false, { "/api/me": { is_admin: true }, "/api/admins": [] });
+    await flush();
+    await vm.runInContext("settings()", p.context);
+    let complete;
+    const fetch = p.context.fetch;
+    p.context.fetch = (path, options) => path === "/api/admin/invite" ? new Promise((r) => { complete = r; }) : fetch(path, options);
+    const pending = p.el("#invite-admin").click();
+    if (transition === "hide") {
+      for (const handler of p.events.pagehide || []) handler({ persisted: true });
+      for (const handler of p.events.pageshow || []) handler({ persisted: true });
+    } else if (transition === "navigate") vm.runInContext("viewVersion++", p.context);
+    else vm.runInContext("modal('<h2>Replacement</h2>')", p.context);
+    complete({ ok: true, status: 200, json: async () => ({ token: "one-time-secret" }) });
+    await pending;
+    assert.equal(!!p.el("#dialog").open, transition === "replacement");
+    assert.doesNotMatch(p.el("#dialog").innerHTML, /one-time-secret/);
+    if (transition === "hide") {
+      p.context.fetch = async () => ({ ok: true, status: 200, json: async () => ({ token: "new-invite" }) });
+      await p.el("#invite-admin").click();
+      assert.match(p.el("#dialog").innerHTML, /new-invite/);
+    }
+  }
+});
+
+test("late named invite never copies after confirmation is closed or replaced", async () => {
+  for (const transition of ["close", "replacement"]) for (const outcome of ["resolve", "reject"]) {
+    const p = page(false, { "/api/me": { is_admin: true }, "/api/enrollment/group": {}, "/api/enrollment/invites": [] });
+    await flush();
+    await vm.runInContext("invites()", p.context);
+    p.el("#recipient").value = "42";
+    let complete, clipboardCalls = 0;
+    const fetch = p.context.fetch;
+    p.context.fetch = (path, options) => path === "/api/enrollment/invites" && options.method === "POST" ? new Promise((r) => { complete = r; }) : fetch(path, options);
+    p.context.navigator.clipboard.writeText = async () => { clipboardCalls++; if (outcome === "reject") throw new Error("denied"); };
+    await p.el("#invite-id").click();
+    const pending = p.el("#confirm-action").click();
+    if (transition === "close") p.el("#dialog").close();
+    else vm.runInContext("modal('<h2>Replacement</h2>')", p.context);
+    complete({ ok: true, status: 200, json: async () => ({ url: "https://example.invalid/invite-secret" }) });
+    await pending;
+    assert.equal(clipboardCalls, 0);
+    assert.equal(!!p.el("#dialog").open, transition === "replacement");
+    assert.doesNotMatch(p.el("#dialog").innerHTML, /invite-secret/);
+    if (transition === "replacement") assert.match(p.el("#dialog").innerHTML, /Replacement/);
+  }
+});
+
+test("stale confirmation errors never target replacement dialogs", async () => {
+  for (const replacement of ["confirm", "modal"]) for (const unknown of [false, true]) {
+    const p = page(false, { "/api/me": { is_admin: true } });
+    await flush();
+    let fail;
+    p.context.action = () => new Promise((_, reject) => { fail = reject; });
+    vm.runInContext("confirm('Old', 'Old', 'Run', action)", p.context);
+    const oldControl = p.el("#confirm-action");
+    const pending = oldControl.click();
+    p.detachDialogNodes();
+    if (replacement === "confirm") vm.runInContext("confirm('New', 'New', 'Run', async () => {})", p.context);
+    else vm.runInContext("modal('<h2>New window</h2>')", p.context);
+    const errorTarget = p.el("#dialog-error");
+    errorTarget.textContent = "untouched";
+    errorTarget.hidden = true;
+    const error = new Error("secret failure detail");
+    error.resultUnknown = unknown;
+    error.actionId = "request-123";
+    fail(error);
+    await pending;
+    assert.equal(errorTarget.textContent, "untouched");
+    assert.equal(errorTarget.hidden, true);
+    assert.equal(!!p.el("#dialog").open, true);
+    assert.equal(oldControl.isConnected, false);
+    if (unknown) {
+      p.el("#dialog").close();
+      assert.match(p.el("#unknown-actions").innerHTML, /Результат действия неизвестен/);
+      assert.match(p.el("#unknown-actions").innerHTML, /request-123/);
+      assert.doesNotMatch(p.el("#unknown-actions").innerHTML, /secret failure detail/);
+      assert.equal(p.el("#unknown-actions").hidden, false);
+    }
+  }
+});
+
+test("unknown outcomes survive BFCache and ordinary notices until acknowledged", async () => {
+  for (const order of [[0, 1], [1, 0]]) {
+    const p = page(false, { "/api/me": { is_admin: true } });
+    await flush();
+    const rejects = [];
+    p.context.action = () => new Promise((_, reject) => rejects.push(reject));
+    vm.runInContext("button('first', action); button('second', action)", p.context);
+    const pending = [p.el("#first").click(), p.el("#second").click()];
+    for (const handler of p.events.pagehide || []) handler({ persisted: true });
+    for (const i of order) {
+      const error = new Error("private-secret");
+      error.resultUnknown = true;
+      error.actionId = "action-" + i;
+      rejects[i](error);
+      await pending[i];
+    }
+    assert.equal(p.el("#unknown-actions").hidden, true);
+    for (const handler of p.events.pageshow || []) handler({ persisted: true });
+    const warning = p.el("#unknown-actions");
+    assert.equal(warning.hidden, false);
+    assert.match(warning.innerHTML, /action-0/);
+    assert.match(warning.innerHTML, /action-1/);
+    assert.doesNotMatch(warning.innerHTML, /private-secret/);
+    vm.runInContext("notice('ordinary')", p.context);
+    assert.match(warning.innerHTML, /action-0/);
+    assert.match(warning.innerHTML, /action-1/);
+    let reloads = 0;
+    p.context.location.reload = () => { reloads++; };
+    await p.el("[data-ack]").click();
+    assert.equal(reloads, 1);
+    assert.equal(warning.hidden, false);
+  }
+});
+
+test("unknown confirmation remains reachable in its dialog and acknowledgement reloads without retry", async () => {
+  const p = page(false, { "/api/me": { is_admin: true } });
+  await flush();
+  let calls = 0, reloads = 0;
+  p.context.location.reload = () => { reloads++; };
+  p.context.action = async () => { calls++; const error = new Error("private"); error.resultUnknown = true; error.actionId = "action-42"; throw error; };
+  vm.runInContext("confirm('Confirm', 'Test', 'Run', action)", p.context);
+  const control = p.el("#confirm-action");
+  await control.click();
+  const warning = p.el("#unknown-actions");
+  assert.equal(p.el("#dialog").open, true);
+  assert.equal(warning.parentElement, p.el("#dialog"));
+  assert.equal(warning.hidden, false);
+  assert.match(warning.innerHTML, /action-42/);
+  assert.equal(control.disabled, true);
+  await p.el("[data-ack]").click();
+  assert.equal(reloads, 1);
+  await control.click();
+  assert.equal(calls, 1);
+  assert.equal(control.disabled, true);
+  p.el("#dialog").close();
+  assert.equal(warning.parentElement, p.el("#notice"));
+});
+
+test("accepted Gaming action with lost response retains its ID and blocks retry", async () => {
+  for (const lost of ["fetch", "body"]) {
+  const p = page(false, { "/api/me": { is_admin: true } });
+  await flush();
+  let accepted = 0, actionId;
+  p.context.fetch = async (path, options) => {
+    assert.equal(options.method, "POST");
+    accepted++;
+    actionId = options.headers["X-Ultra-Action-ID"];
+    if (lost === "fetch") throw new Error("response lost after acceptance");
+    return { ok: true, status: 200, json: async () => { throw new Error("body lost"); } };
+  };
+  vm.runInContext("currentTab = 'service'; confirm('Gaming', 'Test', 'Run', () => updateGamingLocation('/api/cloud/locations/a/gaming', {}, 'failed'))", p.context);
+  const control = p.el("#confirm-action");
+  await control.click();
+  assert.equal(accepted, 1);
+  assert.ok(actionId);
+  assert.match(p.el("#unknown-actions").innerHTML, new RegExp(actionId));
+  assert.equal(control.disabled, true);
+  await control.click();
+  assert.equal(accepted, 1);
+  assert.equal(vm.runInContext("unknownGamingLocations.has('/api/cloud/locations/a/gaming')", p.context), true);
+  await assert.rejects(vm.runInContext("updateGamingLocation('/api/cloud/locations/a/gaming', {}, 'failed')", p.context));
+  assert.equal(accepted, 1);
+  }
+});
+
+test("late ordinary purchase error after navigation does not alter dialog", async () => {
+  const p = page(false, { "/api/me": { is_admin: true }, "/api/cloud/catalog": { gaming_ready: true, regions: [] } });
+  await flush();
+  let complete;
+  const fetch = p.context.fetch;
+  p.context.fetch = (path, options) => path === "/api/cloud/offers" ? new Promise((resolve) => { complete = resolve; }) : fetch(path, options);
+  await vm.runInContext("serverOffer(null)", p.context);
+  const error = p.el("#dialog-error");
+  error.hidden = true;
+  const pending = p.el("#quote").click();
+  vm.runInContext("viewVersion++", p.context);
+  complete({ ok: false, status: 403, json: async () => ({}) });
+  await pending;
+  assert.equal(error.hidden, true);
+});
+
+test("late offer and purchase responses do not alter another dialog or view", async () => {
+  for (const stage of ["quote", "buy"]) for (const transition of ["close", "replace", "navigate", "hide"]) {
+    const p = page(false, { "/api/me": { is_admin: true }, "/api/cloud/catalog": { gaming_ready: true, regions: [] } });
+    await flush();
+    const offer = { id: "offer", region: { city: "Test" }, plan: { id: "plan", bandwidth: 1 }, price: { monthly_cost: 1, hourly_cost: 1 } };
+    let complete;
+    const fetch = p.context.fetch;
+    p.context.fetch = (path, options) => {
+      if (path === "/api/cloud/offers" && stage === "buy") return Promise.resolve({ ok: true, status: 200, json: async () => offer });
+      if (path === (stage === "quote" ? "/api/cloud/offers" : "/api/cloud/offers/offer/confirm")) return new Promise((resolve) => { complete = resolve; });
+      return fetch(path, options);
+    };
+    await vm.runInContext("serverOffer(null)", p.context);
+    if (stage === "buy") await p.el("#quote").click();
+    const pending = p.el("#" + stage).click();
+    if (transition === "close") p.el("#dialog").close();
+    if (transition === "replace") vm.runInContext("modal('<h2>Replacement</h2>')", p.context);
+    if (transition === "navigate") vm.runInContext("viewVersion++", p.context);
+    if (transition === "hide") for (const handler of p.events.pagehide || []) handler({ persisted: true });
+    const before = p.el("#dialog").innerHTML;
+    complete({ ok: true, status: 200, json: async () => offer });
+    await pending;
+    assert.equal(p.el("#dialog").innerHTML, before, `${stage}/${transition}`);
+    assert.equal(!!p.el("#dialog").open, transition === "replace" || transition === "navigate", `${stage}/${transition}`);
+  }
+});
+
+test("late catalog cannot open a purchase form in a changed context", async () => {
+  for (const transition of ["replace", "navigate", "hide"]) {
+    const p = page(false, { "/api/me": { is_admin: true } });
+    await flush();
+    let complete;
+    p.context.fetch = () => new Promise((resolve) => { complete = resolve; });
+    const pending = vm.runInContext("serverOffer(null)", p.context);
+    if (transition === "replace") vm.runInContext("modal('<h2>Replacement</h2>')", p.context);
+    if (transition === "navigate") vm.runInContext("viewVersion++", p.context);
+    if (transition === "hide") for (const handler of p.events.pagehide || []) handler({ persisted: true });
+    const before = p.el("#dialog").innerHTML;
+    complete({ ok: true, status: 200, json: async () => ({ gaming_ready: true, regions: [] }) });
+    await pending;
+    assert.equal(p.el("#dialog").innerHTML, before);
+    assert.equal(!!p.el("#dialog").open, transition === "replace");
+  }
+});
+
+test("new reissue watch supersedes in-flight poll in either completion order", async () => {
+  for (const olderFirst of [true, false]) {
+    const endpoint = "/api/users/manual/subscription/reissue";
+    const p = page(false, { "/api/me": { is_admin: true }, [endpoint]: { pending: false } });
+    await flush();
+    p.context.user = { uuid: "manual", name: "Manual", is_active: true, kind: "vless" };
+    await vm.runInContext("configDetail(user)", p.context);
+    const pending = [];
+    p.context.fetch = () => new Promise((resolve) => pending.push(resolve));
+    const old = vm.runInContext(`watchConfigReissue(${JSON.stringify(endpoint)}, true)`, p.context);
+    const latest = vm.runInContext(`watchConfigReissue(${JSON.stringify(endpoint)}, false)`, p.context);
+    const reply = (index, body) => pending[index]({ ok: true, status: 200, json: async () => body });
+    if (olderFirst) { reply(0, { pending: false, url: "https://example.invalid/sub/" + "A".repeat(43) }); await old; }
+    reply(1, { pending: true });
+    await latest;
+    if (!olderFirst) { reply(0, { pending: false, url: "https://example.invalid/sub/" + "A".repeat(43) }); await old; }
+    assert.equal(p.el("#copy-config-uuid").disabled, true);
+    assert.equal(!!p.el("#dialog").open, false);
+    assert.equal(p.timers.filter((t) => t.delay === 5000 && !t.cancelled).length, 1);
+  }
 });
 
 test("bridge profiler runs the authenticated capture and artifact lifecycle", async () => {

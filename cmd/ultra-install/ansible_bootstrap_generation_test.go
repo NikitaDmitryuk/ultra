@@ -33,7 +33,7 @@ func TestBootstrapRollbackReappliesCompletedStagesWithSameFrozenIdentity(t *test
 			if err != nil {
 				t.Fatal(err)
 			}
-			for name, value := range map[string]string{"adoption-maintenance.json": `{"legacy":true}`, "inventory.frozen.json": `{"all":{}}`} {
+			for name, value := range map[string]string{"execution-mode.json": `{"schema_version":1,"bootstrap_engine":"components-v1"}`, "adoption-maintenance.json": `{"legacy":true}`, "inventory.frozen.json": `{"all":{}}`} {
 				if err = os.WriteFile(filepath.Join(directory, name), []byte(value), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -83,11 +83,11 @@ result=job/'result.json';result.write_text(json.dumps({'verified':True}));result
 			if err = applyReservedBootstrap(ctx, context.Background(), p, inventory, nil, directory, root, root, python, stub, "human", release); err == nil {
 				t.Fatal("bot failure missing")
 			}
-			request, err := os.ReadFile(filepath.Join(directory, "apply", "request.json"))
+			request, err := os.ReadFile(filepath.Join(directory, "bootstrap-postgres", "request.json"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			receipt, err := os.ReadFile(filepath.Join(directory, "apply", "receipt.json"))
+			receipt, err := os.ReadFile(filepath.Join(directory, "bootstrap-postgres", "receipt.json"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -148,8 +148,8 @@ result=job/'result.json';result.write_text(json.dumps({'verified':True}));result
 			if string(frozenRaw) != `{"all":{}}` {
 				t.Fatal("new baseline captured")
 			}
-			// The fresh legacy-schema setup had authenticated release inputs.
-			// Its resumed legacy continuation keeps only the immutable request;
+			// The fresh component setup had authenticated release inputs.
+			// Its resumed continuation keeps only the immutable request;
 			// it must not enter full-automation retention during finalization.
 			p.Automation = nil
 			if err = applyReservedBootstrap(ctx, context.Background(), p, inventory, nil, directory, root, root, python, stub, "human", release); err != nil {
@@ -172,21 +172,21 @@ result=job/'result.json';result.write_text(json.dumps({'verified':True}));result
 					t.Fatal("failed rollback history erased", err)
 				}
 			}
-			if strings.Count("\n"+string(calls), "\nbootstrap\n") != 2 || strings.Count(string(calls), "configure-bot\n") != 2 ||
+			if strings.Count("\n"+string(calls), "\nbootstrap-postgres\n") != 2 || strings.Count(string(calls), "configure-bot\n") != 2 ||
 				strings.Count(string(calls), "rollback-adoption\n") != rollbackCalls {
 				t.Fatalf("undone success cache reused: %s", calls)
 			}
 			for name, original := range map[string][]byte{"request.json": request, "receipt.json": receipt} {
-				after, readErr := os.ReadFile(filepath.Join(directory, "apply", name))
+				after, readErr := os.ReadFile(filepath.Join(directory, "bootstrap-postgres", name))
 				if readErr != nil || !bytes.Equal(original, after) {
 					t.Fatal("old generation changed", name)
 				}
 			}
-			nextRequest, err := os.ReadFile(filepath.Join(directory, "apply-generation-2", "request.json"))
+			nextRequest, err := os.ReadFile(filepath.Join(directory, "bootstrap-postgres-generation-2", "request.json"))
 			if err != nil || !bytes.Equal(request, nextRequest) {
 				t.Fatal("retry changed frozen inputs")
 			}
-			for _, stage := range []string{"apply", "bot"} {
+			for _, stage := range []string{"bootstrap-postgres", "bot"} {
 				oldBundle, oldErr := os.ReadFile(filepath.Join(directory, stage, "bundle", "controller.py"))
 				newBundle, newErr := os.ReadFile(filepath.Join(directory, stage+"-generation-2", "bundle", "controller.py"))
 				if oldErr != nil || newErr != nil || !bytes.Equal(oldBundle, newBundle) {

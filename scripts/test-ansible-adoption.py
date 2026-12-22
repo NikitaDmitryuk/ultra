@@ -231,9 +231,7 @@ with tempfile.TemporaryDirectory() as temporary:
         assert mapped(checkpoint_path).read_bytes() == checkpoint_bytes
         write(module.FILES[0], original_binary)
 
-        # A completed compatible rollback can be followed by a NEW operation.
-        # It has no old checkpoint, and the installed manifest still names the
-        # pre-rollback worker. Only the fixed verified emergency may substitute.
+        # A new operation cannot adopt an emergency binary left by an old rollback.
         old_id = FakeModule.params['id']
         old_contract_sha = FakeModule.params['contract_sha256']
         old_spec = mapped(module.FILES[1]).read_bytes()
@@ -246,11 +244,10 @@ with tempfile.TemporaryDirectory() as temporary:
         emergency_binary = mapped(emergency_path).read_bytes()
         write(module.FILES[0], emergency_binary)
         with patch.object(module.subprocess, 'run', return_value=remote_result):
-            result = invoke('checkpoint')
-            assert result.get('verified') is True, ('new checkpoint after compatible rollback', result)
+            assert invoke('checkpoint').get('failed') is True
             write(module.FILES[0], b'arbitrary-runtime')
             assert invoke('checkpoint').get('failed') is True, 'arbitrary runtime accepted'
-            write(module.FILES[0], emergency_binary)
+            write(module.FILES[0], original_binary)
             write(emergency_path, b'changed-emergency')
             assert invoke('checkpoint').get('failed') is True, 'bad fixed emergency accepted'
             write(emergency_path, emergency_binary)
@@ -261,16 +258,13 @@ with tempfile.TemporaryDirectory() as temporary:
                 write(emergency_manifest_path, altered)
                 assert invoke('checkpoint').get('failed') is True, 'bad emergency manifest/schema accepted'
             write(emergency_manifest_path, emergency_manifest)
-            for path in [emergency_path, emergency_manifest_path, module.FILES[0]]:
+            for path in [emergency_path, emergency_manifest_path]:
                 owners[str(mapped(path))] = 1002
                 assert invoke('checkpoint').get('failed') is True, ('unowned emergency identity', path)
                 owners.pop(str(mapped(path)))
                 mapped(path).chmod(0o622)
                 assert invoke('checkpoint').get('failed') is True, ('writable emergency identity', path)
                 mapped(path).chmod(0o600)
-            for role in ['exit', None]:
-                write(module.FILES[1], {} if role is None else {'role': role})
-                assert invoke('checkpoint').get('failed') is True, ('emergency accepted for role', role)
         write(module.FILES[0], original_binary)
         write(module.FILES[1], old_spec)
         FakeModule.params['id'] = old_id

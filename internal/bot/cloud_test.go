@@ -17,7 +17,9 @@ func TestGamingProxyAdminAndContract(t *testing.T) {
 		}
 		if r.Method == http.MethodPost {
 			var body map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["actor"] != float64(123) || body["expected_generation"] != float64(4) || body["enabled"] != true {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["actor"] != float64(123) ||
+				body["expected_generation"] != float64(4) ||
+				body["enabled"] != true {
 				t.Errorf("incorrect request body: %v, %v", body, err)
 			}
 			w.WriteHeader(http.StatusAccepted)
@@ -58,7 +60,8 @@ func TestGamingProxyAdminAndContract(t *testing.T) {
 			if w.Code != want {
 				t.Errorf("%s %s admin=%v: status=%d body=%s", tc.method, tc.path, admin, w.Code, w.Body)
 			}
-			if admin && (w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), `"location_id":"location-1"`)) {
+			if admin &&
+				(w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), `"location_id":"location-1"`)) {
 				t.Errorf("%s %s: unexpected headers or response %v %s", tc.method, tc.path, w.Header(), w.Body)
 			}
 		}
@@ -111,7 +114,8 @@ func TestGamingProxyFailuresAndPrecision(t *testing.T) {
 			if w.Code != tc.status {
 				t.Fatalf("status=%d body=%s", w.Code, w.Body)
 			}
-			if tc.status == http.StatusConflict && (!strings.Contains(w.Body.String(), `"code":"generation_conflict"`) || strings.Contains(w.Body.String(), "must-not-leak")) {
+			if tc.status == http.StatusConflict &&
+				(!strings.Contains(w.Body.String(), `"code":"generation_conflict"`) || strings.Contains(w.Body.String(), "must-not-leak")) {
 				t.Fatalf("unexpected error body: %s", w.Body)
 			}
 		})

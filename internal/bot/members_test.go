@@ -112,7 +112,9 @@ func TestSelfTrafficOwnerIsolation(t *testing.T) {
 			body := w.Body.String()
 			if strings.Contains(body, "vultr") || strings.Contains(body, "Atlanta") || strings.Contains(body, "Secret") || strings.Contains(body, "old") || strings.Contains(body, "hidden") || !strings.Contains(body, `"quota_kind":"shared"`) ||
 				!strings.Contains(body, `"quota_kind":"direct"`) ||
-				!strings.Contains(body, `"name":"Выход 1"`) || strings.Count(body, `"tag":"exit-1"`) != 3 || !strings.Contains(body, `"exit_id":"exit-1"`) || !strings.Contains(body, `"exit_id":"exit-2"`) {
+				!strings.Contains(body, `"name":"Выход 1"`) || strings.Count(body, `"tag":"exit-1"`) != 3 ||
+				!strings.Contains(body, `"exit_id":"exit-1"`) ||
+				!strings.Contains(body, `"exit_id":"exit-2"`) {
 				t.Fatal("public traffic leaked provider or lost neutral labels", body)
 			}
 		}
@@ -151,7 +153,9 @@ func TestPublicMemberTrafficPreservesSeparateLimitsAcrossVersions(t *testing.T) 
 }
 
 func TestPublicMemberTrafficSharedPoolAndKnownSeparateRoute(t *testing.T) {
-	raw := json.RawMessage(`{"routes":[{"tag":"to-exit-a","name":"Private A","pool_scope":"vultr","monthly_bytes":999,"uplink_bytes":1},{"tag":"to-exit-b","name":"Private B","monthly_bytes":200,"uplink_bytes":1}],"limits":[{"exit_id":"b","name":"Private B","remaining_bytes":42}],"quota_pools":[{"scope":"vultr","personal_limit_bytes":70,"remaining_bytes":50}]}`)
+	raw := json.RawMessage(
+		`{"routes":[{"tag":"to-exit-a","name":"Private A","pool_scope":"vultr","monthly_bytes":999,"uplink_bytes":1},{"tag":"to-exit-b","name":"Private B","monthly_bytes":200,"uplink_bytes":1}],"limits":[{"exit_id":"b","name":"Private B","remaining_bytes":42}],"quota_pools":[{"scope":"vultr","personal_limit_bytes":70,"remaining_bytes":50}]}`,
+	)
 	result, err := publicMemberTraffic(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +178,9 @@ func TestPublicMemberTrafficSharedPoolAndKnownSeparateRoute(t *testing.T) {
 }
 
 func TestPublicMemberTrafficLegacyRoutes(t *testing.T) {
-	raw := json.RawMessage(`{"routes":[{"tag":"to-exit-old","name":"Atlanta, US","group":"location:US:atlanta","pool_scope":"vultr"},{"tag":"remote","name":"Private remote","downlink_bytes":3},{"tag":"to-exit-hidden","name":"Hidden","group":"location:US:hidden"}],"day_routes":[{"tag":"to-exit-old","uplink_bytes":4},{"tag":"remote","downlink_bytes":3}],"hours":[{"tag":"to-exit-old","uplink_bytes":4}]}`)
+	raw := json.RawMessage(
+		`{"routes":[{"tag":"to-exit-old","name":"Atlanta, US","group":"location:US:atlanta","pool_scope":"vultr"},{"tag":"remote","name":"Private remote","downlink_bytes":3},{"tag":"to-exit-hidden","name":"Hidden","group":"location:US:hidden"}],"day_routes":[{"tag":"to-exit-old","uplink_bytes":4},{"tag":"remote","downlink_bytes":3}],"hours":[{"tag":"to-exit-old","uplink_bytes":4}]}`,
+	)
 	result, err := publicMemberTraffic(raw)
 	if err != nil {
 		t.Fatal(err)
@@ -189,7 +195,9 @@ func TestPublicMemberTrafficLegacyRoutes(t *testing.T) {
 			t.Fatalf("legacy response leaked %q: %s", secret, body)
 		}
 	}
-	if !strings.Contains(body, `"name":"Выход 1"`) || !strings.Contains(body, `"name":"Выход 2"`) || strings.Count(body, `"tag":"exit-1"`) != 3 || strings.Count(body, `"tag":"exit-2"`) != 2 {
+	if !strings.Contains(body, `"name":"Выход 1"`) || !strings.Contains(body, `"name":"Выход 2"`) ||
+		strings.Count(body, `"tag":"exit-1"`) != 3 ||
+		strings.Count(body, `"tag":"exit-2"`) != 2 {
 		t.Fatalf("legacy routes lost neutral labels or points: %s", body)
 	}
 }

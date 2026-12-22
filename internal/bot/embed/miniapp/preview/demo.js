@@ -272,9 +272,13 @@
       value = { uuid: "demo-rotated" };
     else if (path.startsWith("/api/users/") && path.endsWith("/config"))
       value = {
+        xray_client_json: { protocol: "vless", tag: "demo" },
+        full_xray_config_base64: "eyJyZW1hcmtzIjoiZGVtbyJ9",
         profiles: [
           {
             name: "Автоматически",
+            xray_client_json: { protocol: "vless", tag: "demo" },
+            full_xray_config_base64: "eyJyZW1hcmtzIjoiZGVtbyJ9",
             vless_uri:
               "vless://00000000-0000-0000-0000-000000000001@example.invalid:443?security=tls#Ultra-demo",
           },

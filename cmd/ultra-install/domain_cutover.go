@@ -198,7 +198,7 @@ func applyDomainCutover(p *installplan.InstallPlan, configFile, subscription, vp
 	if err != nil {
 		return err
 	}
-	lockDirectory, err := freezeBootstrapExecution(p, directory, stateRoot)
+	lockDirectory, err := freezeLifecycleExecution(p, directory, stateRoot)
 	if err != nil {
 		return err
 	}

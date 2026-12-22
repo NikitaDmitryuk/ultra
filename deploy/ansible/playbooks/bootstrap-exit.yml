@@ -21,6 +21,10 @@
           - ultra_bootstrap_exit_host is match('^exit_(0|[1-9][0-9]*)$')
           - ultra_bootstrap_exit_host in groups['exits']
           - ansible_play_hosts_all | length == 1
+    - name: Reject unaccepted tunnel recovery before exit provisioning
+      ultra_tunnel_tls_fence:
+        action: bootstrap-preflight
+        domain: "{{ ultra_tunnel_domain | default('') }}"
   roles:
     - host
     - role: warp

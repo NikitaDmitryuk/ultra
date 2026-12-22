@@ -9,7 +9,7 @@ from jinja2 import Environment
 root = Path(__file__).resolve().parents[1]
 unit_template = root / 'deploy/ansible/roles/relay/templates/ultra-relay.service.j2'
 unit_source = unit_template.read_text()
-rendered_unit = Environment().from_string(unit_source).render().encode()
+rendered_unit = Environment().from_string(unit_source).render(ultra_spec={'role': 'bridge'}).encode()
 assert hashlib.sha256(rendered_unit).hexdigest() != hashlib.sha256(unit_source.encode()).hexdigest(), 'unit fixture must exercise Jinja defaults'
 adopt_playbook = (root / 'deploy/ansible/playbooks/adopt.yml').read_text()
 relay_role = (root / 'deploy/ansible/roles/relay/tasks/main.yml').read_text()

@@ -286,7 +286,14 @@ func TestHeldRemovedExitMigratesToPool(t *testing.T) {
 		{AccountID: "account", ExitID: "other", PoolScope: "provider", Period: "2026-10", LimitBytes: 1000, ExpiresAt: now.Add(time.Hour)},
 		{ExitID: "other", PoolScope: "provider", Period: "2026-10", LimitBytes: 1000, ExpiresAt: now.Add(time.Hour)},
 		{AccountID: "account", ExitID: pool, Scope: "provider_pool", Period: "2026-10", LimitBytes: 400, ExpiresAt: now.Add(time.Hour)},
-		{ExitID: pool, Scope: "provider_pool", Members: []string{"exit", "other"}, Period: "2026-10", LimitBytes: 400, ExpiresAt: now.Add(time.Hour)},
+		{
+			ExitID:     pool,
+			Scope:      "provider_pool",
+			Members:    []string{"exit", "other"},
+			Period:     "2026-10",
+			LimitBytes: 400,
+			ExpiresAt:  now.Add(time.Hour),
+		},
 	}
 	if err := s.SetQuotaLimits(limits); err != nil {
 		t.Fatal(err)
@@ -327,13 +334,37 @@ func TestHeldTransferMigratesWhenOwnerIsRevoked(t *testing.T) {
 			}()
 			pool := ProviderPoolID("provider")
 			limits := []QuotaLimit{
-				{AccountID: "other", ExitID: "replacement", PoolScope: "provider", Period: "2026-10", LimitBytes: 1000, ExpiresAt: now.Add(time.Hour)},
+				{
+					AccountID:  "other",
+					ExitID:     "replacement",
+					PoolScope:  "provider",
+					Period:     "2026-10",
+					LimitBytes: 1000,
+					ExpiresAt:  now.Add(time.Hour),
+				},
 				{ExitID: "replacement", PoolScope: "provider", Period: "2026-10", LimitBytes: 1000, ExpiresAt: now.Add(time.Hour)},
-				{AccountID: "other", ExitID: pool, Scope: "provider_pool", Period: "2026-10", LimitBytes: 400, ExpiresAt: now.Add(time.Hour)},
-				{ExitID: pool, Scope: "provider_pool", Members: []string{"exit", "replacement"}, Period: "2026-10", LimitBytes: 400, ExpiresAt: now.Add(time.Hour)},
+				{
+					AccountID:  "other",
+					ExitID:     pool,
+					Scope:      "provider_pool",
+					Period:     "2026-10",
+					LimitBytes: 400,
+					ExpiresAt:  now.Add(time.Hour),
+				},
+				{
+					ExitID:     pool,
+					Scope:      "provider_pool",
+					Members:    []string{"exit", "replacement"},
+					Period:     "2026-10",
+					LimitBytes: 400,
+					ExpiresAt:  now.Add(time.Hour),
+				},
 			}
 			if !removedExit {
-				limits = append(limits, QuotaLimit{ExitID: "exit", PoolScope: "provider", Period: "2026-10", LimitBytes: 1000, ExpiresAt: now.Add(time.Hour)})
+				limits = append(
+					limits,
+					QuotaLimit{ExitID: "exit", PoolScope: "provider", Period: "2026-10", LimitBytes: 1000, ExpiresAt: now.Add(time.Hour)},
+				)
 			}
 			for range 2 {
 				if err := s.SetQuotaLimits(limits); err != nil {
@@ -373,9 +404,24 @@ func TestHeldTransferMigratesWhenOwnerIsRevoked(t *testing.T) {
 			}
 			defer func() { _ = reopened.Close() }()
 			reopened.now = func() time.Time { return *now }
-			limits = append(limits,
-				QuotaLimit{AccountID: "account", ExitID: "replacement", PoolScope: "provider", Period: "2026-10", LimitBytes: 1000, ExpiresAt: now.Add(time.Hour)},
-				QuotaLimit{AccountID: "account", ExitID: pool, Scope: "provider_pool", Period: "2026-10", LimitBytes: 350, ExpiresAt: now.Add(time.Hour)},
+			limits = append(
+				limits,
+				QuotaLimit{
+					AccountID:  "account",
+					ExitID:     "replacement",
+					PoolScope:  "provider",
+					Period:     "2026-10",
+					LimitBytes: 1000,
+					ExpiresAt:  now.Add(time.Hour),
+				},
+				QuotaLimit{
+					AccountID:  "account",
+					ExitID:     pool,
+					Scope:      "provider_pool",
+					Period:     "2026-10",
+					LimitBytes: 350,
+					ExpiresAt:  now.Add(time.Hour),
+				},
 			)
 			if err := reopened.SetQuotaLimits(limits); err != nil {
 				t.Fatal(err)
@@ -480,9 +526,24 @@ func TestHeldTransferChargesPoolAfterAmbiguousPolicyCommit(t *testing.T) {
 			for i := range limits {
 				limits[i].PoolScope = "provider"
 			}
-			limits = append(limits,
-				QuotaLimit{AccountID: "account", ExitID: pool, Scope: "provider_pool", Period: "2026-10", LimitBytes: 400, ExpiresAt: now.Add(time.Hour)},
-				QuotaLimit{ExitID: pool, Scope: "provider_pool", Members: []string{"exit"}, Period: "2026-10", LimitBytes: 400, ExpiresAt: now.Add(time.Hour)},
+			limits = append(
+				limits,
+				QuotaLimit{
+					AccountID:  "account",
+					ExitID:     pool,
+					Scope:      "provider_pool",
+					Period:     "2026-10",
+					LimitBytes: 400,
+					ExpiresAt:  now.Add(time.Hour),
+				},
+				QuotaLimit{
+					ExitID:     pool,
+					Scope:      "provider_pool",
+					Members:    []string{"exit"},
+					Period:     "2026-10",
+					LimitBytes: 400,
+					ExpiresAt:  now.Add(time.Hour),
+				},
 			)
 			ambiguous := errors.New("ambiguous pool migration")
 			s.update = func(fn func(*bolt.Tx) error) error {
@@ -561,7 +622,12 @@ func TestAmbiguousJournalCommitFailsClosed(t *testing.T) {
 		for _, committed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/%t", op, committed), func(t *testing.T) {
 				s, path, now, _ := fixture(t, 1000)
-				batch := TrafficBatch{NodeID: s.NodeID(), BatchID: "batch", CollectedAt: *now, Samples: []Sample{{AccountID: "account", ExitID: "exit", UplinkBytes: 1}}}
+				batch := TrafficBatch{
+					NodeID:      s.NodeID(),
+					BatchID:     "batch",
+					CollectedAt: *now,
+					Samples:     []Sample{{AccountID: "account", ExitID: "exit", UplinkBytes: 1}},
+				}
 				if op == "ack" {
 					if err := s.AppendBatch(batch); err != nil {
 						t.Fatal(err)
@@ -719,9 +785,24 @@ func TestHeldTransferMigratesToNewPoolWithoutWaitingForWriter(t *testing.T) {
 		limits[i].PoolScope = "provider"
 	}
 	pool := ProviderPoolID("provider")
-	limits = append(limits,
-		QuotaLimit{AccountID: "account", ExitID: pool, Scope: "provider_pool", Period: "2026-10", LimitBytes: 400, ExpiresAt: now.Add(time.Hour)},
-		QuotaLimit{ExitID: pool, Scope: "provider_pool", Members: []string{"exit"}, Period: "2026-10", LimitBytes: 400, ExpiresAt: now.Add(time.Hour)},
+	limits = append(
+		limits,
+		QuotaLimit{
+			AccountID:  "account",
+			ExitID:     pool,
+			Scope:      "provider_pool",
+			Period:     "2026-10",
+			LimitBytes: 400,
+			ExpiresAt:  now.Add(time.Hour),
+		},
+		QuotaLimit{
+			ExitID:     pool,
+			Scope:      "provider_pool",
+			Members:    []string{"exit"},
+			Period:     "2026-10",
+			LimitBytes: 400,
+			ExpiresAt:  now.Add(time.Hour),
+		},
 	)
 	updated := make(chan error, 1)
 	go func() { updated <- s.SetQuotaLimits(limits) }()

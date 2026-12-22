@@ -12,7 +12,7 @@
   `h2`. Пользовательский выбор транспорта и raw Xray wire overrides
   отклоняются; `splithttp` остаётся внутренним именем network enum Xray.
 - На публичном Nginx ingress loopback-хоп XHTTP-локаций к admission-серверу —
-  HTTP/1.1 `proxy_pass` без proxy-буферизации (даёт splice TCP принятых сессий);
+  HTTP/1.1 `proxy_pass` без proxy-буферизации;
   клиентский TLS/HTTP2 не меняется, межузловой gRPC транспорт не возвращается.
   Статические неизвестные пути и ответы Xray 400/404/405 маскируются обычной
   HTML-страницей; успешный XHTTP stream этим правилом не затрагивается.

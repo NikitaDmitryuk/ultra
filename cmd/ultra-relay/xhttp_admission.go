@@ -40,6 +40,24 @@ func makeXHTTPAdmission(spec *config.Spec) (*proxy.XHTTPAdmission, *http.Server,
 		return nil, nil, nil, fmt.Errorf("invalid XHTTP admission listener port")
 	}
 	upstreamURL, _ := url.Parse("http://127.0.0.1:" + strconv.Itoa(backendPort))
+	upstream := newXHTTPAdmissionUpstream(upstreamURL)
+	website := landingHandler()
+	admission := proxy.NewXHTTPAdmission(path, 700*time.Millisecond, 4096, upstream, website)
+	if spec.Role == config.RoleExit {
+		admission.ReplaceCredentials([]string{spec.Exit.TunnelUUID})
+	}
+	serverProtocols := new(http.Protocols)
+	serverProtocols.SetHTTP1(true)
+	serverProtocols.SetUnencryptedHTTP2(true)
+	server := &http.Server{Handler: admission, Protocols: serverProtocols, ReadHeaderTimeout: 10 * time.Second}
+	listener, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(admissionPort))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return admission, server, listener, nil
+}
+
+func newXHTTPAdmissionUpstream(upstreamURL *url.URL) *httputil.ReverseProxy {
 	protocols := new(http.Protocols)
 	protocols.SetUnencryptedHTTP2(true)
 	transport := &http.Transport{
@@ -48,7 +66,7 @@ func makeXHTTPAdmission(spec *config.Spec) (*proxy.XHTTPAdmission, *http.Server,
 			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, addr)
 		},
 	}
-	upstream := &httputil.ReverseProxy{
+	return &httputil.ReverseProxy{
 		Transport: transport,
 		Rewrite: func(request *httputil.ProxyRequest) {
 			request.SetURL(upstreamURL)
@@ -65,24 +83,4 @@ func makeXHTTPAdmission(spec *config.Spec) (*proxy.XHTTPAdmission, *http.Server,
 		},
 		FlushInterval: -1,
 	}
-	website := landingHandler()
-	admission := proxy.NewXHTTPAdmission(path, 700*time.Millisecond, 4096, upstream, website)
-	// HTTP/1.1 requests without chunked framing can splice directly to the
-	// backend. Chunked and HTTP/2 requests use the ReverseProxy.
-	backendAddr := "127.0.0.1:" + strconv.Itoa(backendPort)
-	admission.SetSpliceDial(func(ctx context.Context) (net.Conn, error) {
-		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", backendAddr)
-	})
-	if spec.Role == config.RoleExit {
-		admission.ReplaceCredentials([]string{spec.Exit.TunnelUUID})
-	}
-	serverProtocols := new(http.Protocols)
-	serverProtocols.SetHTTP1(true)
-	serverProtocols.SetUnencryptedHTTP2(true)
-	server := &http.Server{Handler: admission, Protocols: serverProtocols, ReadHeaderTimeout: 10 * time.Second}
-	listener, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(admissionPort))
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return admission, server, listener, nil
 }

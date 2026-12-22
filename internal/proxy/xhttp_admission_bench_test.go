@@ -94,10 +94,15 @@ func benchmarkAdmissionAtSize(b *testing.B, payloadSize int) {
 	})
 }
 
-func benchAdmissionUpload(b *testing.B, baseURL, route string, credential uuid.UUID, payloadSize int, h2cOnly bool, disableKeepAlives ...bool) {
+func benchAdmissionUpload(
+	b *testing.B,
+	baseURL, route string,
+	credential uuid.UUID,
+	payloadSize int,
+	h2cOnly bool,
+	disableKeepAlives ...bool,
+) {
 	clientTransport := &http.Transport{Protocols: admissionBenchProtocols(h2cOnly)}
-	// A spliced connection is hijacked and closed after the response, so the
-	// bench client must not expect keep-alive reuse.
 	if len(disableKeepAlives) > 0 {
 		clientTransport.DisableKeepAlives = disableKeepAlives[0]
 	}

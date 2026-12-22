@@ -52,15 +52,38 @@
     public_host: "{{ ultra_ingress.public_host | default(ultra_ingress.domain) }}"
   no_log: true
   when: ingress_action == 'cutover'
+- name: Inspect existing certificates before installing ingress dependencies
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ item }}/fullchain.pem"
+  loop: "{{ ultra_ingress_domains }}"
+  register: ingress_certificates
+- name: Select domains requiring initial issuance
+  ansible.builtin.set_fact:
+    ingress_acme_domains: "{{ ingress_certificates.results | selectattr('stat.exists', 'equalto', false) | map(attribute='item') | list }}"
+- name: Inspect potentially incomplete Certbot lineage directories
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/{{ item.0 }}/{{ item.1 }}{{ '.conf' if item.0 == 'renewal' else '' }}"
+    follow: false
+  loop: "{{ ['live', 'archive', 'renewal'] | product(ingress_acme_domains) | list }}"
+  register: ingress_acme_lineage_parts
+- name: Refuse issuance over an incomplete Certbot lineage
+  ansible.builtin.assert:
+    that: not item.stat.exists and not (item.stat.islnk | default(false))
+    fail_msg: "Incomplete Certbot lineage exists; inspect it before issuing a certificate."
+  loop: "{{ ingress_acme_lineage_parts.results }}"
+  loop_control:
+    label: "{{ item.item | join('/') }}"
+- name: Block unverified initial standalone issuance and renewal
+  ansible.builtin.fail:
+    msg: "Initial issuance is blocked until standalone listener ownership and renewal are verified."
+  when: ingress_acme_domains | length > 0
 - name: Install ingress dependencies
   ansible.builtin.apt:
     name: [nginx, certbot]
     state: present
     update_cache: true
     cache_valid_time: 3600
-- name: Raise Nginx worker capacity on the Bridge
-  ansible.builtin.include_role:
-    name: nginx_capacity
+    policy_rc_d: 101
 - name: Create ingress directories
   ansible.builtin.file:
     path: "{{ item.path }}"
@@ -73,6 +96,11 @@
     - { path: /var/www/ultra-acme, mode: "0755" }
     - { path: /var/www/ultra-site, mode: "0755" }
     - { path: /etc/letsencrypt/renewal-hooks/deploy, mode: "0755" }
+- name: Recover interrupted ACME listener before inspecting certificates
+  ansible.builtin.include_tasks: restore-acme.yml
+- name: Raise Nginx worker capacity on the Bridge
+  ansible.builtin.include_role:
+    name: nginx_capacity
 - name: Install private developer workspace landing page
   ansible.builtin.copy:
     content: "{{ lookup('file', role_path ~ '/../../files/landing.html') }}"
@@ -84,20 +112,6 @@
   ansible.builtin.include_role:
     name: dns
   when: ultra_dns_config is defined
-- name: Inspect existing certificates
-  ansible.builtin.stat:
-    path: "/etc/letsencrypt/live/{{ item }}/fullchain.pem"
-  loop: "{{ ultra_ingress_domains }}"
-  register: ingress_certificates
-- name: Select domains requiring initial issuance
-  ansible.builtin.set_fact:
-    ingress_acme_domains: "{{ ingress_certificates.results | selectattr('stat.exists', 'equalto', false) | map(attribute='item') | list }}"
-- name: Inspect previous ACME listener
-  ansible.builtin.slurp:
-    src: /etc/nginx/conf.d/ultra-acme.conf
-  register: ingress_previous_challenge
-  failed_when: false
-  no_log: true
 - name: Issue initial certificates without replacing working ingress
   when: ingress_acme_domains | length > 0
   block:
@@ -105,8 +119,9 @@
       ultra_owned_file:
         path: /etc/nginx/conf.d/ultra-acme.conf
         receipt: /var/lib/ultra-ingress/managed.json
+        journal: /var/lib/ultra-ingress/acme.json
+        state: temporary-prepare
         content: "{{ lookup('template', 'acme.conf.j2') }}"
-      notify: Reload ultra nginx
     - name: Validate ACME listener configuration
       ansible.builtin.command:
         argv: [nginx, -t]
@@ -117,7 +132,12 @@
         state: started
         enabled: true
     - name: Reload ACME challenge routing
-      ansible.builtin.meta: flush_handlers
+      ansible.builtin.systemd_service:
+        name: nginx.service
+        state: reloaded
+    - name: Require proof that Nginx applied the challenge routing
+      ansible.builtin.fail:
+        msg: "Nginx reload completion does not prove challenge routing was applied; issuance blocked."
     - name: Obtain missing webroot certificates
       ansible.builtin.command:
         argv:
@@ -137,19 +157,7 @@
       no_log: true
   always:
     - name: Restore prior challenge configuration after issuance or failure
-      ultra_owned_file:
-        path: /etc/nginx/conf.d/ultra-acme.conf
-        receipt: /var/lib/ultra-ingress/managed.json
-        state: "{{ 'present' if ingress_previous_challenge.content is defined else 'absent' }}"
-        content: "{{ ingress_previous_challenge.content | default('') | b64decode }}"
-    - name: Validate restored ACME listener configuration
-      ansible.builtin.command:
-        argv: [nginx, -t]
-      changed_when: false
-    - name: Restore active challenge routing
-      ansible.builtin.systemd_service:
-        name: nginx.service
-        state: reloaded
+      ansible.builtin.include_tasks: restore-acme.yml
 - name: Keep backend bot HTTP-01 webroot permanently available
   ultra_owned_file:
     path: /etc/nginx/conf.d/ultra-bot-acme.conf
@@ -166,31 +174,12 @@
   loop: "{{ ultra_ingress_domains }}"
   register: ingress_renewal
   no_log: true
-- name: Preserve legacy standalone renewal settings
-  ansible.builtin.copy:
-    content: "{{ item.content | b64decode }}"
-    dest: "/var/lib/ultra-ingress/renewal-{{ item.item }}.before.conf"
-    mode: "0600"
-    force: false
+- name: Refuse unverified standalone renewal migration
+  ansible.builtin.assert:
+    that:
+      - (item.content | b64decode | regex_search('(?im)^\\s*authenticator\\s*=\\s*standalone\\s*(?:[#;].*)?$')) == None
+    fail_msg: "Standalone Certbot renewal requires a verified migration before ingress configuration."
   loop: "{{ ingress_renewal.results }}"
-  when: "'authenticator = standalone' in (item.content | b64decode)"
-  no_log: true
-- name: Use permanent webroot for previously standalone certificates
-  ansible.builtin.replace:
-    path: "/etc/letsencrypt/renewal/{{ item.item }}.conf"
-    regexp: "^authenticator = standalone$"
-    replace: authenticator = webroot
-  loop: "{{ ingress_renewal.results }}"
-  when: "'authenticator = standalone' in (item.content | b64decode)"
-  no_log: true
-- name: Preserve permanent challenge location in migrated renewal settings
-  ansible.builtin.lineinfile:
-    path: "/etc/letsencrypt/renewal/{{ item.item }}.conf"
-    insertafter: "^authenticator = webroot$"
-    regexp: "^webroot_path ="
-    line: webroot_path = /var/www/ultra-acme,
-  loop: "{{ ingress_renewal.results }}"
-  when: "'authenticator = standalone' in (item.content | b64decode)"
   no_log: true
 - name: Check candidate relay specification before activation
   ansible.builtin.command:

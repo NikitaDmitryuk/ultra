@@ -149,14 +149,6 @@ func (s *Server) routes() error {
 	s.cloudRoutes()
 	s.databaseRoutes()
 	s.diagnosticRoutes()
-	adminHandler, err := newAdminStaticHandler()
-	if err != nil {
-		return err
-	}
-	s.mux.Handle("GET /admin/", adminHandler)
-	s.mux.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/admin/", http.StatusFound)
-	})
 	s.mux.HandleFunc("POST /v1/users/{uuid}/subscription", s.handleRotateSubscription)
 	s.mux.HandleFunc("POST /v1/users/{uuid}/subscription/reissue", s.handleManualSubscriptionReissue)
 	s.mux.HandleFunc("GET /v1/users/{uuid}/subscription/reissue", s.handleManualSubscriptionReissue)
@@ -196,10 +188,6 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		diagnostic := isDiagnosticRoute(r.URL.Path)
 		if diagnostic {
 			w.Header().Set("Cache-Control", "no-store")
-		}
-		if strings.HasPrefix(r.URL.Path, "/admin") {
-			next.ServeHTTP(w, r)
-			return
 		}
 		if !s.lim.allow(clientIP(r)) {
 			if diagnostic {

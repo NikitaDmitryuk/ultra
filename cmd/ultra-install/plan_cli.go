@@ -59,8 +59,6 @@ func handlePlanSubcommand(args []string) bool {
 		runAnsibleLease(args[1:])
 	case "ansible-run":
 		runAnsibleLocal(args[1:])
-	case "ansible-bootstrap-components":
-		runAnsibleBootstrapComponents(args[1:])
 	case "ansible-controller":
 		runAnsibleController(args[1:])
 	case "ansible-exit":

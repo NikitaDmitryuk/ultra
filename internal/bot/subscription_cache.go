@@ -78,7 +78,8 @@ func (b *Bot) ConfigureSubscriptionCache(path string) error {
 	}
 	if err == nil {
 		var snapshot subscriptionCacheSnapshot
-		if len(data) > maxSubscriptionCacheSize || json.Unmarshal(data, &snapshot) != nil || snapshot.Version != 1 || snapshot.Revision < 0 {
+		if len(data) > maxSubscriptionCacheSize || json.Unmarshal(data, &snapshot) != nil || snapshot.Version != 1 ||
+			snapshot.Revision < 0 {
 			return errors.New("invalid subscription cache")
 		}
 		if !validSubscriptionMetadataGeneration(snapshot) {

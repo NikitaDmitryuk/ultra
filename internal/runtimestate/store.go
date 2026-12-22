@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -60,7 +61,78 @@ type Sample struct {
 	UplinkBytes      int64  `json:"uplink_bytes"`
 	DownlinkBytes    int64  `json:"downlink_bytes"`
 	ChargeTotalBytes int64  `json:"charge_total_bytes"`
+	// CollectedAt is the latest admission time in the measured hour (V2 only).
+	CollectedAt      time.Time `json:"collected_at,omitempty"`
+	collectedAtField bool
+	collectedAtNull  bool
 }
+
+// MarshalJSON keeps the byte representation of pre-admission-time samples
+// unchanged. encoding/json does not omit a zero time.Time with omitempty, so a
+// plain struct tag would change the digest of every old journal batch after a
+// decode/re-encode during replay.
+func (s Sample) MarshalJSON() ([]byte, error) {
+	type encodedSample struct {
+		AccountID        string          `json:"account_id"`
+		ExitID           string          `json:"exit_id"`
+		ExitTag          string          `json:"exit_tag"`
+		Period           string          `json:"period"`
+		UplinkBytes      int64           `json:"uplink_bytes"`
+		DownlinkBytes    int64           `json:"downlink_bytes"`
+		ChargeTotalBytes int64           `json:"charge_total_bytes"`
+		CollectedAt      json.RawMessage `json:"collected_at,omitempty"`
+	}
+	var admittedAt json.RawMessage
+	if s.collectedAtNull {
+		admittedAt = json.RawMessage("null")
+	} else if !s.CollectedAt.IsZero() || s.collectedAtField {
+		var err error
+		admittedAt, err = json.Marshal(s.CollectedAt)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(encodedSample{
+		AccountID: s.AccountID, ExitID: s.ExitID, ExitTag: s.ExitTag,
+		Period: s.Period, UplinkBytes: s.UplinkBytes, DownlinkBytes: s.DownlinkBytes,
+		ChargeTotalBytes: s.ChargeTotalBytes, CollectedAt: admittedAt,
+	})
+}
+
+func (s *Sample) UnmarshalJSON(data []byte) error {
+	type decodedSample struct {
+		AccountID        string     `json:"account_id"`
+		ExitID           string     `json:"exit_id"`
+		ExitTag          string     `json:"exit_tag"`
+		Period           string     `json:"period"`
+		UplinkBytes      int64      `json:"uplink_bytes"`
+		DownlinkBytes    int64      `json:"downlink_bytes"`
+		ChargeTotalBytes int64      `json:"charge_total_bytes"`
+		CollectedAt      *time.Time `json:"collected_at"`
+	}
+	var decoded decodedSample
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	s.AccountID, s.ExitID, s.ExitTag, s.Period = decoded.AccountID, decoded.ExitID, decoded.ExitTag, decoded.Period
+	s.UplinkBytes, s.DownlinkBytes, s.ChargeTotalBytes = decoded.UplinkBytes, decoded.DownlinkBytes, decoded.ChargeTotalBytes
+	s.CollectedAt = time.Time{}
+	s.collectedAtField = false
+	s.collectedAtNull = false
+	if decoded.CollectedAt != nil {
+		s.CollectedAt = *decoded.CollectedAt
+	}
+	if raw, ok := fields["collected_at"]; ok {
+		s.collectedAtField = true
+		s.collectedAtNull = string(raw) == "null"
+	}
+	return nil
+}
+
 type TrafficBatch struct {
 	Version     int       `json:"version"`
 	NodeID      string    `json:"node_id"`
@@ -68,6 +140,64 @@ type TrafficBatch struct {
 	CollectedAt time.Time `json:"collected_at"`
 	Samples     []Sample  `json:"samples"`
 }
+
+const (
+	TrafficBatchV1 = 1
+	TrafficBatchV2 = 2
+)
+
+func (b TrafficBatch) Validate() error {
+	if b.Version != TrafficBatchV1 && b.Version != TrafficBatchV2 {
+		return fmt.Errorf("unsupported traffic batch version %d", b.Version)
+	}
+	if b.BatchID == "" || b.NodeID == "" || b.CollectedAt.IsZero() {
+		return errors.New("invalid traffic batch envelope")
+	}
+	for _, s := range b.Samples {
+		if s.AccountID == "" || strings.HasPrefix(s.ExitID, "@pool:") || strings.ContainsRune(s.ExitID, 0) || strings.ContainsRune(s.ExitTag, 0) ||
+			s.UplinkBytes < 0 ||
+			s.DownlinkBytes < 0 ||
+			s.ChargeTotalBytes < 0 {
+			return errors.New("invalid traffic sample")
+		}
+		if s.Period != "" {
+			if period, err := time.Parse("2006-01", s.Period); err != nil || period.Format("2006-01") != s.Period {
+				return errors.New("invalid traffic sample period")
+			}
+		}
+		hasTime := s.collectedAtField || !s.CollectedAt.IsZero()
+		if b.Version == TrafficBatchV1 {
+			if hasTime {
+				return errors.New("traffic batch V1 cannot contain sample collected_at")
+			}
+			continue
+		}
+		measured := s.UplinkBytes != 0 || s.DownlinkBytes != 0
+		if measured != hasTime || (hasTime && (s.CollectedAt.IsZero() || s.Period != s.CollectedAt.UTC().Format("2006-01"))) {
+			return errors.New("invalid traffic batch V2 sample admission time or period")
+		}
+	}
+	return nil
+}
+
+func decodeJournalBatch(k, raw []byte, node string) (TrafficBatch, error) {
+	var b TrafficBatch
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return TrafficBatch{}, fmt.Errorf("decode traffic journal: %w", err)
+	}
+	if err := b.Validate(); err != nil {
+		return TrafficBatch{}, err
+	}
+	canonical, err := json.Marshal(b)
+	if err != nil {
+		return TrafficBatch{}, err
+	}
+	if string(k) != b.BatchID || node != b.NodeID || !bytes.Equal(raw, canonical) {
+		return TrafficBatch{}, errors.New("traffic journal envelope or digest encoding mismatch")
+	}
+	return b, nil
+}
+
 type quotaState struct {
 	QuotaLimit
 	Spent             int64  `json:"spent"`
@@ -98,12 +228,13 @@ type Store struct {
 	creditPolicyUntil map[string]time.Time
 	// journalSize mirrors meta.journal_bytes while mu is held. Append and ack
 	// update it only after their bbolt transaction commits.
-	journalSize int64
-	journalErr  error
-	policyErr   error
-	update      func(func(*bolt.Tx) error) error
-	now         func() time.Time
-	transfers   *transferAccounting
+	journalSize     int64
+	journalErr      error
+	journalRejected map[[32]byte]struct{}
+	policyErr       error
+	update          func(func(*bolt.Tx) error) error
+	now             func() time.Time
+	transfers       *transferAccounting
 }
 
 var metaBucket = []byte("meta")
@@ -162,7 +293,14 @@ func Open(path string) (*Store, error) {
 				return err
 			}
 		}
-		if err := tx.Bucket(batchBucket).ForEach(func(_, v []byte) error { size += int64(len(v)); return nil }); err != nil {
+		node := string(b.Get([]byte("node_id")))
+		if err := tx.Bucket(batchBucket).ForEach(func(k, v []byte) error {
+			if _, err := decodeJournalBatch(k, v, node); err != nil {
+				return err
+			}
+			size += int64(len(v))
+			return nil
+		}); err != nil {
 			return err
 		}
 		return putJournalBytes(tx, size)
@@ -751,6 +889,9 @@ func (s *Store) Reserve(account, exit string, want int64) (int64, error) {
 	if s.journalErr != nil {
 		return 0, s.journalErr
 	}
+	if len(s.journalRejected) != 0 {
+		return 0, ErrJournalFull
+	}
 	now := s.now()
 	key := quotaKey(account, exit, now.UTC().Format("2006-01"))
 	fastGrant := min(want, ReservationChunk)
@@ -887,10 +1028,12 @@ func (s *Store) AppendBatch(batch TrafficBatch) error { return s.appendBatch(bat
 // AppendBatchFull reconciles an older PostgreSQL backup after startup/recovery.
 func (s *Store) AppendBatchFull(batch TrafficBatch) error { return s.appendBatch(batch, true) }
 func (s *Store) appendBatch(batch TrafficBatch, full bool) error {
-	if batch.BatchID == "" || batch.NodeID == "" || batch.CollectedAt.IsZero() {
-		return errors.New("invalid traffic batch")
+	if batch.Version == 0 {
+		batch.Version = TrafficBatchV1
 	}
-	batch.Version = 1
+	if err := batch.Validate(); err != nil {
+		return err
+	}
 	batch.Samples = append([]Sample(nil), batch.Samples...)
 	for i := range batch.Samples {
 		if batch.Samples[i].Period == "" {
@@ -917,6 +1060,9 @@ func (s *Store) appendBatch(batch TrafficBatch, full bool) error {
 	var newJournalSize int64
 	var ambiguous bool
 	err, ambiguous = s.updateState(func(tx *bolt.Tx) error {
+		if batch.NodeID != string(tx.Bucket(metaBucket).Get([]byte("node_id"))) {
+			return errors.New("traffic batch node does not own journal")
+		}
 		bucket := tx.Bucket(batchBucket)
 		key := []byte(batch.BatchID)
 		inputs := tx.Bucket(batchInputBucket)
@@ -981,6 +1127,9 @@ func (s *Store) appendBatch(batch TrafficBatch, full bool) error {
 		if len(batch.Samples) == 0 {
 			return nil
 		}
+		if err := batch.Validate(); err != nil {
+			return err
+		}
 		sortTrafficSamples(batch.Samples)
 		raw, err := json.Marshal(batch)
 		if err != nil {
@@ -1011,6 +1160,15 @@ func (s *Store) appendBatch(batch TrafficBatch, full bool) error {
 	}
 	if err == nil && newJournalSize > 0 {
 		s.journalSize = newJournalSize
+	}
+	if errors.Is(err, ErrJournalFull) {
+		if s.journalRejected == nil {
+			s.journalRejected = make(map[[32]byte]struct{})
+		}
+		s.journalRejected[digest] = struct{}{}
+		s.updateTransferJournalStatus()
+	} else if err == nil {
+		delete(s.journalRejected, digest)
 		s.updateTransferJournalStatus()
 	}
 	return err
@@ -1036,22 +1194,29 @@ func sortTrafficSamples(samples []Sample) {
 		if a.DownlinkBytes != b.DownlinkBytes {
 			return a.DownlinkBytes < b.DownlinkBytes
 		}
+		if !a.CollectedAt.Equal(b.CollectedAt) {
+			return a.CollectedAt.Before(b.CollectedAt)
+		}
 		return a.ChargeTotalBytes < b.ChargeTotalBytes
 	})
 }
 func (s *Store) PendingBatches(limit int) ([]TrafficBatch, error) {
 	out := []TrafficBatch{}
 	e := s.db.View(func(tx *bolt.Tx) error {
+		node := string(tx.Bucket(metaBucket).Get([]byte("node_id")))
 		c := tx.Bucket(batchBucket).Cursor()
 		for k, v := c.First(); k != nil && (limit <= 0 || len(out) < limit); k, v = c.Next() {
-			var b TrafficBatch
-			if e := json.Unmarshal(v, &b); e != nil {
-				return fmt.Errorf("decode traffic journal: %w", e)
+			b, err := decodeJournalBatch(k, v, node)
+			if err != nil {
+				return err
 			}
 			out = append(out, b)
 		}
 		return nil
 	})
+	if e != nil {
+		return nil, e
+	}
 	return out, e
 }
 func (s *Store) AckBatch(id string) error {
@@ -1166,6 +1331,9 @@ func (s *Store) ValidateAuthorization(account string) error {
 	defer s.mu.Unlock()
 	if s.journalErr != nil {
 		return s.journalErr
+	}
+	if len(s.journalRejected) != 0 {
+		return ErrJournalFull
 	}
 	if s.journalSize >= MaxPendingBytes-1024*1024 {
 		return ErrJournalFull

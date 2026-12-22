@@ -29,7 +29,10 @@ import (
 	_ "github.com/xtls/xray-core/transport/internet/hysteria"
 )
 
+const bridgeCheckpointReceipt = "ultra-relay: final bridge checkpoint complete (manual-update-v1)"
+
 func main() {
+	proxy.RunValidationHelper()
 	capabilities := flag.Bool("capabilities", false, "print supported durable-state capabilities and exit")
 	// A managed unit requires this named capability. Older binaries reject the
 	// unknown flag rather than silently recalculating independent exit quotas.
@@ -63,7 +66,7 @@ func main() {
 	)
 	flag.Parse()
 	if *capabilities {
-		fmt.Println(`["service-access-v1","provider-pool-quota-v1","lifecycle-gate-v1"]`)
+		fmt.Println(`["service-access-v1","provider-pool-quota-v1","lifecycle-gate-v1","manual-update-checkpoint-v1"]`)
 		return
 	}
 	if *staticBudgetsOnly && (*monitorOnly || *cacheOnly || *drainOnly || *checkOnly || *transportPath != "") {
@@ -184,10 +187,18 @@ func main() {
 
 	switch spec.Role {
 	case config.RoleBridge:
-		if err := runBridge(ctx, spec, *specPath, *runtimeState, *adminToken, runner, xrayLogLevel, log, bridgeOptions{CacheOnly: *cacheOnly}); err != nil {
+		checkpointed := false
+		if err := runBridge(ctx, spec, *specPath, *runtimeState, *adminToken, runner, xrayLogLevel, log, bridgeOptions{CacheOnly: *cacheOnly, checkpointed: &checkpointed}); err != nil {
 			log.Error("bridge stopped", "err", err)
 			os.Exit(1)
 		}
+		if checkpointed && ctx.Err() != nil && os.Getenv("INVOCATION_ID") != "" {
+			// Always emit to systemd's stderr stream, even with logging disabled.
+			if _, err := fmt.Fprintln(os.Stderr, bridgeCheckpointReceipt); err != nil {
+				os.Exit(1)
+			}
+		}
+		return
 
 	case config.RoleExit:
 		landingServer, landingListener, landingErr := makeLandingServer(spec.VLESSPort + 2)
@@ -264,7 +275,17 @@ func main() {
 		}
 	}
 	log.Info("shutting down")
-	_ = runner.Close()
+	if err := closeExitRunner(runner); err != nil {
+		log.Error("exit stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+func closeExitRunner(runner interface{ Close() error }) error {
+	if err := runner.Close(); err != nil {
+		return fmt.Errorf("close exit runner: %w", err)
+	}
+	return nil
 }
 
 func applyEffectiveUserExits(users []auth.User, enabled []exits.Node, activeID string, health map[string]exits.Health) []auth.User {

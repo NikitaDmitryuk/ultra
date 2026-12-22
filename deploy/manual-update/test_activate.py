@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import fcntl
 import io
 import json
 import os
@@ -16,6 +17,40 @@ import activate
 
 
 class ActivationTests(unittest.TestCase):
+    def test_unaccepted_tunnel_recovery_is_read_only_and_rejects_unknown_hook(self):
+        template = Path(__file__).resolve().parents[1] / 'ansible/roles/tunnel_certificate/templates/deploy-certificate.sh.j2'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'proc').mkdir()
+            state = root / 'var/lib/ultra-tunnel-tls'
+            state.mkdir(parents=True, mode=0o700)
+            hook = root / 'etc/letsencrypt/renewal-hooks/deploy/ultra-tunnel'
+            hook.parent.mkdir(parents=True)
+            raw = template.read_bytes().replace(b'{{ ultra_tunnel_domain }}', b'tunnel.example.com')
+            hook.write_bytes(raw)
+            with patch.object(activate, 'command', return_value=b''), patch.object(activate, 'trusted_directory'), patch.object(activate, 'regular'):
+                activate.reject_unaccepted_tunnel_recovery(root)
+                for name in ('pending', 'blocked', '.candidate-fixture', '.retired-fixture'):
+                    artifact = state / name
+                    artifact.symlink_to('/missing')
+                    with self.assertRaises(activate.UpdateError):
+                        activate.reject_unaccepted_tunnel_recovery(root)
+                    self.assertTrue(artifact.is_symlink())
+                    artifact.unlink()
+                hook.write_bytes(raw + b'unknown\n')
+                with self.assertRaises(activate.UpdateError):
+                    activate.reject_unaccepted_tunnel_recovery(root)
+                self.assertEqual(hook.read_bytes(), raw + b'unknown\n')
+
+    def setUp(self):
+        for name in ("validate_inhibit_available", "inhibit_start", "require_inhibited", "release_inhibit"):
+            patcher = patch.object(activate.Transaction, name, autospec=True)
+            self.addCleanup(patcher.stop)
+            patcher.start()
+        patcher = patch.object(activate.Transaction, "require_journal_binding")
+        self.addCleanup(patcher.stop)
+        patcher.start()
+
     @staticmethod
     def legacy_spec(role):
         spec = {
@@ -127,10 +162,11 @@ class ActivationTests(unittest.TestCase):
                 with (
                     patch.object(activate, "SPEC", str(spec)), patch.object(activate, "BIN", binary),
                     patch.object(activate, "JOURNAL", str(journal)), patch.object(activate, "regular"),
-                    patch.object(activate.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=os.getuid())),
                     patch.object(tx, "validate_running"), patch.object(tx, "relay_command"),
+                    patch.object(tx, "validate_checkpoint_support"), patch.object(tx, "bridge_invocation"),
+                    patch.object(tx, "require_stopped_checkpoint"),
                     patch.object(tx, "validate_ingress", return_value="fixture-ingress"),
-                    patch.object(tx, "stop") as stop, patch.object(tx, "start"),
+                    patch.object(tx, "stop") as stop, patch.object(tx, "start_relay"), patch.object(tx, "finish_start"),
                     patch.object(activate, "command", side_effect=check_candidate),
                     patch.object(activate, "copy_binary", side_effect=shutil.copy2),
                 ):
@@ -149,7 +185,7 @@ class ActivationTests(unittest.TestCase):
                     tx.install_candidate_spec()
                     for name in names:
                         shutil.copy2(stage / name, binary / name)
-                    tx.restore()
+                    tx.restore_files(None)
                     self.assertEqual(original, spec.read_bytes())
                     self.assertEqual(0o640, spec.stat().st_mode & 0o777)
                     self.assertEqual(b"existing-journal", journal.read_bytes())
@@ -253,6 +289,7 @@ class ActivationTests(unittest.TestCase):
         argv, timeout = command.call_args.args
         self.assertIn("--no-block", argv)
         self.assertIn("--unit=ultra-update-test-version-activate.service", argv)
+        self.assertIn("--property=After=ultra-relay.service", argv)
         self.assertIn("--worker", argv)
         self.assertEqual(15, timeout)
         transaction.assert_not_called()
@@ -282,37 +319,218 @@ class ActivationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             stage = Path(directory)
             tx = activate.Transaction(stage, {"role": "bridge", "sha256": {"ultra-relay": ""}})
-            tx.state = {"phase": "prepared", "previous": {"ultra-relay": ""}}
+            tx.state = {"phase": "prepared", "previous": {"ultra-relay": ""}, "candidate_spec_sha256": ""}
             with (
                 patch.object(tx, "validate_originals"),
                 patch.object(tx, "validate_running"),
                 patch.object(tx, "validate_prepared_ingress"),
+                patch.object(tx, "validate_checkpoint_support"), patch.object(tx, "bridge_invocation"),
+                patch.object(tx, "require_stopped_checkpoint"),
                 patch.object(tx, "stop"),
                 patch.object(tx, "relay_command"),
-                patch.object(tx, "start", side_effect=activate.UpdateError("bot failed")),
+                patch.object(tx, "start_relay", return_value="candidate invocation"),
+                patch.object(tx, "finish_start", side_effect=activate.UpdateError("bot failed")),
                 patch.object(tx, "restore") as restore,
                 patch.object(tx, "install_candidate_spec"),
                 patch.object(activate, "copy_binary"),
             ):
                 with self.assertRaisesRegex(activate.UpdateError, "activation failed"):
                     tx.activate()
-            restore.assert_called_once_with(drain=True)
+            restore.assert_called_once_with(expected_invocation="candidate invocation")
 
-    def test_failed_initial_drain_does_not_attempt_candidate_drain(self):
+    def test_uncertain_stop_or_drain_never_switches_or_restores(self):
+        for failure in ("stop", "drain"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                tx = activate.Transaction(Path(directory), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+                tx.state = {"phase": "prepared", "previous": {"ultra-relay": ""}}
+                with (
+                    patch.object(tx, "validate_originals"), patch.object(tx, "validate_running"),
+                    patch.object(tx, "validate_prepared_ingress"), patch.object(tx, "validate_checkpoint_support"),
+                    patch.object(tx, "bridge_invocation"),
+                    patch.object(tx, "require_stopped_checkpoint"),
+                    patch.object(tx, "stop", side_effect=activate.CommandTimeout("stop") if failure == "stop" else None),
+                    patch.object(tx, "relay_command", side_effect=activate.UpdateError("drain")) as drain,
+                    patch.object(tx, "restore") as restore, patch.object(tx, "start_relay") as start,
+                    patch.object(activate, "copy_binary") as copy_binary,
+                ):
+                    with self.assertRaisesRegex(activate.UpdateError, failure):
+                        tx.activate()
+                    self.assertEqual("stopping" if failure == "stop" else "draining", tx.state["phase"])
+                    self.assertEqual(int(failure == "drain"), drain.call_count)
+                    for mock in (restore, start, copy_binary):
+                        mock.assert_not_called()
+
+    def test_start_timeout_does_not_enqueue_speculative_rollback(self):
         with tempfile.TemporaryDirectory() as directory:
-            tx = activate.Transaction(Path(directory), {"role": "bridge", "sha256": {"ultra-relay": ""}})
-            tx.state = {"phase": "prepared", "previous": {"ultra-relay": ""}}
+            tx = activate.Transaction(Path(directory), {"role": "exit", "sha256": {"ultra-relay": ""}})
+            tx.state = {"phase": "prepared", "previous": {"ultra-relay": ""}, "candidate_spec_sha256": ""}
             with (
                 patch.object(tx, "validate_originals"),
                 patch.object(tx, "validate_running"),
                 patch.object(tx, "validate_prepared_ingress"),
                 patch.object(tx, "stop"),
-                patch.object(tx, "relay_command", side_effect=activate.UpdateError("drain failed")),
+                patch.object(tx, "require_stopped_checkpoint"),
+                patch.object(tx, "start_relay", side_effect=activate.CommandTimeout("start timeout")),
                 patch.object(tx, "restore") as restore,
+                patch.object(tx, "install_candidate_spec"),
+                patch.object(activate, "copy_binary"),
             ):
-                with self.assertRaisesRegex(activate.UpdateError, "activation failed"):
+                with self.assertRaisesRegex(activate.CommandTimeout, "start timeout"):
                     tx.activate()
-            restore.assert_called_once_with(drain=False)
+            restore.assert_not_called()
+            self.assertEqual("starting", tx.state["phase"])
+
+    def test_bridge_capability_required_from_running_version_and_candidate_before_stop(self):
+        for legacy in ("installed", "candidate"):
+            with self.subTest(legacy=legacy):
+                tx = activate.Transaction(Path("/unused"), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+                tx.state = {"phase": "prepared", "candidate_spec_sha256": ""}
+                caps = json.dumps([activate.CHECKPOINT_CAPABILITY]).encode()
+                with (
+                    patch.object(tx, "validate_originals"), patch.object(tx, "validate_running"),
+                    patch.object(tx, "validate_prepared_ingress"),
+                    patch.object(tx, "relay_command", return_value=b'[]' if legacy == "installed" else caps),
+                    patch.object(activate, "command", return_value=b'[]' if legacy == "candidate" else caps),
+                    patch.object(tx, "stop") as stop,
+                ):
+                    with self.assertRaisesRegex(activate.UpdateError, legacy + " bridge relay does not prove"):
+                        tx.activate()
+                    stop.assert_not_called()
+                    self.assertEqual("prepared", tx.state["phase"])
+
+    def test_stop_success_requires_clean_same_invocation_and_a_fresh_journal_receipt(self):
+        tx = activate.Transaction(Path("/unused"), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+        invocation = dict(zip(activate.INVOCATION_FIELDS, ("a" * 32, "123", "20", "2")))
+        clean = {**invocation, "ActiveState": "inactive", "SubState": "dead", "MainPID": "0", "ControlPID": "0",
+                 "Job": "", "Result": "success", "ExecMainCode": "1", "ExecMainStatus": "0",
+                 "ExecMainExitTimestampMonotonic": "120"}
+        receipt = json.dumps({"MESSAGE": activate.CHECKPOINT_MESSAGE, "__MONOTONIC_TIMESTAMP": "110"}).encode()
+        cases = [("success", {}, receipt), ("no receipt", {}, b""), ("duplicate", {}, receipt + b"\n" + receipt),
+                 ("stale", {}, receipt.replace(b"110", b"99")), ("stale exit", {"ExecMainExitTimestampMonotonic": "99"}, receipt),
+                 ("timeout", {"Result": "timeout"}, receipt), ("signal accepted by systemd", {"ExecMainCode": "2"}, receipt),
+                 ("nonzero exit", {"ExecMainStatus": "1"}, receipt), ("restart", {"NRestarts": "3"}, receipt),
+                 ("replacement", {"InvocationID": "b" * 32}, receipt), ("job", {"Job": "37"}, receipt),
+                 ("garbage collected", {"ExecMainPID": "0"}, receipt)]
+        for case, changes, entries in cases:
+            with self.subTest(case=case):
+                with (
+                    patch.object(tx, "properties", return_value={**clean, **changes}),
+                    patch.object(tx, "require_stopped"),
+                    patch.object(activate.time, "monotonic", side_effect=[1, 5]),
+                    patch.object(activate.time, "monotonic_ns", side_effect=[100000, 130000]),
+                    patch.object(activate, "command", side_effect=[b"", entries]) as command,
+                ):
+                    if case == "success":
+                        self.assertEqual(clean, tx.stop(invocation))
+                        args = command.call_args.args[0]
+                        self.assertIn("_SYSTEMD_UNIT=ultra-relay.service", args)
+                        self.assertIn("_SYSTEMD_INVOCATION_ID=" + "a" * 32, args)
+                        self.assertIn("_PID=123", args)
+                    else:
+                        with self.assertRaises(activate.UpdateError):
+                            tx.stop(invocation)
+                    self.assertEqual(["systemctl", "--job-mode=fail", "stop", activate.RELAY], command.call_args_list[0].args[0])
+
+    def test_systemd_omits_empty_stop_commands_but_other_properties_are_required(self):
+        tx = activate.Transaction(Path("/unused"), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+        names = ("ExecStop", "ExecStopPost", "Job", "MainPID")
+        with patch.object(activate, "command", side_effect=[b"Job=\nMainPID=123\n", b"MainPID=123\n"]):
+            self.assertEqual({"ExecStop": "", "ExecStopPost": "", "Job": "", "MainPID": "123"},
+                             tx.properties(activate.RELAY, names))
+            with self.assertRaisesRegex(activate.UpdateError, "incomplete systemd"):
+                tx.properties(activate.RELAY, names)
+
+    def test_rollback_does_not_drain_or_overwrite_without_candidate_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tx = activate.Transaction(Path(directory), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+            invocation = dict(zip(activate.INVOCATION_FIELDS, ("a" * 32, "123", "20", "0")))
+            tx.state = {"phase": "activated", "candidate_spec_sha256": "", "checkpoint_protocol": activate.CHECKPOINT_CAPABILITY,
+                        "candidate_invocation": invocation}
+            with (patch.object(activate, "digest", return_value=""), patch.object(tx, "validate_checkpoint_support"),
+                  patch.object(tx, "bridge_invocation", return_value=invocation),
+                  patch.object(tx, "stop", side_effect=activate.UpdateError("unverified checkpoint")) as stop,
+                  patch.object(tx, "drain") as drain, patch.object(tx, "restore_files") as restore_files):
+                with self.assertRaisesRegex(activate.UpdateError, "unverified checkpoint"):
+                    tx.rollback()
+                stop.assert_called_once_with(invocation)
+                self.assertEqual("rollback_stopping", tx.state["phase"])
+                drain.assert_not_called()
+                restore_files.assert_not_called()
+
+    def test_startup_failure_or_restarted_candidate_leaves_uncertain_bridge_untouched(self):
+        for failure in ("start failed", "no active candidate", "candidate replaced"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                tx = activate.Transaction(Path(directory), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+                tx.state = {"phase": "prepared", "candidate_spec_sha256": ""}
+
+                def invocation():
+                    if failure == "no active candidate" and tx.state["phase"] == "starting":
+                        raise activate.UpdateError(failure)
+                    return "original" if tx.state["phase"] == "prepared" else "restarted"
+
+                with (patch.object(tx, "validate_originals"), patch.object(tx, "validate_running"),
+                      patch.object(tx, "validate_prepared_ingress"), patch.object(tx, "validate_checkpoint_support"),
+                      patch.object(tx, "bridge_invocation", side_effect=invocation), patch.object(tx, "stop") as stop,
+                      patch.object(tx, "drain") as drain, patch.object(tx, "require_stopped_checkpoint"),
+                      patch.object(tx, "install_candidate_spec"), patch.object(activate, "copy_binary"),
+                      patch.object(tx, "start_relay", return_value="first candidate",
+                                   side_effect=activate.UpdateError(failure) if failure == "start failed" else None),
+                      patch.object(tx, "finish_start", side_effect=activate.UpdateError("bot failed")),
+                      patch.object(tx, "restore_files") as restore):
+                    with self.assertRaises(activate.UpdateError):
+                        tx.activate()
+                    self.assertEqual("starting", tx.state["phase"])
+                    stop.assert_called_once_with("original")
+                    drain.assert_called_once_with("draining")
+                    restore.assert_not_called()
+
+    def test_start_requires_a_new_bridge_invocation_without_restarts(self):
+        tx = activate.Transaction(Path("/unused"), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+        for start, restarts, accepted in (("11", "0", True), ("9", "0", False), ("11", "1", False)):
+            with self.subTest(start=start, restarts=restarts):
+                invocation = {"NRestarts": restarts, "ExecMainStartTimestampMonotonic": start}
+                with (patch.object(activate.time, "monotonic_ns", return_value=10000), patch.object(activate, "command"),
+                      patch.object(tx, "bridge_invocation", return_value=invocation)):
+                    if accepted:
+                        self.assertEqual(invocation, tx.start_relay())
+                    else:
+                        with self.assertRaisesRegex(activate.UpdateError, "not a fresh start"):
+                            tx.start_relay()
+
+    def test_legacy_bridge_activation_receipt_cannot_authorize_rollback(self):
+        tx = activate.Transaction(Path("/unused"), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+        tx.state = {"phase": "activated"}
+        with patch.object(tx, "stop") as stop:
+            with self.assertRaisesRegex(activate.UpdateError, "no verified checkpoint protocol"):
+                tx.rollback()
+            stop.assert_not_called()
+
+    def test_rollback_requires_drain_after_proof_and_rechecks_before_replacing_files(self):
+        for change_after_drain in (False, True):
+            with self.subTest(change_after_drain=change_after_drain), tempfile.TemporaryDirectory() as directory:
+                tx = activate.Transaction(Path(directory), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+                tx.state = {"phase": "activated", "previous": {"ultra-relay": ""}, "spec_sha256": ""}
+                order = []
+                with (patch.object(tx, "validate_checkpoint_support"),
+                      patch.object(tx, "bridge_invocation", return_value="candidate"),
+                      patch.object(tx, "stop", side_effect=lambda _: order.append("stop") or {"InvocationID": "candidate"}),
+                      patch.object(tx, "relay_command", side_effect=lambda *_: order.append("drain")),
+                      patch.object(tx, "require_stopped"),
+                      patch.object(tx, "properties", side_effect=[{"InvocationID": "candidate"},
+                                                                   {"InvocationID": "changed" if change_after_drain else "candidate"}]),
+                      patch.object(activate, "regular"), patch.object(activate, "digest", return_value=""),
+                      patch.object(activate, "copy_binary", side_effect=lambda *_: order.append("copy")),
+                      patch.object(tx, "install_previous_spec", side_effect=lambda: order.append("spec")),
+                      patch.object(tx, "start_relay"), patch.object(tx, "finish_start", side_effect=lambda _: order.append("start"))):
+                    if change_after_drain:
+                        with self.assertRaisesRegex(activate.UpdateError, "changed after its final checkpoint"):
+                            tx.restore(expected_invocation="candidate")
+                        self.assertEqual(["stop", "drain"], order)
+                        self.assertEqual("rollback_draining", tx.state["phase"])
+                    else:
+                        tx.restore(expected_invocation="candidate")
+                        self.assertEqual(["stop", "drain", "copy", "spec", "start"], order)
+                        self.assertEqual("rolled_back", tx.state["phase"])
 
     @contextlib.contextmanager
     def ingress_fixture(self, role):
@@ -415,6 +633,106 @@ class ActivationTests(unittest.TestCase):
             with self.assertRaisesRegex(activate.UpdateError, "ingress migration required"):
                 tx.validate_ingress()
             self.assertEqual([], connections)
+
+
+class InhibitAndLockTests(unittest.TestCase):
+    def test_path_metadata_cannot_prove_relay_and_drain_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal = root / "runtime.db"
+            original = root / "original"
+            replacement = root / "replacement"
+            journal.write_bytes(b"relay journal")
+            replacement.write_bytes(b"different journal")
+            with journal.open("rb") as relay:
+                journal.rename(original)
+                replacement.rename(journal)
+                before = journal.lstat()
+                with journal.open("rb") as drain:
+                    self.assertFalse(os.path.samestat(os.fstat(relay.fileno()), os.fstat(drain.fileno())))
+                self.assertTrue(os.path.samestat(before, journal.lstat()))
+                journal.rename(replacement)
+                original.rename(journal)
+                before = journal.lstat()
+                journal.rename(original)
+                replacement.rename(journal)
+                self.assertEqual(b"different journal", journal.read_bytes())
+                journal.rename(replacement)
+                original.rename(journal)
+                self.assertTrue(os.path.samestat(before, journal.lstat()))
+            alias = root / "alias"
+            os.link(journal, alias)
+            self.assertGreater(journal.lstat().st_nlink, 1)
+            parent = root / "parent-link"
+            parent.symlink_to(root, target_is_directory=True)
+            self.assertTrue(stat.S_ISREG((parent / journal.name).lstat().st_mode))
+
+    def test_bridge_paths_fail_closed_before_stop_drain_or_switch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tx = activate.Transaction(Path(directory), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+            with (patch.object(tx, "stop") as stop, patch.object(tx, "relay_command") as drain,
+                  patch.object(activate, "copy_binary") as copy):
+                for phase, action in ((None, lambda: tx.prepare({"role": "bridge"})),
+                                      ("prepared", tx.activate), ("activated", tx.restore),
+                                      ("draining", lambda: tx.drain("draining"))):
+                    tx.state = None if phase is None else {"phase": phase}
+                    with self.subTest(phase=phase), self.assertRaisesRegex(activate.UpdateError, "journal identity cannot be proven"):
+                        action()
+                    if phase is not None:
+                        self.assertEqual(phase, tx.state["phase"])
+                stop.assert_not_called()
+                drain.assert_not_called()
+                copy.assert_not_called()
+
+    def test_concurrent_worker_cannot_enter_transaction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = {"id": "fixture"}
+            with (root / "update.lock").open("w+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (patch.object(activate, "ROOT", root),
+                      patch.object(sys, "argv", ["activate.py", "--stage", str(root / "fixture"), "--worker", "activate"]),
+                      patch.object(activate.os, "geteuid", return_value=0),
+                      patch.object(activate, "load_manifest", return_value=manifest),
+                      patch.object(activate, "command", return_value=str(os.getpid()).encode()),
+                      patch.object(activate, "Transaction") as transaction,
+                      contextlib.redirect_stderr(io.StringIO())):
+                    self.assertEqual(1, activate.main())
+                    transaction.assert_not_called()
+
+    def test_interrupted_mask_install_remains_receipted_and_cannot_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            control = root / "system.control"
+            control.mkdir()
+            stage = root / "stage"
+            stage.mkdir()
+            tx = activate.Transaction(stage, {"role": "bridge", "sha256": {"ultra-relay": "", "ultra-bot": ""}})
+            tx.state = {"phase": "inhibiting"}
+            real_link = os.link
+            calls = []
+
+            def interrupted_link(*args, **kwargs):
+                calls.append(args)
+                if len(calls) == 2:
+                    raise OSError("simulated interruption")
+                return real_link(*args, **kwargs)
+
+            with (patch.object(activate, "START_INHIBIT_DIR", control),
+                  patch.object(tx, "validate_inhibit_layout"),
+                  patch.object(tx, "properties", side_effect=lambda unit, _: {
+                      "Id": unit, "Names": unit, "LoadState": "loaded",
+                      "FragmentPath": "/etc/systemd/system/" + unit, "NeedDaemonReload": "no"}),
+                  patch.object(activate.os, "link", side_effect=interrupted_link)):
+                with self.assertRaisesRegex(OSError, "simulated interruption"):
+                    tx.inhibit_start()
+                persisted = json.loads((stage / "state.json").read_text())
+                self.assertEqual("inhibiting", persisted["phase"])
+                self.assertEqual(tx.state["start_inhibit_token"], persisted["start_inhibit_token"])
+                self.assertTrue((control / tx.units[0]).exists())
+                self.assertFalse((control / tx.units[1]).exists())
+                with self.assertRaisesRegex(activate.UpdateError, "existing start inhibit receipt"):
+                    tx.inhibit_start()
 
 
 if __name__ == "__main__":

@@ -21,6 +21,10 @@
       - ultra_spec.splithttp_tls.server_name == ultra_tunnel_domain
       - ultra_tunnel_email | length > 0
       - not (ultra_preserve_runtime | default(false) | bool)
+- name: Reject unaccepted certificate recovery before changing TLS resources
+  ultra_tunnel_tls_fence:
+    action: bootstrap-preflight
+    domain: "{{ ultra_tunnel_domain }}"
 - name: Install HTTP-01 certificate dependencies
   ansible.builtin.apt:
     name: [nginx, certbot, openssl, ca-certificates]

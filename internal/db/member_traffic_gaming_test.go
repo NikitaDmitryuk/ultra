@@ -33,14 +33,18 @@ func TestMemberTrafficSeparatesExitHistoryAndQuotas(t *testing.T) {
 		VALUES($1,'Same City','198.51.100.1',443,$3,true),
 			($2,'Same City','198.51.100.2',443,$4,false)`, live, inactive, uuid.NewString(), uuid.NewString())
 	exec(`INSERT INTO exit_traffic_budgets(exit_id,monthly_bytes,source) VALUES($1,10000,'manual'),($2,40000,'vultr')`, live, inactive)
-	exec(`INSERT INTO quota_exit_membership(exit_id,scope) VALUES($1,'vultr'),($2,'manual'),('unidentified','manual')`, deleted, exits.GamingOutboundTag(live))
+	exec(
+		`INSERT INTO quota_exit_membership(exit_id,scope) VALUES($1,'vultr'),($2,'manual'),('unidentified','manual')`,
+		deleted,
+		exits.GamingOutboundTag(live),
+	)
 	exec(`INSERT INTO cloud_offers(id,actor,expires_at,body) VALUES($1,1,now(),'{}')`, operation)
 	exec(`INSERT INTO cloud_operations(id,state,body,occupies_slot) VALUES($1,'deleted',
 		jsonb_build_object('exit_id',$2::text,'offer',jsonb_build_object('region',jsonb_build_object('city','Same City'))),false)`,
 		operation, deleted)
 
 	now := time.Now().UTC()
-	if err := NewTrafficRepo(d).RecordSamples(ctx, []TrafficSample{
+	if err := recordTrafficFixtures(ctx, d, []trafficFixtureSample{
 		{UserUUID: member.UUID, CollectedAt: now, UplinkBytes: 11, ExitTag: exits.OutboundTag(live)},
 		{UserUUID: member.UUID, CollectedAt: now, DownlinkBytes: 17, ExitTag: exits.GamingOutboundTag(live)},
 		{UserUUID: member.UUID, CollectedAt: now, UplinkBytes: 7, ExitTag: exits.OutboundTag(inactive)},
@@ -62,7 +66,9 @@ func TestMemberTrafficSeparatesExitHistoryAndQuotas(t *testing.T) {
 	if len(byTag) != 5 || result.Uplink != 21 || result.Downlink != 26 {
 		t.Fatalf("unexpected traffic summary: %+v", result)
 	}
-	if r := byTag[exits.OutboundTag(live)]; r.Kind != "exit" || r.Monthly != 10000 || r.Uplink != 11 || r.Downlink != 17 || r.Enabled == nil || !*r.Enabled {
+	if r := byTag[exits.OutboundTag(live)]; r.Kind != "exit" || r.Monthly != 10000 || r.Uplink != 11 || r.Downlink != 17 ||
+		r.Enabled == nil ||
+		!*r.Enabled {
 		t.Fatalf("active exit: %+v", r)
 	}
 	if r := byTag[exits.OutboundTag(inactive)]; r.Kind != "exit" || r.Monthly != 0 || r.Uplink != 7 || r.Enabled == nil || *r.Enabled {

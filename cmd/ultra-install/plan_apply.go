@@ -70,7 +70,7 @@ func applyPlanN(p *installplan.InstallPlan, format string) {
 	exitOnErr("bootstrap operation lease", err)
 	defer release()
 	python := "/usr/bin/python3"
-	if resumed, err := resumeBootstrapFinalization(ctx, p, directory, planRoot, python, executable); resumed || err != nil {
+	if resumed, err := resumePlanBootstrapFinalization(ctx, p, directory, planRoot, python, executable); resumed || err != nil {
 		exitOnErr("bootstrap finalization", err)
 		emitInstallEvent(format, installplan.EventStep, "", "install finished", "")
 		return
@@ -91,6 +91,17 @@ func applyPlanN(p *installplan.InstallPlan, format string) {
 		var existing config.Spec
 		exitOnErr("bootstrap existing publication", json.Unmarshal(existingJSON, &existing))
 		exitOnErr("bootstrap existing publication", checkPublishedIngressPlan(p, &existing))
+	}
+	if p.FullAutomation() {
+		stage, err := os.MkdirTemp(directory, "legacy-controller-preflight-")
+		exitOnErr("legacy controller preflight workspace", err)
+		exitOnErr("legacy controller preflight workspace", os.Remove(stage))
+		receipt, err := deployansible.RunLocal(ctx, "preflight-legacy-controller", inventory,
+			map[string]any{"ultra_lock_directory": lockDirectory}, stage, python, executable)
+		exitOnErr("legacy controller preflight", err)
+		if receipt.Result.Values["verified"] != true {
+			exitOnErr("legacy controller preflight", fmt.Errorf("legacy_controller_preflight_receipt_invalid"))
+		}
 	}
 	inventory, inspection, err = prepareReservedBootstrap(
 		ctx,
@@ -122,6 +133,17 @@ func applyPlanN(p *installplan.InstallPlan, format string) {
 		),
 	)
 	emitInstallEvent(format, installplan.EventStep, "", "install finished", "")
+}
+
+func resumePlanBootstrapFinalization(
+	ctx context.Context,
+	p *installplan.InstallPlan,
+	directory, planRoot, python, executable string,
+) (bool, error) {
+	if _, err := bootstrapUsesComponents(directory); err != nil {
+		return false, err
+	}
+	return resumeBootstrapFinalization(ctx, p, directory, planRoot, python, executable)
 }
 
 func applyRemotePlan(p *installplan.InstallPlan, releaseDir string, format string) {

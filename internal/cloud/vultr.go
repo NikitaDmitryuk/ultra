@@ -335,7 +335,11 @@ type vultrGamingFirewallRule struct {
 	Source   string `json:"source,omitempty"`
 }
 
-func (v *Vultr) gamingFirewallRules(ctx context.Context, firewallID, bridgeIP string, tunnelPort int) (vultrGamingFirewallRule, []vultrGamingFirewallRule, error) {
+func (v *Vultr) gamingFirewallRules(
+	ctx context.Context,
+	firewallID, bridgeIP string,
+	tunnelPort int,
+) (vultrGamingFirewallRule, []vultrGamingFirewallRule, error) {
 	ip := net.ParseIP(bridgeIP)
 	if firewallID == "" || ip == nil || ip.To4() == nil || tunnelPort < 1 || tunnelPort > 65535 {
 		return vultrGamingFirewallRule{}, nil, ErrConflict

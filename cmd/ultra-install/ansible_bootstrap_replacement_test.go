@@ -14,7 +14,7 @@ import (
 )
 
 func TestPreservedBootstrapCompletesWithoutAuxiliaryAutomation(t *testing.T) {
-	for _, mode := range []string{"monolithic", "components", "without-optional-services", "regular"} {
+	for _, mode := range []string{"components", "without-optional-services", "regular"} {
 		t.Run(mode, func(t *testing.T) {
 			python, err := exec.LookPath("python3")
 			if err != nil {
@@ -70,10 +70,7 @@ func TestPreservedBootstrapCompletesWithoutAuxiliaryAutomation(t *testing.T) {
 				}
 			}
 			write("inventory.frozen.json", inventory)
-			engine := ""
-			if mode == "components" {
-				engine = "components-v1"
-			}
+			engine := "components-v1"
 			write("execution-mode.json", frozenExecution{Schema: 1, BootstrapEngine: engine})
 			if err = freezeOperatorPlan(directory, p, releaseDir); err != nil {
 				t.Fatal(err)
@@ -166,10 +163,7 @@ f=job/'result.json';f.write_text(json.dumps(r));f.chmod(0o600)
 			if err != nil {
 				t.Fatal(err)
 			}
-			stages := []string{"apply"}
-			if mode == "components" {
-				stages = []string{"bootstrap-postgres", "bootstrap-exit_0", "bootstrap-bridge"}
-			}
+			stages := []string{"bootstrap-postgres", "bootstrap-exit_0", "bootstrap-bridge"}
 			if optional {
 				stages = append(stages, "ingress-prepare", "ingress-activate", "bot")
 			}

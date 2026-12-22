@@ -41,6 +41,83 @@ type quotaDispatchHandler struct {
 	writeErr error
 }
 
+type dispatchFuncHandler struct {
+	outbound.Handler
+	tag      string
+	dispatch func(context.Context, *transport.Link)
+}
+
+func (h dispatchFuncHandler) Tag() string { return h.tag }
+func (h dispatchFuncHandler) Dispatch(ctx context.Context, link *transport.Link) {
+	h.dispatch(ctx, link)
+}
+
+func TestNestedMeasuredDispatchKeepsSingleGate(t *testing.T) {
+	const user = "2784871e-d8a9-4e1f-b831-3d86aa8653ee"
+	meter := &routeMeter{}
+	leaf := &quotaDispatchHandler{tag: "inner"}
+	inner := &measuredOutbound{Handler: leaf, meter: meter}
+	outer := &measuredOutbound{
+		meter: meter,
+		Handler: dispatchFuncHandler{tag: "outer", dispatch: func(ctx context.Context, link *transport.Link) {
+			in := session.InboundFromContext(ctx)
+			if in == nil || in.Conn != nil || in.CanSpliceCopy != 3 {
+				t.Fatal("outer gate did not disable splice")
+			}
+			inner.Dispatch(ctx, link)
+		}},
+	}
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{User: &protocol.MemoryUser{Email: user}, CanSpliceCopy: 1})
+	w := &quotaWriter{}
+	outer.Dispatch(ctx, &transport.Link{Reader: quotaReader{[]byte("abc")}, Writer: w})
+	got := meter.drain()
+	if got[user]["outer"] != [2]int64{3, 3} || len(got[user]) != 1 || w.received != 3 {
+		t.Fatalf("nested accounting = %v, received %d", got, w.received)
+	}
+}
+
+func TestSystemInboundPassesWithoutUserAccounting(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		inbound *session.Inbound
+	}{
+		{"no inbound", nil},
+		{"no user", &session.Inbound{CanSpliceCopy: 1}},
+		{"tunnel label", &session.Inbound{User: &protocol.MemoryUser{Email: "tunnel"}, CanSpliceCopy: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meter := &routeMeter{store: &runtimestate.Store{}}
+			leaf := &quotaDispatchHandler{tag: "direct"}
+			h := &measuredOutbound{Handler: leaf, meter: meter}
+			ctx := context.Background()
+			if tc.inbound != nil {
+				ctx = session.ContextWithInbound(ctx, tc.inbound)
+			}
+			w := &quotaWriter{}
+			h.Dispatch(ctx, &transport.Link{Reader: quotaReader{[]byte("abc")}, Writer: w})
+			if w.received != 3 || len(meter.drain()) != 0 {
+				t.Fatalf("system traffic: received %d", w.received)
+			}
+		})
+	}
+}
+
+func TestUnknownUUIDIsRejectedBeforeDispatch(t *testing.T) {
+	called := false
+	h := &measuredOutbound{
+		meter:   &routeMeter{store: &runtimestate.Store{}},
+		Handler: dispatchFuncHandler{tag: "direct", dispatch: func(context.Context, *transport.Link) { called = true }},
+	}
+	ctx := session.ContextWithInbound(
+		context.Background(),
+		&session.Inbound{User: &protocol.MemoryUser{Email: "2784871e-d8a9-4e1f-b831-3d86aa8653ee"}},
+	)
+	h.Dispatch(ctx, &transport.Link{Reader: quotaReader{[]byte("abc")}, Writer: &quotaWriter{}})
+	if called {
+		t.Fatal("unknown UUID reached outbound")
+	}
+}
+
 func (h *quotaDispatchHandler) Tag() string  { return h.tag }
 func (h *quotaDispatchHandler) Close() error { return nil }
 func (h *quotaDispatchHandler) Dispatch(_ context.Context, link *transport.Link) {

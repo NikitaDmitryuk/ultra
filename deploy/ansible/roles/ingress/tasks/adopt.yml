@@ -20,7 +20,9 @@
           - path: /etc/letsencrypt/renewal-hooks/deploy/ultra-ansible
             content: "{{ lookup('template', 'renewal-hook.j2') }}"
           - path: /etc/letsencrypt/renewal-hooks/deploy/ultra-vpn
-            content: "{{ lookup('template', 'legacy-renewal-hook.j2') }}"
+            content: "{{ lookup('template', 'legacy-renewal-hook.j2', template_vars={'ingress_legacy_experimental_renewal': true}) }}"
+          - path: /etc/letsencrypt/renewal-hooks/deploy/ultra-vpn
+            content: "{{ lookup('template', 'legacy-renewal-hook.j2', template_vars={'ingress_legacy_experimental_renewal': false}) }}"
   no_log: true
 - name: Add the frozen bot-domain hook with its preserved cutover dependencies
   vars:
@@ -34,7 +36,8 @@
       {{ [ingress_adopt_files[0], {'alternatives': ingress_adopt_files[1].alternatives + [{
          'path': '/etc/letsencrypt/renewal-hooks/deploy/ultra-vpn',
          'content': lookup('template', 'legacy-renewal-hook.j2',
-            template_vars={'ultra_ingress': ultra_ingress | combine({'domain': ultra_bot_domain})}),
+             template_vars={'ultra_ingress': ultra_ingress | combine({'domain': ultra_bot_domain}),
+                            'ingress_legacy_experimental_renewal': ingress_adopt_experimental_renewal}),
          'requires': [
             {'path': '/etc/nginx/conf.d/ultra-vpn-legacy.conf',
              'content': lookup('template', 'primary.conf.j2',
@@ -42,7 +45,10 @@
                                'ingress_public_port': 443})},
             {'path': '/etc/letsencrypt/renewal-hooks/deploy/ultra-domain-alias',
              'content': ingress_adopt_alias_hook}],
-         'lineage': '/etc/letsencrypt/live/' + ultra_bot_domain}]}] }}
+          'lineage': '/etc/letsencrypt/live/' + ultra_bot_domain}]}] }}
+  loop: [true, false]
+  loop_control:
+    loop_var: ingress_adopt_experimental_renewal
   no_log: true
   when:
     - ultra_bot_domain | length > 0

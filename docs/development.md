@@ -4,18 +4,61 @@
 Версия Go задаётся [go.mod](../go.mod), команды и версии проверяющих инструментов —
 в [Makefile](../Makefile), обязательные проверки — в [CI](../.github/workflows/ci.yml).
 
+## Spec Kit и ветки
+
+Git extension оставлен доступным, но его hook `before_specify` отключён в
+`.specify/extensions.yml`: несколько feature могут разрабатываться в одной ветке.
+Выбирай feature через `SPECIFY_FEATURE_DIRECTORY` или локальный указатель
+`.specify/feature.json`; последний не переносится между клонами. Явная команда
+`speckit-git-validate` по-прежнему проверяет имя Git-ветки и может отклонить
+обычную ветку, хотя Spec Kit правильно разрешает каталог feature. Автокоммиты
+отключены в `.specify/extensions/git/git-config.yml`.
+
+Specify CLI 1.5.1 при повторной регистрации extension может снова включить hook:
+после обновления или переустановки проверь `hooks.before_specify` и при необходимости
+верни `enabled: false`. Для других клонов включи в Git `.specify/extensions.yml`
+и `.specify/extensions/git/git-config.yml`; после установки Git extension в новом
+клоне проверь настройку hook повторно. Реестр `.specify/extensions/.registry`,
+кэш и локальный `feature.json` в Git не добавляй.
+
 ## Выбор проверок
+
+На bridge unit relay задаёт `CPUWeight=200`, а bot, DB tunnel и собственный
+standby unit не задают вес (обычно systemd использует 100). Это относительный
+приоритет при конкуренции за CPU, а не резервирование или ограничение; снижать
+вес tunnel/standby опасно для работоспособности relay. Exit и primary не меняются.
+На cgroup v2 веса сравниваются только у соседних cgroup: штатные unit без
+`Slice=` обычно находятся в `system.slice`, но локальные drop-in, другие slices,
+ограничения предков и доступность CPU controller могут изменить результат.
+Пакетный `postgresql.service` не является standby: standby запускается отдельным
+`ultra-postgres-replica.service`. Проверяйте на конкретном хосте `systemctl show`
+для четырёх unit (свойства `ControlGroup`, `Slice`, `CPUWeight`) и наличие CPU
+controller в cgroup v2; при разных родителях соотношение 200:100 не применимо.
+Для изменения или отключения политики оператор может использовать стандартный
+systemd drop-in только для `ultra-relay.service` на bridge с `CPUWeight=100`
+или другим значением 1–10000, затем выполнить daemon-reload и проверить фактические
+свойства. Drop-in имеет приоритет над unit и сохраняется при его обновлении;
+он не переносится автоматически на другой bridge. Это не меняет `install.config`.
+Локальная регрессия — `python3 scripts/test-bridge-cpu-weight.py`; она запускает
+Ansible локально на временных фиктивных файлах и проверяет рендеринг и guards
+обновления/adoption, но не доказывает фактическую иерархию или выигрыш на VPS.
+
+Новый legacy adoption checkpoint требует совпадения установленного relay с прежним
+release manifest; аварийный бинарник после старого rollback не служит заменой
+этому подтверждению. Повтор той же попытки проверяется отдельно по её checkpoint.
+Контракт закреплён в `scripts/test-ansible-adoption.py` и `ultra_adoption_guard.py`.
 
 | Изменение | Проверка |
 | --- | --- |
 | Перед каждым коммитом | `make format`, затем `make lint`; проверь итоговый diff после автоформатирования |
 | Только инструкции или документация | `make harness-check`; содержательная сверка с источниками |
-| Состав релиза, manifest или публикация GitHub Release | `python3 scripts/test-release-assets.py`, затем `python3 scripts/test-release-assets.py --dist dist`: реальный комплект должен совпадать с manifest, SHA-256, архитектурами ELF, исходными архивами и закреплёнными offline wheels |
+| Состав релиза, manifest или публикация GitHub Release | `python3 scripts/test-release-assets.py` и `python3 scripts/test-release-ansible-publication.py`, затем `python3 scripts/test-release-assets.py --dist dist`: реальный комплект должен совпадать с manifest, SHA-256, архитектурами ELF, исходными архивами и закреплёнными offline wheels |
 | Проверяющий инструмент harness | `go test ./tools/harnesscheck`; `make harness-check`; `go vet ./tools/harnesscheck` |
 | Go-код | Тесты затронутых пакетов, затем `make test`, `make vet`, `make lint` |
 | Конфигурация Xray, маршрутизация, failover | Тесты `./internal/config ./internal/exits ./internal/proxy`; сборка relay |
 | Блокировка продления managed tunnel TLS и приватный checkpoint | `python3 scripts/test-managed-tls-fence.py`; тот же набор включён в `go test ./cmd/ultra-install` и использует только синтетические hosts и локальный тестовый CA |
 | Операторские входы, UID ownership и SSH policy | `python3 scripts/test-manual-deploy.py`; `python3 scripts/test-operator-inputs.py`; `python3 deploy/recovery/test_ssh_policy.py`; проверки используют локальные fixtures и не подключаются к production |
+| Checkpoint, переключение и откат manual-update | `python3 -m unittest discover -s deploy/manual-update`; `env -u DATABASE_URL go test ./cmd/ultra-relay ./cmd/ultra-install -run 'TestBridgeFinalCheckpointEvidence\|TestManualUpdate'`; отдельно нужна systemd-репетиция для конкретной пары версий |
 | SQL, репозитории, миграции | Генерация SQLC при изменении схемы/запросов; `go test ./internal/db` с отдельной тестовой БД |
 | Восстановление DB tunnel identity | `env -u DATABASE_URL go test ./internal/installplan ./cmd/ultra-install -run 'DatabaseTunnel|TunnelReuse'`; `python3 scripts/test-db-tunnel-reuse.py`; operation mapping, Ansible syntax check `bootstrap.yml` и `bootstrap-postgres.yml`; `make harness-check` |
 | Встроенные web-ресурсы или установочные скрипты | Тесты затронутого Go-пакета, пересборка соответствующего бинарника; для UI — `make test-ui` (Node.js 22+) и проверка затронутого сценария в браузере |
@@ -37,6 +80,48 @@ linux/amd64 relay примерно на 18 MiB в текущей сборке; r
 проверяет полный артефакт перед публикацией. Для проверки конкретного ELF
 используй `nm -n FILE` и `readelf -S FILE | rg '\.debug_info|\.debug_line'`;
 для анализа сохранённого профиля — `go tool pprof FILE cpu.prof`.
+
+Runtime и генератор release manifest используют общий встроенный каталог миграций
+`internal/db/migrations`: версии должны быть непрерывными начиная с 001, а SQL —
+непустым. `make release-dist` собирает бинарники и manifest в изолированном checkout
+конкретного HEAD, игнорируя изменения рабочего дерева; сам запускаемый
+`scripts/build-release.py` должен совпадать с версией в этом commit, иначе сборка
+отклоняется до запуска сборочных команд; сама сборка выполняется кодом из
+изолированного checkout. Отдельный вызов генератора
+manifest для готовых файлов не устанавливает происхождение бинарников. Отдельный
+генератор берёт commit из checkout своего скрипта, независимо от текущего каталога;
+путь к артефактам при этом остаётся относительно текущего каталога. Обычные
+`make build*` допускают незакоммиченные изменения только для проб. Хэши и commit
+в manifest не являются независимым доказательством происхождения: доверие к
+результату зависит от сборочного окружения и процесса. Регрессии:
+`env -u DATABASE_URL go test ./internal/db/migrations` и `python3 scripts/test-release-assets.py`.
+`make release-dist`, `make ansible-dist` и `make clean` сериализуют изменения
+`dist` через `.release-publish.lock` в корне checkout; прямой генератор manifest
+использует тот же lock и перед заменой удаляет старый manifest и подписи;
+при ошибке замены manifest отсутствует. Не удаляй этот lock.
+`make clean` требует запуска из каталога Makefile и удаляет только известные файлы сборки и release, сохраняя прочее
+содержимое `dist`, в том числе операторское состояние и кандидаты обновления;
+переопределения `BINARY`, `INSTALL_BINARY` и `BOT_BINARY` не меняют список
+очистки, поэтому нестандартные имена сборок нужно удалять отдельно.
+Устаревшие staging-каталоги удаляет следующая публикация.
+Перед заменой файлов весь новый набор записывается во временный каталог внутри
+`dist`; ошибка на этом этапе сохраняет прежний комплект. Перед заменой файлов
+удаляются прежние manifest, checksums и подписи; manifest публикуется последним.
+`make ansible-dist` не создаёт полный release: он откажется менять `dist`, если там
+есть metadata или другие файлы полного релиза, включая остатки неполного набора.
+Для отдельной Ansible-сборки используй другой checkout либо явно удали прежний набор.
+При прерывании замены набор может остаться неполным; повтори `make release-dist`,
+не подписывай и не используй частичный набор. Следующая публикация удаляет
+оставшиеся `.release-stage-*`. Это не атомарная замена всего комплекта и не
+гарантия восстановления при сбое файловой системы. Читатель без lock обязан
+проверять manifest и hashes. CI копирует и проверяет набор под lock, затем
+подписывает и публикует отдельный снимок, а не общий `dist`. CI принимает только
+тег `vN.N.N` и проверяет точное совпадение версии manifest с тегом: установщик
+отклоняет несовпадающие или нестабильные версии. Другие читатели
+должны сами обеспечить согласованный снимок. Готовые runtime-архивы из `dist` не
+переиспользуются: их lock самозаявлен. Новая загрузка wheels закрепляет версии,
+но пока не проверяется по независимым digest; доверенный wheel lock и его
+обновление остаются открытой задачей T002, а не гарантией происхождения.
 
 ### Профилирование bridge
 
@@ -103,6 +188,19 @@ Ansible-валидации и SSH-интеграции, Nginx, Mini App/release-
 отдельно со своим PostgreSQL 16, чтобы не ждать завершения обычных тестов. Локальную проверку без БД
 можно выполнить как `env -u DATABASE_URL make test`, чтобы не использовать случайно
 унаследованный DSN. Пропущенную DB-интеграцию явно указывай в результате.
+
+Перед подписью и публикацией Release `scripts/check-release-ci.py` ожидает успех
+последнего по номеру и попытке видимого запуска `ci.yml` для точного commit,
+`event=push` и `head_branch=main` или `develop`. Текущий `ci.yml` настроен на
+push только этих веток; `head_branch` в API сам по себе не доказывает тип ref,
+поэтому гарантия зависит также от конфигурации workflow, породившей запуск.
+Отсутствие подходящего запуска или незавершённый запуск ограничено таймаутом;
+три последовательные ошибки API завершают проверку без публикации. Вывод содержит
+ID и попытку конкретного завершённого успешного запуска. Это снимок наблюдаемого
+API, не атомарный барьер: новый запуск может ещё не зарегистрироваться, а rerun
+или другой запуск может появиться после проверки или во время пагинации. Release
+не доказывает отсутствие таких запусков; если нужна связь с конкретным событием
+push, требуется отдельный механизм передачи и проверки его идентичности.
 
 `make test` и `make test-race` выделяют каждому пакету 20 минут: installer содержит
 последовательную матрицу сбоев и повторов с записью immutable bundle и `fsync`.
@@ -209,18 +307,21 @@ GORM и его адаптер удалены: репозитории испол�
 поля табличного alias `jsonb_to_recordset` корректно. Проверяй сгенерированный SQL
 и реальные DB-тесты, включая число запросов и rollback.
 
-Новая миграция требует трёх согласованных изменений: нового нумерованного SQL-файла,
-директивы `go:embed` и записи в списке миграций в
-[migrate.go](../internal/db/migrate.go). Одного файла недостаточно.
+Новая миграция — один новый нумерованный SQL-файл в `internal/db/migrations`
+(шаблон `NNN_name.sql`, версии без пропусков). Каталог собирается автоматически
+[catalog.go](../internal/db/migrations/catalog.go): он встраивает `*.sql` через
+`go:embed`, валидирует имена и непрерывность версий. Отдельная директива или
+запись в списке [migrate.go](../internal/db/migrate.go) не нужны — он только
+выполняет `migrations.Catalog()`. Файл с неверным именем, пустой файл или
+пропущенная версия ломают загрузку миграций.
 Уже применённую миграцию не переписывай для изменения поведения существующих установок:
 используй следующую версию и проверь новый путь на тестовой БД.
 
 ## Встроенные ресурсы
 
-Mini App встраивается из `internal/bot/embed/miniapp`, Admin UI — из
-`internal/adminapi/static`. После правки нужен новый бинарник; изменение файлов рядом
-с запущенным бинарником не обновляет embedded-ресурс. Источники:
-[Mini App embed](../internal/bot/miniapp_api.go), [Admin UI embed](../internal/adminapi/static.go).
+Mini App встраивается из `internal/bot/embed/miniapp`. После правки нужен новый
+бинарник; изменение файлов рядом с запущенным бинарником не обновляет embedded-ресурс.
+Источник: [Mini App embed](../internal/bot/miniapp_api.go).
 
 Для проверки кабинетов без Telegram и БД запусти `python3 scripts/preview-bot.py`:
 `/preview/admin.html` и `/preview/member.html` используют те же JS/CSS, что и рабочие
@@ -424,6 +525,8 @@ fallback пользовательских запросов на системны
 `TestExperimentalGatewayTLSAuthAccountingAndRestart` передаёт TCP и UDP/XUDP через отдельный XHTTP/TLS процесс в закрытый VLESS-вход: подтверждает однократный учёт, блокировку отключённого UUID и отсутствие reload основного процесса при перезапуске эксперимента. Проверки локальные и не доказывают устойчивость в сети оператора.
 
 `scripts/test-bridge-subscription.py` проверяет шаблоны роли Nginx, а `scripts/test-ansible-ingress.py` и `scripts/test-ansible-owned-file.py` — переходы публикации, идемпотентность и отказ от перезаписи чужих файлов без SSH. Проверки модулей запускаются Python из закреплённого окружения Ansible. `make test-ui` проверяет состояния основного/экспериментального входа. Новые поля входа сохраняются при `ReuseSpec`; тест защищает их от потери при повторной установке.
+
+Перед первоначальным выпуском сертификата роль ingress проверяет конфигурацию ACME и безусловно перезагружает Nginx. Временный `ultra-acme.conf` создаётся только после durable receipt `/var/lib/ultra-ingress/acme.json`, фиксирующего исходное отсутствие файла и хеш, режим и владельца кандидата. Повторный запуск восстанавливает исходное состояние до проверки наличия сертификатов; receipt удаляется только после `nginx -t` и reload работающего Nginx. Если временный файл уже существует без этого receipt (включая старую запись `managed.json`) либо отличается от записанного кандидата, роль останавливается без удаления файла: исходное состояние нельзя доказать, требуется явная проверка оператором. Общий `managed.json` и другие файлы Nginx не изменяются при ACME recovery. Порядок и replay закреплены в `scripts/test-ansible-ingress.py` и `scripts/test-ansible-owned-file.py`.
 
 ## Проверка автономного relay
 

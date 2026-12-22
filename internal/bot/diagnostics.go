@@ -186,7 +186,11 @@ func (b *Bot) sendDiagnostic(w http.ResponseWriter, r *http.Request) {
 	}
 	tail := &diagnosticMultipartTail{Reader: bytes.NewReader(framing.Bytes())}
 	body := &diagnosticMultipartBody{
-		Reader: io.MultiReader(bytes.NewReader(prefix), &diagnosticArtifactReader{limited: io.LimitedReader{R: artifactBody, N: resp.ContentLength}}, tail),
+		Reader: io.MultiReader(
+			bytes.NewReader(prefix),
+			&diagnosticArtifactReader{limited: io.LimitedReader{R: artifactBody, N: resp.ContentLength}},
+			tail,
+		),
 		Closer: artifactBody,
 	}
 	req, err = http.NewRequestWithContext(r.Context(), http.MethodPost, "https://api.telegram.org/bot"+b.botToken+"/sendDocument", body)
@@ -209,7 +213,9 @@ func (b *Bot) sendDiagnostic(w http.ResponseWriter, r *http.Request) {
 		OK bool `json:"ok"`
 	}
 	data, err := io.ReadAll(io.LimitReader(telegramResp.Body, (1<<20)+1))
-	if err != nil || !tail.complete.Load() || len(data) > 1<<20 || telegramResp.StatusCode != http.StatusOK || json.Unmarshal(data, &result) != nil || !result.OK {
+	if err != nil || !tail.complete.Load() || len(data) > 1<<20 || telegramResp.StatusCode != http.StatusOK ||
+		json.Unmarshal(data, &result) != nil ||
+		!result.OK {
 		miniAppDiagnosticError(w, http.StatusBadGateway, "delivery_failed")
 		return
 	}

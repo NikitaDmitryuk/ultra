@@ -84,7 +84,7 @@ func runIngressCommand(args []string) {
 	defer operatorRelease()
 	directory, err := beginBootstrapAttempt(planRoot)
 	exitOnErr("ingress attempt", err)
-	lockDirectory, err := freezeBootstrapExecution(p, directory, stateRoot)
+	lockDirectory, err := freezeLifecycleExecution(p, directory, stateRoot)
 	exitOnErr("ingress execution mode", err)
 	ctx, release, err := withFrozenLifecycleLock(ctx, p, lockDirectory, directory)
 	exitOnErr("ingress operation lease", err)

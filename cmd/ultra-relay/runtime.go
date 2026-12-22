@@ -238,6 +238,16 @@ func (r *bridgeRuntime) apply(reason string, force bool) error {
 	defer r.applyMu.Unlock()
 	return r.applyLocked(reason, force)
 }
+func (r *bridgeRuntime) reloadSplitRouting(ctx context.Context) {
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+	// A received signal can have been waiting behind another apply at shutdown.
+	if ctx.Err() != nil {
+		return
+	}
+	r.log.Info("received SIGUSR1, reloading xray config")
+	_ = r.applyLocked("geo assets reload", true)
+}
 func (r *bridgeRuntime) applyLocked(reason string, force bool) (err error) {
 	r.mu.RLock()
 	users := append([]auth.User(nil), r.users...)
@@ -372,15 +382,6 @@ func (r *bridgeRuntime) refresh(ctx context.Context, database *db.DB, users *aut
 		return err
 	}
 	quotas := db.NewQuotaRepo(database)
-	stage = "traffic_pending_batches"
-	pendingBatches, err := r.state.PendingBatches(0)
-	if err != nil {
-		return err
-	}
-	stage = "quota_preflight"
-	if err = quotas.PreflightBatches(c, pendingBatches); err != nil {
-		return err
-	}
 	stage = "traffic_replay"
 	if err := r.collector.Replay(c); err != nil {
 		return err
@@ -458,7 +459,7 @@ func (r *bridgeRuntime) refresh(ctx context.Context, database *db.DB, users *aut
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	err = r.commitCandidate(payload, now, data)
+	err = r.commitCandidateContext(ctx, payload, now, data)
 
 	if err != nil {
 		r.setError("runtime_apply_failed")
@@ -489,8 +490,15 @@ func (r *bridgeRuntime) refresh(ctx context.Context, database *db.DB, users *aut
 // the previous authorization and never extends its lease. A persistence failure
 // restores the previous configuration without extending its authorization.
 func (r *bridgeRuntime) commitCandidate(payload runtimeSnapshotV1, now time.Time, data []byte) (err error) {
+	return r.commitCandidateContext(context.Background(), payload, now, data)
+}
+
+func (r *bridgeRuntime) commitCandidateContext(ctx context.Context, payload runtimeSnapshotV1, now time.Time, data []byte) (err error) {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.mu.RLock()
 	oldUsers, oldNodes, oldLimits, oldConfirmed, oldRevision := r.users, r.nodes, r.limits, r.confirmed, r.revision
 	r.mu.RUnlock()
@@ -589,13 +597,25 @@ func (r *bridgeRuntime) commitCandidate(payload runtimeSnapshotV1, now time.Time
 // The listener is present while the control database is unavailable. It exposes
 // no credentials and rejects mutations until the full authenticated API is ready.
 type runtimeHTTP struct {
-	mu      sync.RWMutex
-	next    http.Handler
-	token   [32]byte
-	runtime *bridgeRuntime
+	mu        sync.RWMutex
+	next      http.Handler
+	token     [32]byte
+	runtime   *bridgeRuntime
+	lifecycle sync.Mutex
+	stopping  bool
+	active    sync.WaitGroup
 }
 
 func (h *runtimeHTTP) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	h.lifecycle.Lock()
+	if h.stopping {
+		h.lifecycle.Unlock()
+		http.Error(w, "shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	h.active.Add(1)
+	h.lifecycle.Unlock()
+	defer h.active.Done()
 	h.mu.RLock()
 	next := h.next
 	h.mu.RUnlock()
@@ -636,9 +656,17 @@ func (h *runtimeHTTP) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 func (h *runtimeHTTP) install(next http.Handler) { h.mu.Lock(); h.next = next; h.mu.Unlock() }
 
+func (h *runtimeHTTP) stop() {
+	h.lifecycle.Lock()
+	h.stopping = true
+	h.lifecycle.Unlock()
+	h.active.Wait()
+}
+
 type bridgeOptions struct {
 	CacheOnly     bool
 	probeInterval time.Duration // Private test hook; CLI keeps the production interval.
+	checkpointed  *bool         // Positive shutdown evidence, set only after closing durable state.
 }
 
 type bridgeHostRunner interface {
@@ -730,10 +758,14 @@ func runBridge(
 		log.Error("private runtime state unavailable; VPN closed", "code", "state_unavailable")
 		return runClosedDiagnostics(ctx, spec.AdminListen, token, runner, opts.CacheOnly)
 	}
+	checkpointed := false
 	defer func() {
 		if err := state.Close(); err != nil {
 			log.Error("runtime state close failed; buffered traffic may be lost", "code", "state_close_failed")
 			returnErr = errors.Join(returnErr, errors.New("runtime state close failed"))
+		}
+		if opts.checkpointed != nil {
+			*opts.checkpointed = checkpointed && returnErr == nil
 		}
 	}()
 	r := &bridgeRuntime{
@@ -768,6 +800,8 @@ func runBridge(
 			if err := r.collector.Close(); err != nil {
 				log.Error("final stats checkpoint failed; buffered traffic may be lost", "code", "stats_checkpoint_failed")
 				returnErr = errors.Join(returnErr, errors.New("final stats checkpoint failed"))
+			} else {
+				checkpointed = true
 			}
 		}
 	}()
@@ -826,7 +860,7 @@ func runBridge(
 			r.lastError = "snapshot_unusable"
 		}
 	}
-	r.collector = stats.NewDurable(runner, nil, r, state, log)
+	r.collector = stats.NewDurable(runner, nil, state, log)
 	r.collector.Start()
 	handler := &runtimeHTTP{token: sha256.Sum256([]byte(token)), runtime: r}
 	if token != "" {
@@ -844,7 +878,11 @@ func runBridge(
 			ReadTimeout:       30 * time.Second,
 			WriteTimeout:      30 * time.Second,
 		}
-		defer func() { _ = server.Close() }()
+		defer func() {
+			cancel()
+			_ = server.Close()
+			handler.stop()
+		}()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -997,6 +1035,7 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 		return
 	}
 	defer database.Close()
+	defer handler.stop()
 	keys, keyErr := subscriptionkey.Load(os.Getenv("ULTRA_SUBSCRIPTION_ENCRYPTION_KEY_FILE"))
 	if keyErr != nil {
 		r.log.Warn("subscription recovery and issuance unavailable: encryption key not configured")
@@ -1091,7 +1130,7 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 		handler.install(srv.Handler())
 	}
 	if r.spec.SplitRoutingEnabled() {
-		registerSplitRoutingUSR1(r.log, func([]auth.User) { _ = r.apply("geo assets reload", true) }, users)
+		registerSplitRoutingUSR1(ctx, wg, func() { r.reloadSplitRouting(ctx) })
 	}
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()

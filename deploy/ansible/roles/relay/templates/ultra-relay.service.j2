@@ -5,6 +5,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+{% if ultra_spec.role == 'bridge' %}
+CPUWeight=200
+{% endif %}
 User=ultra-relay
 Group=ultra-relay
 EnvironmentFile=-/etc/ultra-relay/environment

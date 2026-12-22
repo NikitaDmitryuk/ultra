@@ -128,6 +128,22 @@ if __name__=='__main__':
 '''
 
 
+FIXTURE_INGRESS_NAMES = ('vpn.fixture.test', 'sync.fixture.test', 'admin.fixture.test', 'exit.fixture.test')
+FIXTURE_LINEAGES_PROGRAM = r'''
+renewal=pathlib.Path('/etc/letsencrypt/renewal');renewal.mkdir(parents=True,exist_ok=True)
+config='# Synthetic fixture only; not a renewable Certbot lineage.\n[renewalparams]\n'
+for name in v['ingress_names']:
+ p=renewal/(name+'.conf')
+ try:
+  with p.open('x') as stream: stream.write(config)
+ except FileExistsError:
+  if p.is_symlink() or not p.is_file() or p.read_text()!=config:
+   raise ValueError('foreign_fixture_renewal_configuration')
+ p=pathlib.Path('/etc/letsencrypt/live')/name;p.mkdir(parents=True,exist_ok=True)
+ (p/'fullchain.pem').write_text(v['cert']);(p/'privkey.pem').write_text(v['key']);(p/'privkey.pem').chmod(0o600)
+'''
+
+
 def managed_dns_guests(directory):
     """Install an isolated local resolver and real fixture CA leaf, never ACME."""
     directory=Path(directory);saved=json.loads((directory/'topology.json').read_text())
@@ -152,13 +168,11 @@ subprocess.run(['systemctl','restart','ultra-fixture-managed-dns.service'],check
 p=pathlib.Path('/etc/resolv.conf')
 if p.is_symlink():p.unlink()
 p.write_text('nameserver 127.0.0.55\noptions timeout:2 attempts:1\n')
-for name in ('vpn.fixture.test','sync.fixture.test','admin.fixture.test','exit.fixture.test'):
- p=pathlib.Path('/etc/letsencrypt/live')/name;p.mkdir(parents=True,exist_ok=True)
- (p/'fullchain.pem').write_text(v['cert']);(p/'privkey.pem').write_text(v['key']);(p/'privkey.pem').chmod(0o600)
+''' + FIXTURE_LINEAGES_PROGRAM + r'''
 print(json.dumps({'managed_dns_local':True}))
 '''
     payload=json.dumps({'source':MANAGED_DNS_PROGRAM,'cert':(directory/'fixture.crt').read_text(),
-        'key':(directory/'fixture.key').read_text()}).encode()
+        'key':(directory/'fixture.key').read_text(),'ingress_names':FIXTURE_INGRESS_NAMES}).encode()
     for address in saved['nodes'].values():ssh(saved,address,['python3','-c',code],payload)
 
 
@@ -192,12 +206,12 @@ def prepare(directory):
         raise ValueError('verified_synthetic_topology_required')
     ca,cert,server_key=ensure_certificate(directory)
     for name,address in saved['nodes'].items():
-        payload={'ca':ca.read_text(),'cert':cert.read_text(),'key':server_key.read_text(),'domains':DOMAINS}
+        payload={'ca':ca.read_text(),'cert':cert.read_text(),'key':server_key.read_text(),'domains':DOMAINS,
+                 'ingress_names':FIXTURE_INGRESS_NAMES[:1]}
         code='''import json,pathlib,subprocess,sys
 v=json.load(sys.stdin)
 p=pathlib.Path('/usr/local/share/ca-certificates/ultra-fixture.crt');p.write_text(v['ca']);p.chmod(0o644)
-p=pathlib.Path('/etc/letsencrypt/live/vpn.fixture.test');p.mkdir(parents=True,exist_ok=True)
-(p/'fullchain.pem').write_text(v['cert']);(p/'privkey.pem').write_text(v['key']);(p/'privkey.pem').chmod(0o600)
+''' + FIXTURE_LINEAGES_PROGRAM + '''
 with pathlib.Path('/etc/hosts').open('a') as f:f.write('\\n8.8.4.4 '+' '.join(v['domains'])+'\\n')
 with pathlib.Path('/etc/environment').open('a') as f:f.write('\\nno_proxy=localhost,127.0.0.1,198.18.0.0/24,vpn.fixture.test,'+','.join(v['domains'])+'\\n')
 subprocess.run(['update-ca-certificates'],check=True,stdout=subprocess.DEVNULL)

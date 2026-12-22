@@ -93,7 +93,16 @@ async function api(path, method = "GET", body) {
     }
     throw e;
   }
-  return r.status === 204 ? null : r.json();
+  if (r.status === 204) return null;
+  if (!changesState) return r.json();
+  try {
+    return await r.json();
+  } catch (error) {
+    const unknown = new Error("Ответ не удалось прочитать. Результат действия неизвестен.");
+    unknown.resultUnknown = true;
+    unknown.actionId = actionId;
+    throw unknown;
+  }
 }
 function notice(t) {
   const n = document.querySelector("#notice");
@@ -122,11 +131,39 @@ function showActionError(error, dialogError) {
     dialogError.hidden = false;
   } else notice(message);
 }
-function button(id, fn) {
+let unknownActions = [];
+let pageHidden = false;
+const unknownWarning = document.createElement("div");
+unknownWarning.id = "unknown-actions";
+unknownWarning.setAttribute("role", "alert");
+unknownWarning.hidden = true;
+document.querySelector("#notice").insertAdjacentElement("afterend", unknownWarning);
+function renderUnknownActions() {
+  if (pageHidden) return;
+  unknownWarning.hidden = unknownActions.length === 0;
+  if (!unknownActions.length) {
+    unknownWarning.innerHTML = "";
+    return;
+  }
+  const ids = unknownActions.filter(Boolean);
+  unknownWarning.innerHTML = `<p>Результат действия неизвестен (${unknownActions.length}). Не повторяйте действие, пока не проверите состояние.${ids.length ? ` Коды обращения: ${esc(ids.join(", "))}.` : ""}</p><button type="button" data-refresh>Обновить состояние</button><button type="button" data-ack>Я проверил — обновить состояние</button>`;
+  unknownWarning.querySelector("[data-refresh]").onclick = () => location.reload();
+  unknownWarning.querySelector("[data-ack]").onclick = () => location.reload();
+}
+function reportUnknown(error) {
+  const actionId = typeof error.actionId === "string" && /^[A-Za-z0-9-]{1,100}$/.test(error.actionId) ? error.actionId : null;
+  unknownActions.push(actionId);
+  renderUnknownActions();
+}
+function button(id, fn, disabledAfter = () => false) {
   const el = document.getElementById(id);
   if (el)
     el.onclick = async () => {
       if (el.disabled) return;
+      const hideVersion = pageHideVersion;
+      const dialogVersion = modalVersion;
+      const version = viewVersion;
+      const startedInDialog = dialog.open && dialog.contains(el);
       const label = typeof el.textContent === "string" ? el.textContent : "";
       let outcomeUnknown = false;
       el.disabled = true;
@@ -136,26 +173,36 @@ function button(id, fn) {
         await fn();
       } catch (e) {
         outcomeUnknown = e.resultUnknown === true;
-        if (dialog.open) {
+        if (outcomeUnknown) {
+          reportUnknown(e);
+          return;
+        }
+        if (hideVersion !== pageHideVersion || version !== viewVersion) return;
+        if (startedInDialog && dialog.open && dialogVersion === modalVersion && dialog.contains(el)) {
           const error = document.getElementById("dialog-error");
           showActionError(e, error);
-        } else showActionError(e);
+        } else if (dialogVersion === modalVersion && !startedInDialog && !dialog.open) showActionError(e);
       } finally {
         el.removeAttribute?.("aria-busy");
         if (el.isConnected !== false && !outcomeUnknown) {
           el.textContent = label;
-          el.disabled = false;
+          el.disabled = disabledAfter();
         } else if (el.isConnected !== false && outcomeUnknown) {
           el.textContent = "Проверьте результат";
         }
       }
     };
 }
+let modalVersion = 0;
+let pageHideVersion = 0;
 function modal(html) {
+  modalVersion++;
+  document.querySelector("#notice").insertAdjacentElement("afterend", unknownWarning);
   dialog.innerHTML =
     '<p id="dialog-error" class="bad" role="alert" hidden></p>' +
     html +
     '<button class="btn secondary" id="close-dialog">Закрыть</button>';
+  dialog.appendChild(unknownWarning);
   document.querySelector("#close-dialog").onclick = () => dialog.close();
   dialog.showModal();
 }
@@ -165,11 +212,12 @@ function confirm(title, text, label, action) {
   );
   button("confirm-action", async () => {
     const control = document.getElementById("confirm-action");
+    const dialogVersion = modalVersion;
     control.textContent = "Отправляем…";
     document.getElementById("dialog-error").hidden = true;
     try {
       await action();
-      if (dialog.open && document.getElementById("confirm-action") === control)
+      if (dialog.open && dialogVersion === modalVersion && document.getElementById("confirm-action") === control)
         dialog.close();
     } finally {
       control.textContent = label;
@@ -177,12 +225,18 @@ function confirm(title, text, label, action) {
   });
 }
 async function copy(text) {
+  const hideVersion = pageHideVersion, dialogVersion = modalVersion, version = viewVersion;
+  const wasOpen = dialog.open;
+  const current = () => hideVersion === pageHideVersion && dialogVersion === modalVersion && version === viewVersion && (!wasOpen || dialog.open);
   try {
     await navigator.clipboard.writeText(text);
+    if (!current()) return false;
     notice("Ссылка скопирована");
   } catch {
+    if (!current()) return false;
     modal(`<h2>Скопируйте ссылку</h2><p class="secret">${esc(text)}</p>`);
   }
+  return true;
 }
 function openExternal(url) {
   const u = new URL(url);
@@ -266,9 +320,12 @@ async function self() {
   );
   async function getSubscription() {
     if (!subscriptionRequest) {
+      const hideVersion = pageHideVersion;
+      const current = () => hideVersion === pageHideVersion && version === viewVersion;
       const request = (async () => {
         if (subscription) {
           const state = await api("/api/self");
+          if (!current()) return null;
           const owner = state.member;
           if (!state.registered || !owner?.active || owner.pending) {
             subscription = null;
@@ -279,8 +336,11 @@ async function self() {
             subscriptionOwner = owner.uuid;
           }
         }
-        if (!subscription)
-          subscription = await api("/api/self/subscription", "POST", {});
+        if (!subscription) {
+          const result = await api("/api/self/subscription", "POST", {});
+          if (!current()) return null;
+          subscription = result;
+        }
         return subscription;
       })();
       subscriptionRequest = request;
@@ -291,15 +351,19 @@ async function self() {
     return subscriptionRequest;
   }
   button("connect", async () => {
+    const hideVersion = pageHideVersion;
     const result = await getSubscription();
+    if (!result || hideVersion !== pageHideVersion || version !== viewVersion) return;
     openExternal(result.import_url);
     if (result.rotated)
       notice("Старая ссылка подписки отозвана. Подключена новая ссылка.");
   });
   button("copy-sub", async () => {
+    const hideVersion = pageHideVersion;
     const result = await getSubscription();
-    await copy(result.url);
-    if (result.rotated)
+    if (!result || hideVersion !== pageHideVersion || version !== viewVersion) return;
+    const copied = await copy(result.url);
+    if (copied && result.rotated)
       notice("Старая ссылка подписки отозвана. Скопирована новая ссылка.");
   });
   await Promise.all([
@@ -594,10 +658,13 @@ async function invites() {
       `Пригласить Telegram ID ${value}? Административных прав приглашение не даёт.`,
       "Выдать приглашение",
       async () => {
+        const hideVersion = pageHideVersion, version = viewVersion, dialogVersion = modalVersion;
+        const confirmation = document.getElementById("confirm-action");
         const r = await api("/api/enrollment/invites", "POST", {
           recipient: Number(value),
         });
-        await copy(r.url);
+        if (hideVersion !== pageHideVersion || version !== viewVersion || dialogVersion !== modalVersion || !dialog.open || confirmation !== document.getElementById("confirm-action")) return;
+        if (!await copy(r.url)) return;
         notice("Приглашение выдано и скопировано");
         await invites();
       },
@@ -659,7 +726,7 @@ const phases = {
   cancel_cleanup: "Очистка ресурсов после отмены",
 };
 function operationCardHTML(o, capacity) {
-  return `<div class="card" data-op-card="${esc(o.id)}"><div class="row"><h2>${esc(o.offer.region.city)}</h2><span class="badge ${o.state === "ready" ? "good" : o.state === "failed" || o.state === "unknown" ? "bad" : "wait"}" data-op-status>${esc(serverStateLabel(o, capacity))}</span></div><p>${esc(o.offer.plan.id)} · $${o.offer.price.monthly_cost}/месяц</p>${o.offer.gaming_enabled ? '<p class="muted">🎮 Игровой профиль включён</p>' : ""}<div data-op-details>${cloudOperationDetailsHTML(o)}</div><button class="btn secondary" data-events="${esc(o.id)}">Журнал операции</button></div>`;
+  return `<div class="card" data-op-card="${esc(o.id)}"><div class="row"><h2>${esc(o.offer.region.city)}</h2><span class="badge ${o.state === "ready" ? "good" : o.state === "failed" || o.state === "unknown" ? "bad" : "wait"}" data-op-status>${esc(serverStateLabel(o, capacity))}</span></div><p>${esc(o.offer.plan.id)} · $${o.offer.price.monthly_cost}/месяц</p><div data-op-details>${cloudOperationDetailsHTML(o)}</div><button class="btn secondary" data-events="${esc(o.id)}">Журнал операции</button></div>`;
 }
 function cloudOperationsHTML(ops, unavailable, capacity) {
   return `${unavailable ? '<div class="card" data-cloud-unavailable><h2>Vultr пока не настроен</h2><p>Для автоматизации нужны серверный API-ключ, SSH-ключ и настройки исполнителя.</p></div>' : '<button class="btn" id="create-server">Создать exit</button>'}${ops
@@ -838,27 +905,65 @@ function gamingLocationsHTML(result) {
     return `<article class="card"><div class="row"><h2>${esc(loc.name)}</h2><span class="badge ${state === "enabled" ? "good" : state === "failed" ? "bad" : "wait"}">${esc(label)}</span></div><p class="muted">${esc(ordinary)}</p>${unsupported}${buttonHTML}${retryHTML}</article>`;
   }).join("");
 }
+let gamingLocationRequest = 0;
+const unknownGamingLocations = new Set();
 function renderGamingLocations(result) {
   const section = app.querySelector("#cloud-locations");
   if (!section) return;
+  gamingLocationRequest++;
   section.innerHTML = `<h2>Игровой профиль по локациям</h2><p class="muted">Gaming можно менять только после подтверждения обычного профиля. Изменение не создаёт и не заменяет сервер.</p>${gamingLocationsHTML(result)}`;
   bindGamingLocationControls();
-  if (result?.locations?.some((loc) => !["enabled", "disabled"].includes(gamingLocationState(loc.gaming))))
+  if (!result || result.locations?.some((loc) => !["enabled", "disabled"].includes(gamingLocationState(loc.gaming))))
     scheduleLocationRefresh(viewVersion);
 }
 function scheduleLocationRefresh(version) {
   clearTimeout(locationRefreshTimer);
   locationRefreshTimer = setTimeout(async () => {
     if (version !== viewVersion || currentTab !== "service") return;
-    let result = null;
-    try { result = await api("/api/cloud/locations"); } catch {}
-    if (version !== viewVersion || currentTab !== "service") return;
+    const request = ++gamingLocationRequest;
+    let result;
+    try { result = await api("/api/cloud/locations"); } catch {
+      if (version === viewVersion && currentTab === "service" && request === gamingLocationRequest) scheduleLocationRefresh(version);
+      return;
+    }
+    if (version !== viewVersion || currentTab !== "service" || request !== gamingLocationRequest) return;
     renderGamingLocations(result);
   }, 5000);
 }
+async function updateGamingLocation(path, body, errorMessage) {
+  if (unknownGamingLocations.has(path)) throw new Error("Проверьте состояние перед повтором действия.");
+  const version = viewVersion;
+  const section = app.querySelector("#cloud-locations");
+  clearTimeout(locationRefreshTimer);
+  const request = ++gamingLocationRequest;
+  const current = () => version === viewVersion && currentTab === "service" &&
+    section === app.querySelector("#cloud-locations") && request === gamingLocationRequest;
+  try {
+    await api(path, "POST", body);
+  } catch (error) {
+    if (current()) scheduleLocationRefresh(version);
+    if (error.resultUnknown) {
+      unknownGamingLocations.add(path);
+      bindGamingLocationControls();
+      throw error;
+    }
+    throw new Error(errorMessage);
+  }
+  if (!current()) {
+    if (version === viewVersion && currentTab === "service" && section === app.querySelector("#cloud-locations"))
+      scheduleLocationRefresh(version);
+    return;
+  }
+  let result = null;
+  try { result = await api("/api/cloud/locations"); } catch {}
+  if (current()) renderGamingLocations(result);
+}
 function bindGamingLocationControls() {
   app.querySelectorAll("[data-gaming-location]").forEach((el) => {
+    const path = `/api/cloud/locations/${encodeURIComponent(el.dataset.gamingLocation)}/gaming`;
+    el.disabled = unknownGamingLocations.has(path);
     el.onclick = () => {
+      if (unknownGamingLocations.has(path)) return;
       const enabled = el.dataset.gamingNext === "true";
       confirm(
         enabled ? "Включить Gaming?" : "Отключить Gaming?",
@@ -868,61 +973,58 @@ function bindGamingLocationControls() {
           ,
         enabled ? "Включить Gaming" : "Отключить Gaming",
         async () => {
-          try {
-            await api(`/api/cloud/locations/${encodeURIComponent(el.dataset.gamingLocation)}/gaming`, "POST", {
+          await updateGamingLocation(`/api/cloud/locations/${encodeURIComponent(el.dataset.gamingLocation)}/gaming`, {
               enabled,
               expected_generation: Number(el.dataset.gamingGeneration),
-            });
-          } catch {
-            throw new Error("Не удалось подтвердить изменение. Обновите состояние локации перед повтором.");
-          }
-          let result = null;
-          try { result = await api("/api/cloud/locations"); } catch {}
-          renderGamingLocations(result);
+            }, "Не удалось подтвердить изменение. Обновите состояние локации перед повтором.");
         },
       );
     };
   });
   app.querySelectorAll("[data-gaming-retry]").forEach((el) => {
-    el.onclick = () => confirm(
+    const path = `/api/cloud/locations/${encodeURIComponent(el.dataset.gamingRetry)}/gaming`;
+    el.disabled = unknownGamingLocations.has(path);
+    el.onclick = () => !unknownGamingLocations.has(path) && confirm(
       "Повторить применение Gaming?",
       "Повторим применение текущего желаемого состояния этой локации. Обычный профиль останется включён.",
       "Повторить",
       async () => {
-        try {
-          await api(`/api/cloud/locations/${encodeURIComponent(el.dataset.gamingRetry)}/gaming`, "POST", {
+        await updateGamingLocation(`/api/cloud/locations/${encodeURIComponent(el.dataset.gamingRetry)}/gaming`, {
             enabled: el.dataset.gamingDesired === "true",
             expected_generation: Number(el.dataset.gamingGeneration),
-          });
-        } catch {
-          throw new Error("Не удалось подтвердить повтор. Обновите состояние локации перед новым действием.");
-        }
-        let result = null;
-        try { result = await api("/api/cloud/locations"); } catch {}
-        renderGamingLocations(result);
+          }, "Не удалось подтвердить повтор. Обновите состояние локации перед новым действием.");
       },
     );
   });
 }
-async function serverOffer(replace, gamingEnabled = false) {
+async function serverOffer(replace, gamingEnabled = false, current = () => true) {
+  const version = viewVersion, hideVersion = pageHideVersion, dialogVersion = modalVersion;
+  const wasOpen = dialog.open;
   const c = await api("/api/cloud/catalog");
+  if (!current() || version !== viewVersion || hideVersion !== pageHideVersion || dialogVersion !== modalVersion || (wasOpen && !dialog.open)) return;
   const gamingReady = c.gaming_ready === true;
   modal(
     `<h2>${replace ? "Сменить регион" : "Новый exit Vultr"}</h2><label for="region">Регион</label><select id="region">${c.regions.map((r) => `<option value="${esc(r.id)}" ${r.id === "fra" ? "selected" : ""}>${esc(r.city)} · ${esc(r.country)}</option>`).join("")}</select><label class="check-row"><input id="gaming-enabled" type="checkbox" ${gamingEnabled ? "checked" : ""} ${gamingReady ? "" : "disabled"}>🎮 Поддерживать игровой профиль</label><p class="muted">${gamingReady ? "Обычный профиль будет включён в любом случае. Игровой профиль использует Hysteria 2." : "Gaming пока недоступен: серверная поддержка маршрута ещё не готова."}</p><p>Тариф: 1 vCPU, 1 ГБ RAM, 25 ГБ SSD. Наличие и региональную цену проверим перед подтверждением.</p><button class="btn" id="quote">Проверить цену</button>`,
   );
   button("quote", async () => {
+    const version = viewVersion, hideVersion = pageHideVersion, dialogVersion = modalVersion;
+    const control = document.getElementById("quote");
     const offer = await api("/api/cloud/offers", "POST", {
       region: document.querySelector("#region").value,
       plan: "vc2-1c-1gb",
       replace_id: replace,
       gaming_enabled: document.querySelector("#gaming-enabled").checked,
     });
+    if (version !== viewVersion || hideVersion !== pageHideVersion || dialogVersion !== modalVersion || !dialog.open || document.getElementById("quote") !== control) return;
     dialog.close();
     modal(
       `<h2>Подтвердите покупку</h2><p>${esc(offer.region.city)} · ${esc(offer.plan.id)}</p><p>${offer.gaming_enabled ? "🎮 Игровой профиль будет включён после проверки узла" : "Обычный профиль"}</p><p><strong>$${offer.price.monthly_cost}/месяц · $${offer.price.hourly_cost}/час</strong></p><p>Трафик тарифа: ${offer.plan.bandwidth} ГБ. Квота начисляется по правилам Vultr; налоги и перерасход оплачиваются отдельно.</p><p class="muted">Предложение действует 5 минут. ${replace ? "Новый сервер занимает дополнительный слот; старый удалим только после проверки и переключения." : ""}</p><button class="btn" id="buy">Подтвердить создание платного VPS</button>`,
     );
     button("buy", async () => {
+      const version = viewVersion, hideVersion = pageHideVersion, dialogVersion = modalVersion;
+      const control = document.getElementById("buy");
       await api(`/api/cloud/offers/${offer.id}/confirm`, "POST", {});
+      if (version !== viewVersion || hideVersion !== pageHideVersion || dialogVersion !== modalVersion || !dialog.open || document.getElementById("buy") !== control) return;
       dialog.close();
       await service(true);
     });
@@ -974,12 +1076,24 @@ async function tab(name) {
   }
 })();
 dialog.addEventListener("close", () => {
-  if (!dialog.open) dialog.innerHTML = "";
+  if (!dialog.open) {
+    modalVersion++;
+    document.querySelector("#notice").insertAdjacentElement("afterend", unknownWarning);
+    dialog.innerHTML = "";
+  }
 });
 window.addEventListener("pagehide", () => {
+  pageHidden = true;
+  pageHideVersion++;
+  modalVersion++;
   subscription = null;
+  subscriptionRequest = null;
+  if (dialog.open) dialog.close();
   dialog.innerHTML = "";
-  clearTimeout(refreshTimer);
+});
+window.addEventListener("pageshow", () => {
+  pageHidden = false;
+  renderUnknownActions();
 });
 
 async function operationEvents(id) {
@@ -1303,7 +1417,20 @@ function serverStateLabel(o, capacity) {
   return phases[o.phase] || "Создание сервера";
 }
 function cloudOperationDetailsHTML(o) {
-  return `<p class="muted">${esc(serverBillingLabel(o))}</p>${o.error ? `<p class="bad">${esc(o.error_message || o.error)}</p>` : ""}${o.state === "ready" && !o.serves_subscription_ingress ? `<button class="btn secondary" data-replace="${esc(o.id)}" data-gaming-enabled="${o.offer?.gaming_enabled === true}">Сменить регион</button>` : ""}${o.state === "failed" && o.phase === "verify" && o.exit_id === o.id && !o.serves_subscription_ingress ? `<button class="btn secondary" data-action="reinstall" data-op="${esc(o.id)}">Переустановить на этом VPS</button>` : ""}${o.state === "failed" ? `<button class="btn secondary" data-action="retry" data-op="${esc(o.id)}">Продолжить этап</button>` : ""}${o.serves_subscription_ingress ? "<p>Обслуживает подписки · перед удалением или заменой перенесите HTTPS-вход</p>" : o.instance_id ? `<button class="btn danger" data-action="delete" data-op="${esc(o.id)}">Удалить сервер</button>` : o.phase === "prepare" ? `<button class="btn secondary" data-action="cancel" data-op="${esc(o.id)}">Отменить создание</button>` : ""}`;
+  return `<p class="muted">${esc(serverBillingLabel(o))}</p>${o.error ? `<p class="bad">${esc(o.error_message || o.error)}</p>` : ""}${o.state === "ready" && !o.serves_subscription_ingress ? `<button class="btn secondary" data-replace="${esc(o.id)}" data-exit-id="${esc(o.exit_id || "")}">Сменить регион</button>` : ""}${o.state === "failed" && o.phase === "verify" && o.exit_id === o.id && !o.serves_subscription_ingress ? `<button class="btn secondary" data-action="reinstall" data-op="${esc(o.id)}">Переустановить на этом VPS</button>` : ""}${o.state === "failed" ? `<button class="btn secondary" data-action="retry" data-op="${esc(o.id)}">Продолжить этап</button>` : ""}${o.serves_subscription_ingress ? "<p>Обслуживает подписки · перед удалением или заменой перенесите HTTPS-вход</p>" : o.instance_id ? `<button class="btn danger" data-action="delete" data-op="${esc(o.id)}">Удалить сервер</button>` : o.phase === "prepare" ? `<button class="btn secondary" data-action="cancel" data-op="${esc(o.id)}">Отменить создание</button>` : ""}`;
+}
+
+let replacementRequest = 0;
+async function replaceServer(id, exitID) {
+  const version = viewVersion;
+  const request = ++replacementRequest;
+  const current = () => version === viewVersion && currentTab === "service" && request === replacementRequest;
+  const result = await api("/api/cloud/locations");
+  if (!current()) return;
+  const matches = result?.locations?.filter((loc) => loc.exit_id === exitID) || [];
+  if (!exitID || matches.length !== 1 || typeof matches[0].gaming?.desired_enabled !== "boolean" || !Number.isSafeInteger(matches[0].gaming?.generation) || matches[0].gaming.generation < 0)
+    throw new Error("Не удалось определить актуальное состояние Gaming");
+  await serverOffer(id, matches[0].gaming.desired_enabled, current);
 }
 
 function bindCloudOperationControls() {
@@ -1317,7 +1444,7 @@ function bindCloudOperationControls() {
   document.querySelectorAll("[data-replace]").forEach(
     (el) =>
       (el.onclick = () =>
-        serverOffer(el.dataset.replace, el.dataset.gamingEnabled === "true").catch((e) => notice(e.message))),
+        replaceServer(el.dataset.replace, el.dataset.exitId).catch((e) => notice(e.message))),
   );
   document.querySelectorAll("[data-op]").forEach(
     (el) =>

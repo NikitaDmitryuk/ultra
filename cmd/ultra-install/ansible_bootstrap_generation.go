@@ -37,16 +37,6 @@ func readBootstrapGenerationInput(path string) ([]byte, error) {
 	return readPrivateBootstrapInput(path, 1<<20)
 }
 
-// Only the two exact release payload paths may exceed the metadata/source cap.
-func readBootstrapBundleInput(path, relative string) ([]byte, error) {
-	limit := int64(1 << 20)
-	switch relative {
-	case "roles/age/files/age-v1.4.0-linux-amd64.tar.gz", "roles/age/files/age-v1.4.0-linux-arm64.tar.gz":
-		limit = 32 << 20
-	}
-	return readPrivateBootstrapInput(path, limit)
-}
-
 func readPrivateBootstrapInput(path string, limit int64) ([]byte, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -189,7 +179,7 @@ func bootstrapMutationSource(directory, stage string) (string, error) {
 		} else if !os.IsNotExist(anchorErr) {
 			return "", anchorErr
 		}
-		return filepath.Join(directory, "apply"), nil
+		return anchor, nil
 	} else if err != nil {
 		return "", err
 	}

@@ -473,6 +473,7 @@ type admissionDeadlineRecorder struct {
 }
 
 func (admissionDeadlineRecorder) SetReadDeadline(time.Time) error { return nil }
+func (admissionDeadlineRecorder) EnableFullDuplex() error         { return nil }
 
 type admissionExpiredBody struct {
 	cancel context.CancelFunc

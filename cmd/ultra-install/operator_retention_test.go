@@ -99,6 +99,63 @@ func retentionOperationFixture(t *testing.T, root, version string) string {
 	}
 	return directory
 }
+
+func TestUnprovenLegacyControllerPreflightBlocksMetadata(t *testing.T) {
+	for _, state := range []string{"missing", "running", "interrupted", "forged-retirement"} {
+		t.Run(state, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Chmod(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, stage := range []string{"legacy-controller-preflight-old", "legacy-controller-preflight-new"} {
+				dir := filepath.Join(root, stage)
+				if err := os.Mkdir(dir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				retentionWriteJSON(t, dir, "request.json", map[string]any{"inventory": map[string]any{}, "variables": map[string]any{}})
+				hash, err := sourceSHA(filepath.Join(dir, "request.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				retentionWriteJSON(
+					t,
+					dir,
+					"job.json",
+					map[string]any{"schema_version": 1, "operation": "preflight-legacy-controller", "request_sha256": hash},
+				)
+				if stage == "legacy-controller-preflight-new" {
+					retentionWriteJSON(
+						t,
+						dir,
+						"receipt.json",
+						map[string]any{"state": "succeeded", "request_sha256": hash, "result": map[string]any{"verified": true}},
+					)
+				} else if state != "missing" {
+					receipt := map[string]any{"state": "running", "request_sha256": hash}
+					if state != "running" {
+						receipt["code"] = "interrupted"
+					}
+					retentionWriteJSON(t, dir, "receipt.json", receipt)
+				}
+			}
+			if state == "forged-retirement" {
+				old := filepath.Join(root, "legacy-controller-preflight-old")
+				winner := filepath.Join(root, "legacy-controller-preflight-new")
+				oldRequest, _ := sourceSHA(filepath.Join(old, "request.json"))
+				oldReceipt, _ := sourceSHA(filepath.Join(old, "receipt.json"))
+				winnerRequest, _ := sourceSHA(filepath.Join(winner, "request.json"))
+				winnerReceipt, _ := sourceSHA(filepath.Join(winner, "receipt.json"))
+				retentionWriteJSON(t, old, "observation.retired.json", retiredOperatorObservation{
+					Schema: 1, OperationID: lifecycleID(root), Stage: old, RequestSHA: oldRequest,
+					ReceiptSHA: oldReceipt, Winner: winner, WinnerRequestSHA: winnerRequest, WinnerReceiptSHA: winnerReceipt,
+				})
+			}
+			if _, err := operatorMetadata(root); err == nil {
+				t.Fatal("unproven interrupted preflight accepted")
+			}
+		})
+	}
+}
 func TestOperatorCompletionBoundsAllPayloadsAndReplaysAfterPartialGC(t *testing.T) {
 	root := t.TempDir()
 	_ = os.Chmod(root, 0700)

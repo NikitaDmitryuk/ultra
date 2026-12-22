@@ -203,6 +203,11 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
       - name: Set up Node.js for Mini App tests
         uses: actions/setup-node@v7.0.0
         with:
@@ -211,6 +216,8 @@ jobs:
         run: make test-ui
       - name: Verify published release asset contract
         run: python3 scripts/test-release-assets.py
+      - name: Verify partial release publication safety
+        run: python3 scripts/test-release-ansible-publication.py
   recovery:
     name: Recovery and monitor tests
     runs-on: ubuntu-latest

@@ -10,7 +10,7 @@
 
 ## Сверка текущего конвейера с планом (T001)
 
-- `scripts/manual-deploy.py`: конфигурация и часть prerequisites проверяются до сборки, но bundle создаётся внутри lock и проверяется после сборки; повторные проверки рабочего дерева и HEAD выполняются после неё, до вызова replacement. Сборка использует временный clone и его новый `.manual-go-build-cache`, а не persistent cache; готовый runtime из `dist` копируется и проверяется повторно. Общего отчёта нескольких ошибок и приватного traceback пока нет.
+- `scripts/manual-deploy.py`: конфигурация и часть prerequisites проверяются до сборки, но bundle создаётся внутри lock и проверяется после сборки; повторные проверки рабочего дерева и HEAD выполняются после неё, до вызова replacement. Сборка использует временный clone и его новый `.manual-go-build-cache`, а не persistent cache; готовый runtime из `dist` не переиспользуется без независимого lock. Общего отчёта нескольких ошибок и приватного traceback пока нет.
 - `scripts/build-ansible-bundle.py`: age читается из явно заданного каталога либо загружается и сверяется с закреплёнными digest до создания архива; автоматического приватного persistent cache нет. `tarfile` использует метаданные исходных файлов и gzip, поэтому одинаковость архивов здесь не обеспечена нормализацией.
 - `cmd/ultra-install/production_replace.go`: `captureReplacementPing` вызывается до fencing, discovery и SSH/session gates предшествуют fencing, затем выполняются cleanup, quiescence и bootstrap. Это не разделённые по плану pre-fence identity snapshot и post-bootstrap controller attestation; текущее требование controller при capture отмечено выше. Существующие gates нельзя считать заменёнными локальными проверками.
 

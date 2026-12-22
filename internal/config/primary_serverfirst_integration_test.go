@@ -252,9 +252,6 @@ func startInteractiveAdmission(t *testing.T, primary *PrimaryXHTTPIngress, crede
 	}}
 	admission := proxy.NewXHTTPAdmission(primary.Path, 700*time.Millisecond, 4096, upstream, website)
 	admission.ReplaceCredentials([]string{credential})
-	admission.SetSpliceDial(func(ctx context.Context) (net.Conn, error) {
-		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", backend)
-	})
 	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", primary.BackendPort+1))
 	if err != nil {
 		t.Fatal(err)

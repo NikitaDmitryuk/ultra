@@ -81,7 +81,7 @@ func TestDefaultTrafficBucketForWindow(t *testing.T) {
 		window time.Duration
 		want   string
 	}{
-		{window: time.Hour, want: "5m"},
+		{window: time.Hour, want: "1h"},
 		{window: 24 * time.Hour, want: "1h"},
 		{window: 48 * time.Hour, want: "6h"},
 		{window: 7 * 24 * time.Hour, want: "6h"},
@@ -118,11 +118,8 @@ func TestHandleUserTrafficTimeline(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	hourStart := now.Truncate(time.Hour)
-	if err := db.NewTrafficRepo(database).RecordSamples(ctx, []db.TrafficSample{
-		{UserUUID: userUUID, CollectedAt: hourStart.Add(5 * time.Minute), UplinkBytes: 10, DownlinkBytes: 20},
-		{UserUUID: userUUID, CollectedAt: hourStart.Add(35 * time.Minute), UplinkBytes: 30, DownlinkBytes: 40},
-	}); err != nil {
-		t.Fatalf("record samples: %v", err)
+	if _, err := database.Pool.Exec(ctx, `INSERT INTO traffic_hourly(user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes) VALUES($1,$2,'',40,60)`, userUUID, hourStart); err != nil {
+		t.Fatalf("insert hourly traffic: %v", err)
 	}
 
 	const token = "test-token"
@@ -154,6 +151,13 @@ func TestHandleUserTrafficTimeline(t *testing.T) {
 	}
 	if resp.Points[0].UplinkBytes != 40 || resp.Points[0].DownlinkBytes != 60 || resp.Points[0].TotalBytes != 100 {
 		t.Fatalf("unexpected point totals: %+v", resp.Points[0])
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/users/"+userUUID+"/traffic/timeline?window=1h&bucket=5m", nil)
+	req.Header.Set(initDataHeader, signedInitData(t, token, 123))
+	rr = httptest.NewRecorder()
+	b.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &resp) != nil || resp.Bucket != "1h" {
+		t.Fatalf("legacy bucket response status=%d body=%s", rr.Code, rr.Body.String())
 	}
 }
 

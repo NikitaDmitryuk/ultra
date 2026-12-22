@@ -127,10 +127,23 @@ func runReplacementPingOperation(
 		if _, err := retainedMutation(operation, p, p.Bridge.SSHHost, p.BridgeSSHIdentity(), false, program, []string{string(mustReplacementJSON(rollout)), stopMode, fmt.Sprint(index)}); err != nil {
 			return nil, err
 		}
-		if _, err := waitReplacementPingOperation(operation, rollout.Binding, func(ctx context.Context) ([]byte, error) {
-			return retainedRemote(ctx, p, p.Bridge.SSHHost, p.BridgeSSHIdentity(), false, program, []string{string(mustReplacementJSON(rollout)), "status-" + stopMode, fmt.Sprint(index)})
-		}, replacementPingPollPause); err != nil {
+		stopped, err := waitReplacementPingOperation(operation, rollout.Binding, func(ctx context.Context) ([]byte, error) {
+			return retainedRemote(
+				ctx,
+				p,
+				p.Bridge.SSHHost,
+				p.BridgeSSHIdentity(),
+				false,
+				program,
+				[]string{string(mustReplacementJSON(rollout)), "status-" + stopMode, fmt.Sprint(index)},
+			)
+		}, replacementPingPollPause)
+		if err != nil {
 			return nil, err
+		}
+		var proof replacementPingOperationState
+		if mode == "rollback" && json.Unmarshal(stopped, &proof) == nil && proof.Reason == "not_started" {
+			return stopped, nil
 		}
 	}
 	raw, err := retainedMutation(
@@ -184,16 +197,23 @@ func replacementPingPollPause(ctx context.Context) error {
 	}
 }
 
+const replacementPingDispatchLockProgram = `def path_present(p):
+ try:p.lstat();return True
+ except FileNotFoundError:return False
+def dispatch_lock(d,target):
+ for p in [d,*d.parents]:
+  s=p.lstat();need(not stat.S_ISLNK(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,'exit_ping_dispatch_path_untrusted')
+ need(target in ('stage','publish','update'),'exit_ping_dispatch_target_invalid')
+ fd=os.open(d/(target+'-dispatch.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+ s=os.fstat(fd);need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o077,'exit_ping_dispatch_lock_untrusted')
+ return fd
+`
+
 const replacementPingUnitStatusProgram = `import os,sys,json,subprocess,stat,fcntl
 from pathlib import Path
 def need(v,c):
  if not v:raise ValueError(c)
-def stage_dispatch_lock(d):
- for p in [d,*d.parents]:
-  s=p.lstat();need(not stat.S_ISLNK(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022,'exit_ping_dispatch_path_untrusted')
- fd=os.open(d/'stage-dispatch.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
- s=os.fstat(fd);need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o077,'exit_ping_dispatch_lock_untrusted')
- return fd
+` + replacementPingDispatchLockProgram + `
 def stop_worker(kind,target,binding):
  need(os.geteuid()==0 and len(binding)==64 and all(c in '0123456789abcdef' for c in binding),'exit_ping_stop_invalid')
  need((kind,target) in (('exit','update'),('publication','stage'),('publication','publish')),'exit_ping_stop_invalid')
@@ -207,6 +227,8 @@ def stop_worker(kind,target,binding):
   fd=os.open(marker,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600);os.write(fd,b'cancelled');os.fsync(fd);os.close(fd)
  except FileExistsError:need(marker.is_file() and not marker.is_symlink(),'exit_ping_stop_marker_untrusted')
  fd=os.open(d,os.O_DIRECTORY);os.fsync(fd);os.close(fd)
+ for parent in (base,base.parent):
+  fd=os.open(parent,os.O_DIRECTORY);os.fsync(fd);os.close(fd)
  unit=('ultra-exit-ping-' if kind=='exit' else 'ultra-ping-publication-'+target+'-')+binding+'.service'
  subprocess.run(['systemctl','stop','--no-block',unit],capture_output=True,timeout=5)
 def observe(kind,mode,binding,count):
@@ -219,13 +241,14 @@ def observe(kind,mode,binding,count):
   need(kind=='publication' and target in ('stage','publish','disable'),'exit_ping_status_invalid');d=Path('/var/lib/ultra-replacement-ping')/binding
   unit=('ultra-ping-disable-' if target=='disable' else 'ultra-ping-publication-'+target+'-')+binding
   receipt=d/('publication-'+('publish' if target=='disable' else target)+'-receipt.json');expected='rolled_back' if target=='disable' else 'succeeded'
- if stopping and kind=='publication' and target=='stage':
-  fd=stage_dispatch_lock(d)
+ if stopping:
+  fd=dispatch_lock(d,target)
   try:
    try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
    except BlockingIOError:return {'binding':binding,'state':'running'}
    # Every future dispatcher must check this durable fence while locked.
-   need((d/'cancelled-stage').is_file() and not (d/'cancelled-stage').is_symlink(),'exit_ping_stage_stop_unfenced')
+   marker=d/('cancelled' if kind=='exit' else 'cancelled-'+target)
+   s=marker.lstat();need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o077,'exit_ping_stop_unfenced')
   finally:os.close(fd)
  q=subprocess.run(['systemctl','show','--property=LoadState','--property=ActiveState','--property=Result',unit+'.service'],capture_output=True,text=True,timeout=5)
  values=dict(line.split('=',1) for line in q.stdout.splitlines() if '=' in line)
@@ -233,9 +256,14 @@ def observe(kind,mode,binding,count):
  active=values.get('ActiveState')
  if active in ('active','activating','deactivating','reloading'):return {'binding':binding,'state':'running'}
  need(active in ('inactive','failed') or values['LoadState']=='not-found','exit_ping_unit_state_unavailable')
- if stopping:return {'binding':binding,'state':'succeeded','verified':True,'count':count}
+ if stopping:
+  answer={'binding':binding,'state':'succeeded','verified':True,'count':count}
+  # A cancelled dispatcher cannot start another worker. The worker's durable
+  # applying receipt precedes all live-file mutations, even on a failed start.
+  if kind=='exit' and not path_present(receipt) and not path_present(d/'prior.json'):answer['reason']='not_started'
+  return answer
  state={}
- if receipt.exists():
+ if path_present(receipt):
   s=receipt.lstat();need(stat.S_ISREG(s.st_mode) and not s.st_mode&0o077 and s.st_uid==0,'exit_ping_receipt_untrusted');state=json.loads(receipt.read_text())
  success=state.get('binding')==binding and state.get('state')==expected
  # A failed ExecStart may have recovered correctly, but never proves update success.

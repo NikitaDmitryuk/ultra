@@ -215,8 +215,7 @@ func TestMemberActivitySurvivesSamplePruning(t *testing.T) {
 	if m.LastTrafficAt != nil {
 		t.Fatal("unused member marked active")
 	}
-	traffic := NewTrafficRepo(d)
-	if e = traffic.RecordSamples(ctx, []TrafficSample{{UserUUID: m.UUID, CollectedAt: time.Now(), UplinkBytes: 100}}); e != nil {
+	if e = recordTrafficFixtures(ctx, d, []trafficFixtureSample{{UserUUID: m.UUID, CollectedAt: time.Now(), UplinkBytes: 100}}); e != nil {
 		t.Fatal(e)
 	}
 	if _, e = d.Pool.Exec(ctx, `DELETE FROM traffic_stats WHERE user_uuid=$1`, m.UUID); e != nil {
@@ -245,8 +244,7 @@ func TestMemberTrafficRoutesAndLegacyTotals(t *testing.T) {
 		t.Fatal(e)
 	}
 	now := time.Now().UTC()
-	traffic := NewTrafficRepo(d)
-	if e = traffic.RecordSamples(ctx, []TrafficSample{{UserUUID: m.UUID, CollectedAt: now, UplinkBytes: 10, ExitTag: "direct"}, {UserUUID: m.UUID, CollectedAt: now, DownlinkBytes: 20, ExitTag: "to-exit-test"}, {UserUUID: m.UUID, CollectedAt: now, DownlinkBytes: 5}}); e != nil {
+	if e = recordTrafficFixtures(ctx, d, []trafficFixtureSample{{UserUUID: m.UUID, CollectedAt: now, UplinkBytes: 10, ExitTag: "direct"}, {UserUUID: m.UUID, CollectedAt: now, DownlinkBytes: 20, ExitTag: "to-exit-test"}, {UserUUID: m.UUID, CollectedAt: now, DownlinkBytes: 5}}); e != nil {
 		t.Fatal(e)
 	}
 	result, e := r.Traffic(ctx, 456, now)
@@ -313,11 +311,11 @@ func TestMemberTrafficDirectionsKeepRecreatedExitHistory(t *testing.T) {
 		}
 	}
 	for _, id := range []string{old, current, other} {
-		if err = NewTrafficRepo(d).RecordSamples(ctx, []TrafficSample{{UserUUID: m.UUID, CollectedAt: now, UplinkBytes: 10, DownlinkBytes: 20, ExitTag: "to-exit-" + id}}); err != nil {
+		if err = recordTrafficFixtures(ctx, d, []trafficFixtureSample{{UserUUID: m.UUID, CollectedAt: now, UplinkBytes: 10, DownlinkBytes: 20, ExitTag: "to-exit-" + id}}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err = NewTrafficRepo(d).RecordSamples(ctx, []TrafficSample{{UserUUID: m.UUID, CollectedAt: now, DownlinkBytes: 5, ExitTag: "direct"}}); err != nil {
+	if err = recordTrafficFixtures(ctx, d, []trafficFixtureSample{{UserUUID: m.UUID, CollectedAt: now, DownlinkBytes: 5, ExitTag: "direct"}}); err != nil {
 		t.Fatal(err)
 	}
 	result, err := r.Traffic(ctx, 456, now)

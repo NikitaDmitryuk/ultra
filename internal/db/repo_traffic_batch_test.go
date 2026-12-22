@@ -2,13 +2,227 @@ package db
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
+	"github.com/NikitaDmitryuk/ultra/internal/stats"
 	"github.com/google/uuid"
 )
+
+type lostBatchResponse struct {
+	*TrafficRepo
+	err error
+}
+
+func (r lostBatchResponse) RecordBatch(ctx context.Context, b runtimestate.TrafficBatch) error {
+	if err := r.TrafficRepo.RecordBatch(ctx, b); err != nil {
+		return err
+	}
+	return r.err
+}
+
+func TestRecordBatchV2LostResponseAfterReopen(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state.db")
+	state, err := runtimestate.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = state.Close() }()
+	account := uuid.NewString()
+	at := time.Date(2026, 11, 1, 0, 1, 0, 0, time.UTC)
+	b := runtimestate.TrafficBatch{Version: runtimestate.TrafficBatchV2, NodeID: state.NodeID(), BatchID: uuid.NewString(), CollectedAt: at,
+		Samples: []runtimestate.Sample{
+			{
+				AccountID:   account,
+				ExitID:      "exit",
+				ExitTag:     "to-exit-exit",
+				Period:      "2026-10",
+				UplinkBytes: 13,
+				CollectedAt: at.Add(-2 * time.Minute),
+			},
+		}}
+	if err := state.AppendBatch(b); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewTrafficRepo(d)
+	lost := errors.New("commit response lost")
+	if err := stats.ReplayPending(ctx, state, lostBatchResponse{repo, lost}); !errors.Is(err, lost) {
+		t.Fatalf("first replay: %v", err)
+	}
+	if err := state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := runtimestate.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state = reopened
+	pending, err := state.PendingBatches(0)
+	if err != nil || len(pending) != 1 || pending[0].Version != runtimestate.TrafficBatchV2 {
+		t.Fatalf("lost response did not retain V2: %v %v", pending, err)
+	}
+	old := b
+	old.Version = runtimestate.TrafficBatchV1
+	old.Samples = append([]runtimestate.Sample(nil), b.Samples...)
+	old.Samples[0].CollectedAt = time.Time{}
+	if err := repo.RecordBatch(ctx, old); err == nil || err.Error() != "traffic batch identity conflict" {
+		t.Fatalf("distinct V1 content accepted under V2 identity: %v", err)
+	}
+	if err := stats.ReplayPending(ctx, state, repo); err != nil {
+		t.Fatal(err)
+	}
+	if count, _, _, err := state.PendingStats(); err != nil || count != 0 {
+		t.Fatalf("confirmed journal not acknowledged: %d %v", count, err)
+	}
+	var up int64
+	if err := d.Pool.QueryRow(ctx, `SELECT uplink_bytes FROM account_exit_usage WHERE account_id=$1 AND exit_id='exit' AND period='2026-10'`, account).Scan(&up); err != nil ||
+		up != 13 {
+		t.Fatalf("uncertain commit changed usage: %d %v", up, err)
+	}
+}
+
+func TestReplayPreflightRejectsInvalidAccountBeyondFirstPage(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	state, err := runtimestate.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	repo := NewTrafficRepo(d)
+	account, node := uuid.NewString(), state.NodeID()
+	for i := range 65 {
+		owner := account
+		if i == 64 {
+			owner = "not-a-uuid"
+		}
+		id := uuid.UUID{15: byte(i + 1)}
+		b := runtimestate.TrafficBatch{
+			Version:     runtimestate.TrafficBatchV1,
+			NodeID:      node,
+			BatchID:     id.String(),
+			CollectedAt: time.Now().UTC(),
+			Samples:     []runtimestate.Sample{{AccountID: owner, ExitID: "direct", UplinkBytes: 1}},
+		}
+		if err := state.AppendBatch(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stats.ReplayPending(ctx, state, repo); err == nil || err.Error() != "invalid traffic sample account ID" {
+		t.Fatalf("whole-queue preflight did not reject tail: %v", err)
+	}
+	if count, _, _, err := state.PendingStats(); err != nil || count != 65 {
+		t.Fatalf("preflight acknowledged a prefix: %d %v", count, err)
+	}
+	var count int
+	if err := d.Pool.QueryRow(ctx, `SELECT count(*) FROM traffic_batches`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("preflight committed a prefix: %d %v", count, err)
+	}
+}
+
+func TestRecordBatchLegacyReplayAfterLostAckKeepsIdentity(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	const user = "33333333-3333-3333-3333-333333333333"
+	const account = "44444444-4444-4444-4444-444444444444"
+	if _, err := d.Pool.Exec(ctx, `INSERT INTO traffic_accounts(account_id) VALUES($1)`, account); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Pool.Exec(ctx, `INSERT INTO users(uuid,name,account_id) VALUES($1,'legacy-replay',$2)`, user, account); err != nil {
+		t.Fatal(err)
+	}
+	const legacy = `{"version":1,"node_id":"11111111-1111-1111-1111-111111111111","batch_id":"22222222-2222-2222-2222-222222222222","collected_at":"2026-10-12T12:00:00Z","samples":[{"account_id":"44444444-4444-4444-4444-444444444444","exit_id":"exit","exit_tag":"to-exit-exit","period":"2026-10","uplink_bytes":100,"downlink_bytes":200,"charge_total_bytes":300}]}`
+	var batch runtimestate.TrafficBatch
+	if err := json.Unmarshal([]byte(legacy), &batch); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewTrafficRepo(d)
+	if err := repo.RecordBatch(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	// Model a lost DB acknowledgement: replay decodes the old journal payload
+	// and submits it again. The original digest must remain identical.
+	if err := repo.RecordBatch(ctx, batch); err != nil {
+		t.Fatalf("legacy replay conflicted after lost ACK: %v", err)
+	}
+	var up, down, batches int64
+	if err := d.Pool.QueryRow(ctx, `SELECT (SELECT uplink_bytes FROM account_exit_usage WHERE account_id=$1 AND exit_id='exit' AND period='2026-10'), (SELECT downlink_bytes FROM account_exit_usage WHERE account_id=$1 AND exit_id='exit' AND period='2026-10'), (SELECT count(*) FROM traffic_batches)`, account).Scan(&up, &down, &batches); err != nil {
+		t.Fatal(err)
+	}
+	if up != 100 || down != 200 || batches != 1 {
+		t.Fatalf("legacy replay totals up=%d down=%d batches=%d", up, down, batches)
+	}
+}
+
+func TestBatchMonthlyTrafficAcrossHoursAndMonths(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	user := uuid.NewString()
+	if _, err := d.Pool.Exec(ctx, `INSERT INTO users(uuid,name) VALUES($1,'monthly-batch')`, user); err != nil {
+		t.Fatal(err)
+	}
+	u, ok, err := NewUserRepo(d).Lookup(ctx, user)
+	if err != nil || !ok {
+		t.Fatalf("lookup: ok=%v err=%v", ok, err)
+	}
+	at := time.Date(2026, 2, 1, 0, 30, 0, 0, time.UTC)
+	b := runtimestate.TrafficBatch{
+		Version:     runtimestate.TrafficBatchV2,
+		NodeID:      uuid.NewString(),
+		BatchID:     uuid.NewString(),
+		CollectedAt: at,
+	}
+	for i, sampleAt := range []time.Time{at.Add(-2 * time.Hour), at.Add(-time.Hour), at} {
+		b.Samples = append(
+			b.Samples,
+			runtimestate.Sample{
+				AccountID:     u.AccountID,
+				ExitID:        "exit",
+				ExitTag:       "to-exit-exit",
+				Period:        sampleAt.Format("2006-01"),
+				CollectedAt:   sampleAt,
+				UplinkBytes:   int64(i + 1),
+				DownlinkBytes: int64((i + 1) * 10),
+			},
+		)
+	}
+	r := NewTrafficRepo(d)
+	for range 2 {
+		if err := r.RecordBatch(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := d.Pool.Query(
+		ctx,
+		`SELECT year,month,uplink_bytes,downlink_bytes FROM monthly_traffic WHERE user_uuid=$1 ORDER BY year,month`,
+		user,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	want := [][4]int64{{2026, 1, 3, 30}, {2026, 2, 3, 30}}
+	var got [][4]int64
+	for rows.Next() {
+		var row [4]int64
+		if err := rows.Scan(&row[0], &row[1], &row[2], &row[3]); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, row)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("monthly totals: got %v want %v", got, want)
+	}
+}
 
 func TestBatchIdempotencyRotationAndDeletion(t *testing.T) {
 	d := openTestDB(t)
@@ -23,7 +237,7 @@ func TestBatchIdempotencyRotationAndDeletion(t *testing.T) {
 	}
 	at := time.Now().UTC()
 	b := runtimestate.TrafficBatch{
-		Version:     1,
+		Version:     runtimestate.TrafficBatchV2,
 		NodeID:      uuid.NewString(),
 		BatchID:     uuid.NewString(),
 		CollectedAt: at,
@@ -32,7 +246,8 @@ func TestBatchIdempotencyRotationAndDeletion(t *testing.T) {
 				AccountID:        u.AccountID,
 				ExitID:           "exit",
 				ExitTag:          "to-exit-exit",
-				Period:           at.Format("2006-01"),
+				Period:           at.Add(-2 * time.Hour).Format("2006-01"),
+				CollectedAt:      at.Add(-2 * time.Hour),
 				UplinkBytes:      100,
 				DownlinkBytes:    200,
 				ChargeTotalBytes: 1024,
@@ -55,6 +270,13 @@ func TestBatchIdempotencyRotationAndDeletion(t *testing.T) {
 		}
 	}
 	check(100, 200, 1024)
+	var bucket time.Time
+	if e = d.Pool.QueryRow(ctx, `SELECT bucket_start FROM traffic_hourly WHERE user_uuid=$1 AND exit_tag='to-exit-exit'`, user).Scan(&bucket); e != nil {
+		t.Fatal(e)
+	}
+	if !bucket.Equal(at.Add(-2 * time.Hour).Truncate(time.Hour)) {
+		t.Fatalf("hourly bucket %v, want %v", bucket, at.Add(-2*time.Hour).Truncate(time.Hour))
+	}
 	conflict := b
 	conflict.Samples = append([]runtimestate.Sample(nil), b.Samples...)
 	conflict.Samples[0].UplinkBytes++

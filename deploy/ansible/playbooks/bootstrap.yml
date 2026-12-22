@@ -1,4 +1,13 @@
 ---
+- name: Reject unaccepted tunnel recovery before bootstrap mutations
+  hosts: exits
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Verify managed tunnel recovery is absent
+      ultra_tunnel_tls_fence:
+        action: bootstrap-preflight
+        domain: "{{ ultra_tunnel_domain | default('') }}"
 - name: Verify preserved primary before application mutation
   hosts: databases
   gather_facts: false

@@ -198,7 +198,13 @@ func (r *MemberRepo) Budgets(ctx context.Context) ([]ExitBudget, error) {
 	return NewQuotaRepo(r.db).Budgets(ctx)
 }
 
-func (r *MemberRepo) routePoints(ctx context.Context, id int64, start, end time.Time, hourly bool, routes map[string]RouteTraffic) ([]RoutePoint, error) {
+func (r *MemberRepo) routePoints(
+	ctx context.Context,
+	id int64,
+	start, end time.Time,
+	hourly bool,
+	routes map[string]RouteTraffic,
+) ([]RoutePoint, error) {
 	table, stamp, bucket := "daily_route_traffic", "t.day", "t.day::text"
 	query := `SELECT ` + bucket + `,t.exit_tag,SUM(t.uplink_bytes)::bigint,SUM(t.downlink_bytes)::bigint FROM ` + table + ` t JOIN users u ON u.uuid=t.user_uuid WHERE u.enrollment_source IS NOT NULL AND ($1::bigint=0 OR u.telegram_id=$1) AND ` + stamp + ` >=$2 AND ` + stamp + ` <$3 GROUP BY 1,2 ORDER BY 1,2`
 	if hourly {

@@ -2,13 +2,13 @@ package proxy
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -33,11 +33,6 @@ func newSpliceBackend(t *testing.T) *spliceBackend {
 	backend := &spliceBackend{listener: listener}
 	t.Cleanup(func() { _ = listener.Close() })
 	return backend
-}
-
-func (b *spliceBackend) dial(ctx context.Context) (net.Conn, error) {
-	var dialer net.Dialer
-	return dialer.DialContext(ctx, "tcp", b.listener.Addr().String())
 }
 
 // serve accepts one connection at a time; onAccept reads the request head,
@@ -70,10 +65,14 @@ func (b *spliceBackend) serve(t *testing.T, onAccept func(head *http.Request, co
 func newSpliceAdmission(t *testing.T, backend *spliceBackend, upstream http.Handler) (*XHTTPAdmission, *httptest.Server) {
 	t.Helper()
 	if upstream == nil {
-		upstream = http.NotFoundHandler()
+		target, _ := url.Parse("http://" + backend.listener.Addr().String())
+		upstream = &httputil.ReverseProxy{Rewrite: func(req *httputil.ProxyRequest) {
+			req.SetURL(target)
+			req.Out.Host = req.In.Host
+			req.Out.Header.Set("X-Forwarded-For", req.In.Header.Get("X-Forwarded-For"))
+		}, FlushInterval: -1}
 	}
 	admission := NewXHTTPAdmission("/connect", 700*time.Millisecond, 4096, upstream, http.NotFoundHandler())
-	admission.SetSpliceDial(backend.dial)
 	server := httptest.NewServer(admission)
 	t.Cleanup(server.Close)
 	return admission, server
@@ -86,7 +85,7 @@ func spliceCredential(t *testing.T, admission *XHTTPAdmission) (uuid.UUID, []byt
 	return credential, append([]byte{0}, credential[:]...)
 }
 
-func TestSplicePostHeadBodyAndResponse(t *testing.T) {
+func TestAdmissionProxyPostHeadBodyAndResponse(t *testing.T) {
 	var credentialBytes atomic.Value
 	backend := newSpliceBackend(t)
 	payload := []byte("streaming payload after the VLESS prefix")
@@ -141,7 +140,7 @@ func TestSplicePostHeadBodyAndResponse(t *testing.T) {
 	}
 }
 
-func TestSpliceGetResponseStreams(t *testing.T) {
+func TestAdmissionProxyGetResponseStreams(t *testing.T) {
 	backend := newSpliceBackend(t)
 	chunks := []string{"first ", "second ", "third"}
 	backend.serve(t, func(head *http.Request, conn net.Conn, body *bufio.Reader) error {
@@ -205,7 +204,7 @@ func TestSpliceGetResponseStreams(t *testing.T) {
 	}
 }
 
-func TestSpliceFallbackWithoutDialer(t *testing.T) {
+func TestAdmissionProxyCustomUpstream(t *testing.T) {
 	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTeapot)
 	})
@@ -225,7 +224,7 @@ func TestSpliceFallbackWithoutDialer(t *testing.T) {
 	}
 }
 
-func TestSpliceRevocationClosesConns(t *testing.T) {
+func TestAdmissionProxyRevocationClosesConns(t *testing.T) {
 	backend := newSpliceBackend(t)
 	backend.serve(t, func(head *http.Request, conn net.Conn, body *bufio.Reader) error {
 		_, err := conn.Write([]byte("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"))
@@ -261,7 +260,7 @@ func TestSpliceRevocationClosesConns(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	// Revocation of the active credential must close the spliced conns.
+	// Revocation of the active credential must terminate the proxied response.
 	admission.ReplaceCredentials([]string{uuid.NewString()})
 	select {
 	case err := <-done:
@@ -269,61 +268,10 @@ func TestSpliceRevocationClosesConns(t *testing.T) {
 			t.Fatal("client copy should end with an error after revocation")
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("revocation never closed the spliced connection")
+		t.Fatal("revocation never closed the proxied connection")
 	}
 }
 
 func errSplicef(format string, args ...any) error {
 	return fmt.Errorf("splice backend: "+format, args...)
-}
-
-// BenchmarkSpliceUpload measures the h1 admission front with the splice fast
-// path active; compare with the proxy-only-h1 sub-benchmark.
-func BenchmarkSpliceUpload(b *testing.B) {
-	for _, size := range []int{1 << 10, 1 << 20} {
-		b.Run("size="+strconv.Itoa(size), func(b *testing.B) {
-			benchmarkSpliceAtSize(b, size)
-		})
-	}
-}
-
-func benchmarkSpliceAtSize(b *testing.B, payloadSize int) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { _ = listener.Close() })
-	go func() {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer func() { _ = conn.Close() }()
-				reader := bufio.NewReader(conn)
-				head, err := http.ReadRequest(reader)
-				if err != nil {
-					return
-				}
-				if _, err := io.Copy(io.Discard, io.LimitReader(reader, head.ContentLength)); err != nil {
-					b.Error(err)
-				}
-				_, _ = conn.Write([]byte("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"))
-			}(conn)
-		}
-	}()
-	upstream := http.NotFoundHandler() // splice should serve every request
-	admission := NewXHTTPAdmission("/connect", 700*time.Millisecond, 4096, upstream, http.NotFoundHandler())
-	admission.SetSpliceDial(func(ctx context.Context) (net.Conn, error) {
-		var dialer net.Dialer
-		return dialer.DialContext(ctx, "tcp", listener.Addr().String())
-	})
-	credential := uuid.New()
-	admission.ReplaceCredentials([]string{credential.String()})
-	front := httptest.NewUnstartedServer(admission)
-	front.Config.Protocols = admissionBenchH1()
-	front.Start()
-	b.Cleanup(front.Close)
-	benchAdmissionUpload(b, front.URL, "/connect", credential, payloadSize, false, true)
 }

@@ -120,7 +120,7 @@ f=job/'result.json';f.write_text(json.dumps(r));f.chmod(0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fresh, err := bootstrapOperationVariables(ctx, &installplan.InstallPlan{}, inventory, directory, root, true)
+	fresh, err := bootstrapOperationVariables(ctx, &installplan.InstallPlan{}, inventory, directory, root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,41 +152,37 @@ func TestInitialBootstrapRequiresAuthenticatedAgeSource(t *testing.T) {
 }
 
 func TestReservedBootstrapResumesOriginalAnchorVariables(t *testing.T) {
-	for _, components := range []bool{false, true} {
-		for _, withAge := range []bool{false, true} {
-			name := fmt.Sprintf("components=%v/with-age=%v", components, withAge)
-			t.Run(name, func(t *testing.T) {
-				python, err := exec.LookPath("python3")
-				if err != nil {
-					t.Skip("python3 unavailable")
-				}
-				root := githubPrivateStage(t)
-				directory, err := beginBootstrapAttempt(root)
+	for _, withAge := range []bool{false, true} {
+		name := fmt.Sprintf("with-age=%v", withAge)
+		t.Run(name, func(t *testing.T) {
+			python, err := exec.LookPath("python3")
+			if err != nil {
+				t.Skip("python3 unavailable")
+			}
+			root := githubPrivateStage(t)
+			directory, err := beginBootstrapAttempt(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inventory := map[string]any{
+				"all": map[string]any{"children": map[string]any{"exits": map[string]any{"hosts": map[string]any{}}}},
+			}
+			variables := map[string]any{"ultra_lock_directory": root, "legacy_frozen_marker": "preserved"}
+			if withAge {
+				p := bootstrapAgeReleaseFixture(t, root)
+				variables, err = bootstrapApplyVariables(p, root)
 				if err != nil {
 					t.Fatal(err)
 				}
-				inventory := map[string]any{
-					"all": map[string]any{"children": map[string]any{"exits": map[string]any{"hosts": map[string]any{}}}},
-				}
-				variables := map[string]any{"ultra_lock_directory": root, "legacy_frozen_marker": "preserved"}
-				if withAge {
-					p := bootstrapAgeReleaseFixture(t, root)
-					variables, err = bootstrapApplyVariables(p, root)
-					if err != nil {
-						t.Fatal(err)
-					}
-				}
-				operation, stage := "bootstrap", "apply"
-				if components {
-					operation, stage = "bootstrap-postgres", "bootstrap-postgres"
-					mode, _ := json.Marshal(frozenExecution{Schema: 1, BootstrapEngine: "components-v1"})
-					if err := os.WriteFile(filepath.Join(directory, "execution-mode.json"), mode, 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				anchor := filepath.Join(directory, stage)
-				stub := filepath.Join(root, "ansible-playbook")
-				source := "#!" + python + `
+			}
+			operation, stage := "bootstrap-postgres", "bootstrap-postgres"
+			mode, _ := json.Marshal(frozenExecution{Schema: 1, BootstrapEngine: "components-v1"})
+			if err := os.WriteFile(filepath.Join(directory, "execution-mode.json"), mode, 0600); err != nil {
+				t.Fatal(err)
+			}
+			anchor := filepath.Join(directory, stage)
+			stub := filepath.Join(root, "ansible-playbook")
+			source := "#!" + python + `
 import json,pathlib,sys
 job=pathlib.Path(sys.argv[-1][1:]).parent
 op=json.loads((job/'job.json').read_text())['operation']
@@ -194,68 +190,67 @@ v=json.loads((job/'variables.json').read_text())
 root=pathlib.Path(v['ultra_lock_directory'])
 with (root/'operations').open('a') as f:f.write(op+'\n')
 marker=root/'initial-anchor-failed'
-if op in ('bootstrap','bootstrap-postgres') and not marker.exists():
+if op=='bootstrap-postgres' and not marker.exists():
  marker.write_text('1')
  sys.exit(1)
 if op=='configure-bot':sys.exit(1)
 f=job/'result.json';f.write_text('{"verified":true}');f.chmod(0o600)
 `
-				if err := os.WriteFile(stub, withNormalAnsibleFailure(source), 0700); err != nil {
-					t.Fatal(err)
-				}
-				ctx, release, err := deployansible.WithOperationLock(context.Background(), root)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer release()
-				if _, err := deployansible.RunLocal(ctx, operation, inventory, variables, anchor, python, stub); err == nil {
-					t.Fatal("initial anchor failure missing")
-				}
-				original, err := os.ReadFile(filepath.Join(anchor, "request.json"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				// A legacy continuation does not require the current plan's release to be
-				// available. The frozen job, rather than a newly derived projection, owns it.
-				p := &installplan.InstallPlan{Bot: installplan.BotConfig{Enabled: true}}
-				err = applyReservedBootstrap(
-					ctx,
-					context.Background(),
-					p,
-					inventory,
-					nil,
-					directory,
-					root,
-					root,
-					python,
-					stub,
-					"human",
-					release,
-				)
-				if err == nil {
-					t.Fatal("deliberate downstream failure missing")
-				}
-				calls, readErr := os.ReadFile(filepath.Join(root, "operations"))
-				if readErr != nil {
-					t.Fatal(readErr)
-				}
-				if strings.Count(string(calls), operation+"\n") != 2 || !strings.Contains(string(calls), "configure-bot\n") {
-					t.Fatalf("original anchor did not resume: %s (%v)", calls, err)
-				}
-				resumed, readErr := os.ReadFile(filepath.Join(anchor, "request.json"))
-				if readErr != nil || !bytes.Equal(original, resumed) {
-					t.Fatal("original request changed", readErr)
-				}
-				frozen, readErr := bootstrapOperationVariables(ctx, p, inventory, directory, root, components)
-				if readErr != nil {
-					t.Fatal(readErr)
-				}
-				actual, _ := json.Marshal(frozen)
-				expected, _ := json.Marshal(variables)
-				if !bytes.Equal(actual, expected) {
-					t.Fatal("original base variables changed")
-				}
-			})
-		}
+			if err := os.WriteFile(stub, withNormalAnsibleFailure(source), 0700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, release, err := deployansible.WithOperationLock(context.Background(), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			if _, err := deployansible.RunLocal(ctx, operation, inventory, variables, anchor, python, stub); err == nil {
+				t.Fatal("initial anchor failure missing")
+			}
+			original, err := os.ReadFile(filepath.Join(anchor, "request.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A frozen continuation does not require the current plan's release to be
+			// available. The frozen job, rather than a newly derived projection, owns it.
+			p := &installplan.InstallPlan{Bot: installplan.BotConfig{Enabled: true}}
+			err = applyReservedBootstrap(
+				ctx,
+				context.Background(),
+				p,
+				inventory,
+				nil,
+				directory,
+				root,
+				root,
+				python,
+				stub,
+				"human",
+				release,
+			)
+			if err == nil {
+				t.Fatal("deliberate downstream failure missing")
+			}
+			calls, readErr := os.ReadFile(filepath.Join(root, "operations"))
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if strings.Count(string(calls), operation+"\n") != 2 || !strings.Contains(string(calls), "configure-bot\n") {
+				t.Fatalf("original anchor did not resume: %s (%v)", calls, err)
+			}
+			resumed, readErr := os.ReadFile(filepath.Join(anchor, "request.json"))
+			if readErr != nil || !bytes.Equal(original, resumed) {
+				t.Fatal("original request changed", readErr)
+			}
+			frozen, readErr := bootstrapOperationVariables(ctx, p, inventory, directory, root)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			actual, _ := json.Marshal(frozen)
+			expected, _ := json.Marshal(variables)
+			if !bytes.Equal(actual, expected) {
+				t.Fatal("original base variables changed")
+			}
+		})
 	}
 }

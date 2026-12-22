@@ -117,7 +117,8 @@ func TestReplacementPingFailureCleanupReleasesOnlyAfterVerifiedRollback(t *testi
 		{name: "verified rollback", wantCalls: []string{"stop-stage:0", "disable:0", "rollback:1", "rollback:0", "release"}},
 		{name: "stage stop uncertain", failMode: "stop-stage:0", wantError: "replacement_exit_ping_stage_stop_unverified", wantCalls: []string{"stop-stage:0"}},
 		{name: "disable uncertain", failMode: "disable:0", wantError: "replacement_exit_ping_disable_unverified", wantCalls: []string{"stop-stage:0", "disable:0"}},
-		{name: "rollback uncertain", failMode: "rollback:1", wantError: "replacement_exit_ping_rollback_unverified", wantCalls: []string{"stop-stage:0", "disable:0", "rollback:1"}},
+		{name: "rollback uncertain", failMode: "rollback:1", wantError: "replacement_exit_ping_rollback_unverified: index=1", wantCalls: []string{"stop-stage:0", "disable:0", "rollback:1", "rollback:0"}},
+		{name: "later rollback uncertain", failMode: "rollback:0", wantError: "replacement_exit_ping_rollback_unverified: index=0", wantCalls: []string{"stop-stage:0", "disable:0", "rollback:1", "rollback:0"}},
 		{name: "release uncertain", failMode: "release", wantError: "replacement_exit_ping_lease_release_unverified", wantCalls: []string{"stop-stage:0", "disable:0", "rollback:1", "rollback:0", "release"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -209,7 +210,13 @@ assert failed and p.read_text()=='foreign'
 }
 
 func TestReplacementPingPythonProgramsCompile(t *testing.T) {
-	for name, program := range map[string]string{"capture": replacementPingCaptureProgram, "exit": replacementPingExitProgram, "dispatch": replacementPingExitDispatch, "bridge": replacementPingBridgeProgram, "publication": replacementPingPublicationProgram, "status": replacementPingUnitStatusProgram, "release": replacementPingReleaseProgram} {
+	for name, program := range map[string]string{
+		"policy": replacementPingPolicyProgram, "capture": replacementPingCaptureProgram,
+		"candidate-attestation": replacementPingCandidateAttestationProgram,
+		"exit":                  replacementPingExitProgram, "dispatch": replacementPingExitDispatch,
+		"bridge": replacementPingBridgeProgram, "publication": replacementPingPublicationProgram,
+		"status": replacementPingUnitStatusProgram, "release": replacementPingReleaseProgram,
+	} {
 		t.Run(name, func(t *testing.T) {
 			command := exec.Command("python3", "-c", "import sys;compile(sys.stdin.read(),'fixture','exec')")
 			command.Stdin = strings.NewReader(program)
@@ -221,7 +228,7 @@ func TestReplacementPingPythonProgramsCompile(t *testing.T) {
 }
 
 func TestReplacementPingCaptureStrictPinPolicy(t *testing.T) {
-	for _, mode := range []string{"missing", "wildcard", "exact", "hashed", "bad-ssh"} {
+	for _, mode := range []string{"missing", "wildcard", "exact", "hashed", "bad-ssh", "same-keys", "conflicting-keys", "extra-key", "empty-operation"} {
 		t.Run(mode, func(t *testing.T) {
 			programJSON, _ := json.Marshal(replacementPingCaptureProgram)
 			fixture := `import json,sys,os,types,subprocess
@@ -230,13 +237,19 @@ source=json.loads(sys.argv[1]);d=Path(sys.argv[2]);mode=sys.argv[3];key=d/'key';
 source=source.replace('/etc/ultra-fleet/id_ed25519',str(key)).replace('/var/lib/ultra-relay/vultr',str(d/'cloud'))
 # A temporary unprivileged fixture has a different trust root. Exercise exact pin selection and strict SSH; production ancestry checks are unchanged.
 source=source.replace('for a in [p]+list(p.parents):','for a in [p]:')
-source=source.replace("r['controller_architecture']=verify_current_installer();r['controller_layout_verified']=True","r['controller_architecture']='linux-amd64';r['controller_layout_verified']=True") # Real layout/hash/architecture contract is covered separately.
 os.geteuid=lambda:0
 address='203.0.113.8';op='dab2ff42-8188-4705-9a43-2816ddf368ec';calls=[]
 fallback='' if mode=='missing' else ('*' if mode=='wildcard' else '|1|fixture|fixture' if mode=='hashed' else address)+' ssh-ed25519 AAAA\n'
+if mode in ('same-keys','conflicting-keys','extra-key','empty-operation'):
+ p=d/'cloud'/op/'known_hosts';p.parent.mkdir(parents=True);p.write_text(address+' ssh-ed25519 AAAA operation\n')
+ if mode=='empty-operation':p.write_text('')
+ if mode=='same-keys':fallback=address+' ssh-ed25519 AAAA operator\n'
+ if mode=='conflicting-keys':fallback=address+' ssh-ed25519 BBBB\n'
+ if mode=='extra-key':fallback+=address+' ssh-rsa CCCC\n'
 def run(args,**kwargs):
  calls.append(args)
- if args[0]=='ssh-keygen':return types.SimpleNamespace(returncode=0 if fallback else 1,stdout=fallback)
+ if args[0]=='ssh-keygen':
+  content=Path(args[-1]).read_text();return types.SimpleNamespace(returncode=0 if content else 1,stdout=content)
  assert args[0]=='ssh' and 'StrictHostKeyChecking=yes' in args and 'UpdateHostKeys=no' in args and 'GlobalKnownHostsFile=/dev/null' in args
  assert not any('accept-new' in a or 'Checking=no' in a for a in args)
  return types.SimpleNamespace(returncode=1 if mode=='bad-ssh' else 0)
@@ -245,8 +258,9 @@ request={'binding':'a'*64,'nodes':[{'operation_id':op,'address':address,'retaine
 sys.argv=['capture',json.dumps(request),fallback]
 failed=False
 try:exec(source,{'__name__':'fixture'})
-except ValueError as e:failed=True;assert str(e)=='exit_ping_verified_host_pin_unavailable'
-assert failed==(mode in ('missing','wildcard','bad-ssh'))
+except ValueError as e:failed=True;assert str(e) in ('exit_ping_verified_host_pin_unavailable','exit_ping_ambiguous_host_pin','exit_ping_transport_unavailable')
+assert failed==(mode in ('missing','wildcard','bad-ssh','conflicting-keys','extra-key','empty-operation'))
+if mode in ('conflicting-keys','extra-key','wildcard','empty-operation'):assert not any(call[0]=='ssh' for call in calls)
 assert key.read_bytes()==b'fixture'
 `
 			command := exec.Command("python3", "-c", fixture, string(programJSON), t.TempDir(), mode)

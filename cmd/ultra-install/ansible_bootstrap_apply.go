@@ -28,6 +28,9 @@ func applyReservedBootstrap(
 ) (returnErr error) {
 	held := true
 	verified := false
+	if _, err := bootstrapUsesComponents(directory); err != nil {
+		return err
+	}
 	if resumed, err := resumeBootstrapFinalization(ctx, p, directory, planRoot, python, executable); resumed || err != nil {
 		return err
 	}
@@ -87,11 +90,7 @@ func applyReservedBootstrap(
 			returnErr = errors.Join(returnErr, err)
 		}
 	}()
-	components, engineErr := bootstrapUsesComponents(directory)
-	if engineErr != nil {
-		return engineErr
-	}
-	operationVars, err := bootstrapOperationVariables(ctx, p, inventory, directory, stateRoot, components)
+	operationVars, err := bootstrapOperationVariables(ctx, p, inventory, directory, stateRoot)
 	if err != nil {
 		return err
 	}
@@ -106,29 +105,11 @@ func applyReservedBootstrap(
 		}
 	}
 	emitInstallEvent(format, installplan.EventStep, "", "applying Ansible bootstrap", "")
-	if p.AdoptRuntime && !components {
-		return errors.New("adoption_component_anchor_required")
-	}
 	cleanupSubscription, err := prepareFrozenBootstrapSubscription(p, inventory, directory)
 	if err != nil {
 		return err
 	}
-	if !components {
-		// An existing frozen monolithic job keeps its original implementation.
-		linked := false
-		if generation == 1 {
-			var err error
-			linked, err = completedBootstrapComponentContinuation(filepath.Join(directory, "apply"), inventory, operationVars)
-			if err != nil {
-				return err
-			}
-		}
-		if !linked {
-			if _, err := runBootstrapMutationStage(ctx, "bootstrap", inventory, operationVars, directory, "apply", generation, python, executable); err != nil {
-				return err
-			}
-		}
-	} else if err := runBootstrapComponents(ctx, inventory, operationVars, directory, generation, python, executable); err != nil {
+	if err := runBootstrapComponents(ctx, inventory, operationVars, directory, generation, python, executable); err != nil {
 		return err
 	}
 	if cleanupSubscription != nil {
@@ -255,20 +236,15 @@ func bootstrapApplyVariables(p *installplan.InstallPlan, stateRoot string) (map[
 	return variables, nil
 }
 
-// A published anchor owns its original base variables, including legacy jobs
-// created before external age assets were introduced. Reconstruct the exact
+// A published anchor owns its original base variables. Reconstruct the exact
 // request and verify its job binding before using any of those frozen inputs.
 func bootstrapOperationVariables(
 	ctx context.Context,
 	p *installplan.InstallPlan,
 	inventory map[string]any,
 	directory, stateRoot string,
-	components bool,
 ) (map[string]any, error) {
-	stage, operation := "apply", "bootstrap"
-	if components {
-		stage, operation = "bootstrap-postgres", "bootstrap-postgres"
-	}
+	stage, operation := "bootstrap-postgres", "bootstrap-postgres"
 	anchor := filepath.Join(directory, stage)
 	if _, err := os.Lstat(anchor); os.IsNotExist(err) {
 		return bootstrapApplyVariables(p, stateRoot)

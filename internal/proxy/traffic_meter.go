@@ -24,13 +24,19 @@ import (
 
 type routeMeter struct {
 	sync.Mutex
-	values   map[[2]string]*routeCount
-	store    *runtimestate.Store
-	accounts map[string]string
+	values     map[[2]string]*routeCount
+	store      *runtimestate.Store
+	accounts   map[string]string
+	configured bool
 }
 type routeCount struct {
 	up, down atomic.Int64
 	refs     int
+	buckets  map[time.Time]*routeBucket
+}
+type routeBucket struct {
+	up, down atomic.Int64
+	latest   time.Time
 }
 type meteredContext struct{}
 type measuredOutbound struct {
@@ -41,9 +47,10 @@ type measuredOutbound struct {
 	active    sync.WaitGroup
 	ctx       context.Context
 	cancel    context.CancelFunc
+	closeOnce sync.Once
+	closeDone chan struct{}
+	closeErr  error
 }
-
-const outboundDrainTimeout = 5 * time.Second
 
 type operationGate struct {
 	mu     sync.Mutex
@@ -89,23 +96,60 @@ func (m *routeMeter) acquire(user, tag string) *routeCount {
 	key := [2]string{user, tag}
 	v := m.values[key]
 	if v == nil {
-		v = &routeCount{}
+		v = &routeCount{buckets: map[time.Time]*routeBucket{}}
 		m.values[key] = v
 	}
 	v.refs++
 	return v
 }
-func (m *routeMeter) drain() map[string]map[string][2]int64 {
+func (m *routeMeter) add(count *routeCount, at time.Time, uplink bool, n int64) {
+	if m == nil || count == nil || n == 0 {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	at = at.UTC()
+	hour := at.Truncate(time.Hour)
+	m.Lock()
+	if count.buckets == nil {
+		count.buckets = map[time.Time]*routeBucket{}
+	}
+	b := count.buckets[hour]
+	if b == nil {
+		b = &routeBucket{}
+		count.buckets[hour] = b
+	}
+	if at.After(b.latest) {
+		b.latest = at
+	}
+	if uplink {
+		b.up.Add(n)
+		count.up.Add(n)
+	} else {
+		b.down.Add(n)
+		count.down.Add(n)
+	}
+	m.Unlock()
+}
+func (m *routeMeter) drainBuckets() map[string]map[string]map[time.Time][2]int64 {
 	m.Lock()
 	defer m.Unlock()
-	out := map[string]map[string][2]int64{}
+	out := map[string]map[string]map[time.Time][2]int64{}
 	for key, v := range m.values {
-		up, down := v.up.Swap(0), v.down.Swap(0)
-		if up != 0 || down != 0 {
-			if out[key[0]] == nil {
-				out[key[0]] = map[string][2]int64{}
+		for at, b := range v.buckets {
+			up, down := b.up.Swap(0), b.down.Swap(0)
+			delete(v.buckets, at)
+			if up == 0 && down == 0 {
+				continue
 			}
-			out[key[0]][key[1]] = [2]int64{up, down}
+			if out[key[0]] == nil {
+				out[key[0]] = map[string]map[time.Time][2]int64{}
+			}
+			if out[key[0]][key[1]] == nil {
+				out[key[0]][key[1]] = map[time.Time][2]int64{}
+			}
+			out[key[0]][key[1]][b.latest] = [2]int64{up, down}
 		}
 		if v.refs == 0 {
 			delete(m.values, key)
@@ -113,24 +157,42 @@ func (m *routeMeter) drain() map[string]map[string][2]int64 {
 	}
 	return out
 }
+func (m *routeMeter) drain() map[string]map[string][2]int64 {
+	buckets := m.drainBuckets()
+	out := map[string]map[string][2]int64{}
+	for account, tags := range buckets {
+		if out[account] == nil {
+			out[account] = map[string][2]int64{}
+		}
+		for tag, byTime := range tags {
+			for _, n := range byTime {
+				out[account][tag] = [2]int64{out[account][tag][0] + n[0], out[account][tag][1] + n[1]}
+			}
+		}
+	}
+	return out
+}
 
 // Close terminates streams owned by this instance, not just listening sockets.
-func (h *measuredOutbound) Close() error {
+func (h *measuredOutbound) stopAdmission() {
 	h.lifecycle.Lock()
 	h.closing = true
 	if h.cancel != nil {
 		h.cancel()
 	}
 	h.lifecycle.Unlock()
-	err := h.Handler.Close()
-	done := make(chan struct{})
-	go func() { h.active.Wait(); close(done) }()
-	select {
-	case <-done:
-		return err
-	case <-time.After(outboundDrainTimeout):
-		return errors.Join(err, errors.New("outbound operations did not stop before timeout; traffic may be lost"))
-	}
+}
+
+func (h *measuredOutbound) Close() error {
+	h.stopAdmission()
+	h.closeOnce.Do(func() {
+		h.closeDone = make(chan struct{})
+		h.closeErr = h.Handler.Close()
+		h.active.Wait()
+		close(h.closeDone)
+	})
+	<-h.closeDone
+	return h.closeErr
 }
 func (h *measuredOutbound) Dispatch(ctx context.Context, link *transport.Link) {
 	h.lifecycle.Lock()
@@ -192,20 +254,30 @@ func (h *measuredOutbound) Dispatch(ctx context.Context, link *transport.Link) {
 	defer func() { h.meter.Lock(); count.refs--; h.meter.Unlock() }()
 	gate := &operationGate{h: h, meter: h.meter, count: count}
 	defer gate.seal()
-	reader := &measuredReader{Reader: link.Reader, ctx: ctx, counter: &count.up, store: store, leaseStore: leaseStore, account: account, exit: exitID, gate: gate}
+	reader := &measuredReader{
+		Reader:     link.Reader,
+		ctx:        ctx,
+		counter:    &count.up,
+		meter:      h.meter,
+		count:      count,
+		store:      store,
+		leaseStore: leaseStore,
+		account:    account,
+		exit:       exitID,
+		gate:       gate,
+	}
 	measured := &transport.Link{Reader: reader, Writer: link.Writer}
 	if timed, ok := link.Reader.(buf.TimeoutReader); ok {
 		measured.Reader = &measuredTimeoutReader{measuredReader: reader, timed: timed}
 	}
-	// Limited flows hide the raw inbound connection from Xray. Its Linux
-	// splice can bypass buf.Writer entirely, even when the writer is wrapped.
-	if leaseStore != nil {
-		ctx = withoutSplice(ctx)
-	}
+	// Xray splice bypasses the writer and its admission gate.
+	ctx = withoutSplice(ctx)
 	// Preserve the concrete stats writer only for unrestricted flows.
 	if leaseStore != nil {
 		measured.Writer = &limitedWriter{
 			Writer:     link.Writer,
+			meter:      h.meter,
+			count:      count,
 			gate:       gate,
 			ctx:        ctx,
 			counter:    &count.down,
@@ -215,9 +287,11 @@ func (h *measuredOutbound) Dispatch(ctx context.Context, link *transport.Link) {
 			exit:       exitID,
 		}
 	} else if writer, ok := link.Writer.(*dispatcher.SizeStatWriter); ok {
-		measured.Writer = &dispatcher.SizeStatWriter{Writer: &guardedWriter{Writer: writer.Writer, gate: gate}, Counter: dualCounter{Counter: writer.Counter, extra: &count.down, gate: gate}}
+		counter := dualCounter{Counter: writer.Counter, extra: &count.down, meter: h.meter, count: count}
+		measured.Writer = &dispatcher.SizeStatWriter{Writer: &guardedWriter{Writer: writer.Writer, gate: gate, counter: counter}, Counter: passiveCounter{Counter: counter}}
 	} else {
-		measured.Writer = &dispatcher.SizeStatWriter{Writer: &guardedWriter{Writer: link.Writer, gate: gate}, Counter: guardedCounter{counter: atomicCounter{&count.down}, gate: gate}}
+		counter := guardedCounter{counter: atomicCounter{&count.down}, meter: h.meter, count: count}
+		measured.Writer = &dispatcher.SizeStatWriter{Writer: &guardedWriter{Writer: link.Writer, gate: gate, counter: counter}, Counter: passiveCounter{Counter: counter}}
 	}
 	h.Handler.Dispatch(context.WithValue(ctx, meteredContext{}, true), measured)
 }
@@ -226,6 +300,8 @@ type measuredReader struct {
 	buf.Reader
 	ctx           context.Context
 	counter       *atomic.Int64
+	meter         *routeMeter
+	count         *routeCount
 	store         *runtimestate.Store
 	leaseStore    *runtimestate.Store
 	account, exit string
@@ -247,13 +323,14 @@ func (r *measuredReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 // Reader interface does not expose a downstream socket acknowledgement.
 func (r *measuredReader) recordRead(b buf.MultiBuffer, readErr error) (buf.MultiBuffer, error) {
 	n := int64(b.Len())
-	transfer, err := beginFlowTransfer(r.ctx, r.store, r.leaseStore, r.account, r.exit, n)
+	transfer, admittedAt, err := beginFlowTransfer(r.ctx, r.store, r.leaseStore, r.account, r.exit, n)
 	if err != nil {
 		buf.ReleaseMulti(b)
 		return nil, err
 	}
 	transfer.Complete(true)
 	r.counter.Add(n)
+	r.meter.add(r.count, admittedAt, true, n)
 	return b, readErr
 }
 func (r *measuredReader) Interrupt()   { _ = common.Interrupt(r.Reader) }
@@ -284,39 +361,43 @@ func (c atomicCounter) Add(v int64) int64 { return c.n.Add(v) - v }
 type dualCounter struct {
 	stats.Counter
 	extra *atomic.Int64
-	gate  *operationGate
+	meter *routeMeter
+	count *routeCount
 }
 
 func (c dualCounter) Add(v int64) int64 {
-	c.gate.mu.Lock()
-	defer c.gate.mu.Unlock()
-	if c.gate.sealed {
-		return c.Counter.Value()
-	}
 	c.extra.Add(v)
+	if c.meter != nil {
+		c.meter.add(c.count, time.Now().UTC(), false, v)
+	}
 	return c.Counter.Add(v)
 }
 
 type guardedCounter struct {
 	counter atomicCounter
-	gate    *operationGate
+	meter   *routeMeter
+	count   *routeCount
 }
 
 func (c guardedCounter) Value() int64      { return c.counter.Value() }
 func (c guardedCounter) Set(v int64) int64 { return c.counter.Set(v) }
 func (c guardedCounter) Add(v int64) int64 {
-	c.gate.mu.Lock()
-	defer c.gate.mu.Unlock()
-	if c.gate.sealed {
-		return c.counter.Value()
+	result := c.counter.Add(v)
+	if c.meter != nil {
+		c.meter.add(c.count, time.Now().UTC(), false, v)
 	}
-	return c.counter.Add(v)
+	return result
 }
 
 type guardedWriter struct {
 	buf.Writer
-	gate *operationGate
+	gate    *operationGate
+	counter stats.Counter
 }
+
+type passiveCounter struct{ stats.Counter }
+
+func (c passiveCounter) Add(int64) int64 { return c.Value() }
 
 func (w *guardedWriter) WriteMultiBuffer(b buf.MultiBuffer) error {
 	if !w.gate.begin() {
@@ -324,16 +405,44 @@ func (w *guardedWriter) WriteMultiBuffer(b buf.MultiBuffer) error {
 		return context.Canceled
 	}
 	defer w.gate.end()
+	w.counter.Add(int64(b.Len()))
 	return w.Writer.WriteMultiBuffer(b)
 }
 func (w *guardedWriter) Interrupt()   { _ = common.Interrupt(w.Writer) }
 func (w *guardedWriter) Close() error { return common.Close(w.Writer) }
 func attachRouteMeter(inst *core.Instance, meter *routeMeter) error {
 	manager, ok := inst.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !ok {
-		return nil
+	if !ok || manager == nil {
+		return errors.New("missing outbound manager")
 	}
 	handlers := manager.ListHandlers(context.Background())
+	meter.Lock()
+	configured := meter.configured
+	meter.Unlock()
+	if configured {
+		if err := requireTaggedOutbounds(manager); err != nil {
+			return err
+		}
+	}
+	// Xray clears the default on removal and assigns the next added handler.
+	// ListHandlers iterates a map, so replace the original default first.
+	defaultHandler := manager.GetDefaultHandler()
+	if defaultHandler == nil && len(handlers) != 0 {
+		return errors.New("missing default outbound handler")
+	}
+	if defaultHandler != nil && defaultHandler.Tag() != "" {
+		found := false
+		for i, h := range handlers {
+			if h.Tag() == defaultHandler.Tag() {
+				handlers[0], handlers[i] = handlers[i], handlers[0]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("default outbound handler not listed")
+		}
+	}
 	// RemoveHandler does not close the handler in the pinned Xray. Replace before Start.
 	for _, h := range handlers {
 		if h.Tag() == "" {
@@ -346,6 +455,15 @@ func attachRouteMeter(inst *core.Instance, meter *routeMeter) error {
 		if e := manager.AddHandler(context.Background(), &measuredOutbound{Handler: h, meter: meter, ctx: ctx, cancel: cancel}); e != nil {
 			cancel()
 			return e
+		}
+	}
+	return nil
+}
+
+func requireTaggedOutbounds(manager outbound.Manager) error {
+	for _, h := range manager.ListHandlers(context.Background()) {
+		if h.Tag() == "" {
+			return errors.New("accounting requires tagged outbounds")
 		}
 	}
 	return nil
@@ -377,12 +495,15 @@ func (m *routeMeter) configure(store *runtimestate.Store, users []auth.User) err
 	m.Lock()
 	m.store = store
 	m.accounts = accounts
+	m.configured = true
 	m.Unlock()
 	return nil
 }
 
 type limitedWriter struct {
 	buf.Writer
+	meter         *routeMeter
+	count         *routeCount
 	gate          *operationGate
 	ctx           context.Context
 	counter       *atomic.Int64
@@ -400,7 +521,7 @@ func (w *limitedWriter) WriteMultiBuffer(b buf.MultiBuffer) error {
 		defer w.gate.end()
 	}
 	n := int64(b.Len())
-	transfer, err := beginFlowTransfer(w.ctx, w.store, w.leaseStore, w.account, w.exit, n)
+	transfer, admittedAt, err := beginFlowTransfer(w.ctx, w.store, w.leaseStore, w.account, w.exit, n)
 	if err != nil {
 		buf.ReleaseMulti(b)
 		return err
@@ -410,6 +531,7 @@ func (w *limitedWriter) WriteMultiBuffer(b buf.MultiBuffer) error {
 	err = w.Writer.WriteMultiBuffer(b)
 	transfer.Complete(true)
 	w.counter.Add(n)
+	w.meter.add(w.count, admittedAt, false, n)
 	return err
 }
 func (w *limitedWriter) Interrupt()   { _ = common.Interrupt(w.Writer) }
@@ -425,20 +547,27 @@ func withoutSplice(ctx context.Context) context.Context {
 	return ctx
 }
 
-func beginFlowTransfer(ctx context.Context, store, leaseStore *runtimestate.Store, account, exit string, n int64) (runtimestate.Transfer, error) {
+func beginFlowTransfer(
+	ctx context.Context,
+	store, leaseStore *runtimestate.Store,
+	account, exit string,
+	n int64,
+) (runtimestate.Transfer, time.Time, error) {
 	if n == 0 {
-		return runtimestate.Transfer{}, nil
+		return runtimestate.Transfer{}, time.Time{}, nil
 	}
 	if store == nil {
 		if leaseStore != nil {
-			return runtimestate.Transfer{}, leaseStore.ValidateTransferAuthorization(account)
+			at, err := leaseStore.ValidateTransferAuthorizationAt(account)
+			return runtimestate.Transfer{}, at, err
 		}
-		return runtimestate.Transfer{}, nil
+		return runtimestate.Transfer{}, time.Time{}, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return store.BeginTransfer(ctx, account, exit, n)
+	transfer, err := store.BeginTransfer(ctx, account, exit, n)
+	return transfer, transfer.AdmissionTime(), err
 }
 
 // DrainAccountTraffic uses immutable owner identifiers, including streams whose
@@ -457,4 +586,22 @@ func (r *Runner) DrainAccountTraffic() map[string]map[string][2]int64 {
 		return nil
 	}
 	return m.drain()
+}
+
+// DrainAccountTrafficBuckets groups by UTC admission hour, keyed by the latest
+// admission in each bucket. The aggregate drain remains for older collectors.
+func (r *Runner) DrainAccountTrafficBuckets() map[string]map[string]map[time.Time][2]int64 {
+	r.mu.Lock()
+	m := r.meter
+	r.mu.Unlock()
+	if m == nil {
+		return nil
+	}
+	m.Lock()
+	configured := m.store != nil
+	m.Unlock()
+	if !configured {
+		return nil
+	}
+	return m.drainBuckets()
 }

@@ -139,25 +139,23 @@ build-install-linux-arm64:
 build-bot-linux-arm64:
 	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o $(BOT_BINARY)-linux-arm64 ./cmd/ultra-bot
 
-release-dist: ansible-dist build-client-release build-linux-amd64 build-install-linux-amd64 build-bot-linux-amd64 build-linux-arm64 build-install-linux-arm64 build-bot-linux-arm64
-	mkdir -p dist
-	cp $(BINARY)-linux-amd64 $(INSTALL_BINARY)-linux-amd64 $(BOT_BINARY)-linux-amd64 \
-	   $(BINARY)-linux-arm64 $(INSTALL_BINARY)-linux-arm64 $(BOT_BINARY)-linux-arm64 \
-	   ultra-client-linux-amd64 ultra-client-linux-arm64 deploy/mobile-bootstrap.sh scripts/ssh-direct-socket.py dist/
-	tar -czf dist/ultra-recovery.tar.gz -C deploy/recovery $$(cd deploy/recovery && find . -maxdepth 1 -type f \( -name "*.py" -o -name "*.service" -o -name "*.timer" -o -name "ssh_policy.json" \) ! -name "test_*" ! -name "vm_*" ! -name "test-*" -printf "%f\n" | sort)
-	(cd dist && sha256sum \
-	   $(BINARY)-linux-amd64 $(INSTALL_BINARY)-linux-amd64 $(BOT_BINARY)-linux-amd64 \
-	   $(BINARY)-linux-arm64 $(INSTALL_BINARY)-linux-arm64 $(BOT_BINARY)-linux-arm64 \
-	   ultra-client-linux-amd64 ultra-client-linux-arm64 ultra-recovery.tar.gz mobile-bootstrap.sh ssh-direct-socket.py \
-	   ultra-ansible.tar.gz ultra-ansible-runtime-linux-amd64.tar.gz ultra-ansible-runtime-linux-arm64.tar.gz > checksums.txt)
-	scripts/build-release-manifest.sh dist "$$(git describe --tags --always --dirty 2>/dev/null || true)"
+release-dist:
+	python3 scripts/build-release.py
 
 clean:
-	rm -f $(BINARY) $(BINARY)-linux-amd64 $(BINARY)-linux-arm64 \
-	      $(INSTALL_BINARY) $(INSTALL_BINARY)-linux-amd64 $(INSTALL_BINARY)-linux-arm64 \
-	      $(BOT_BINARY) $(BOT_BINARY)-linux-amd64 $(BOT_BINARY)-linux-arm64 \
-	      ultra-client-linux-amd64 ultra-client-linux-arm64
-	rm -rf dist
+	@test "$$(pwd -P)" = "$$(cd -- "$$(dirname -- '$(abspath $(firstword $(MAKEFILE_LIST)))')" && pwd -P)" || { echo 'clean requires the Makefile directory as cwd' >&2; exit 1; }
+	flock .release-publish.lock sh -ec 'rm -f ultra-relay ultra-relay-linux-amd64 ultra-relay-linux-arm64 \
+	      ultra-install ultra-install-linux-amd64 ultra-install-linux-arm64 \
+	      ultra-bot ultra-bot-linux-amd64 ultra-bot-linux-arm64 \
+	      ultra-client ultra-bench ultra-client-linux-amd64 ultra-client-linux-arm64; \
+	      if [ ! -L dist ]; then rm -f dist/release-manifest.json dist/release-manifest.json.minisig dist/checksums.txt.minisig dist/checksums.txt \
+	        dist/ultra-relay-linux-amd64 dist/ultra-relay-linux-arm64 \
+	        dist/ultra-install-linux-amd64 dist/ultra-install-linux-arm64 \
+	        dist/ultra-bot-linux-amd64 dist/ultra-bot-linux-arm64 \
+	        dist/ultra-client-linux-amd64 dist/ultra-client-linux-arm64 \
+	        dist/ultra-recovery.tar.gz dist/ultra-ansible.tar.gz \
+	        dist/ultra-ansible-runtime-linux-amd64.tar.gz dist/ultra-ansible-runtime-linux-arm64.tar.gz \
+	        dist/mobile-bootstrap.sh dist/ssh-direct-socket.py; fi'
 
 .PHONY: build-client
 build-client:
@@ -190,14 +188,12 @@ build-client-release:
 .PHONY: ansible-dist test-ansible test-ansible-exit test-replacement-ssh
 
 ansible-dist:
-	mkdir -p dist
-	python3 scripts/build-ansible-bundle.py --output dist/ultra-ansible.tar.gz
-	python3 scripts/manual-deploy-runtime.py --architecture amd64 --output dist/ultra-ansible-runtime-linux-amd64.tar.gz
-	python3 scripts/manual-deploy-runtime.py --architecture arm64 --output dist/ultra-ansible-runtime-linux-arm64.tar.gz
+	python3 scripts/build-release.py --ansible-only
 
 test-ansible:
 	python3 scripts/generate-ansible-ssh-policy.py --check
 	python3 scripts/test-ansible-ssh-policy.py
+	python3 scripts/test-bridge-cpu-weight.py
 	python3 scripts/test-ansible-exit-driver.py
 	python3 scripts/test-ansible-controller-process.py
 	python3 scripts/test-ansible-controller-fence.py
@@ -214,7 +210,9 @@ test-ansible:
 	python3 scripts/test-subscription-key-projection.py
 	python3 scripts/test-ansible-runtime-effects.py
 	python3 scripts/test-ansible-release-retention.py
+	python3 scripts/test-ansible-retire-auto-upgrade.py
 	python3 scripts/test-ansible-ingress.py
+	python3 scripts/test-ingress-existing-lineages.py
 	python3 scripts/test-ansible-retire-experiment.py
 	python3 scripts/test-ansible-ingress-probe.py
 	python3 scripts/test-ansible-adopt-baseline.py
@@ -245,6 +243,8 @@ deploy-build:
 
 test-manual-deploy:
 	python3 scripts/test-manual-deploy.py
+	python3 deploy/manual-update/test_activate.py
+	python3 deploy/manual-update/test_stage.py
 
 # Offline operator/recovery scripts are explicitly gated; Docker checks stay separate.
 .PHONY: test-operator

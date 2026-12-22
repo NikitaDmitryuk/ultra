@@ -6,8 +6,32 @@ import (
 	"net"
 	"testing"
 
+	clog "github.com/xtls/xray-core/common/log"
 	_ "github.com/xtls/xray-core/main/distro/all"
 )
+
+func TestValidateJSONPreservesActiveGlobalLogger(t *testing.T) {
+	var r Runner
+	active := []byte(`{"log":{"loglevel":"error"},"outbounds":[{"protocol":"freedom","tag":"direct"}]}`)
+	candidate := []byte(`{"log":{"loglevel":"debug"},"outbounds":[{"protocol":"freedom","tag":"direct"}]}`)
+	if err := r.StartJSON(active); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	severity := clog.GetSeverity()
+	if err := r.ValidateJSON(candidate); err != nil {
+		t.Fatal(err)
+	}
+	if got := clog.GetSeverity(); got != severity {
+		t.Fatalf("validation replaced active global logger: %v -> %v", severity, got)
+	}
+	if err := r.Reload(active); err != nil {
+		t.Fatal(err)
+	}
+	if got := clog.GetSeverity(); got != severity {
+		t.Fatal("unchanged reload retained candidate logger")
+	}
+}
 
 func TestRunnerMinimalVLESS(t *testing.T) {
 	const cfg = `{

@@ -432,6 +432,16 @@ func (b *Bot) handleUserTrafficTimeline(w http.ResponseWriter, r *http.Request) 
 	if bucket == "" {
 		bucket = defaultTrafficBucketForWindow(window)
 	}
+	// Older clients requested five-minute buckets, but traffic is stored hourly.
+	if bucket == "5m" {
+		bucket = "1h"
+	}
+	switch bucket {
+	case "1h", "6h", "1d":
+	default:
+		http.Error(w, "bad bucket", http.StatusBadRequest)
+		return
+	}
 	points, err := b.teleRepo.TrafficTimelineByBuckets(r.Context(), uuid, window, bucket)
 	if err != nil {
 		b.log.Error("load traffic timeline", "uuid", uuid, "err", err)
@@ -532,6 +542,7 @@ func (b *Bot) handleUserLeak(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *Bot) handleGetUserConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if _, ok := b.mustAdmin(w, r); !ok {
 		return
 	}
@@ -546,7 +557,7 @@ func (b *Bot) handleGetUserConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := b.adminGet(r.Context(), path)
 	if err != nil {
-		b.log.Error("admin GET /client", "uuid", uuid, "err", err)
+		b.log.Error("admin client export unavailable")
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
@@ -989,8 +1000,6 @@ func defaultBucketForWindow(window time.Duration) string {
 
 func defaultTrafficBucketForWindow(window time.Duration) string {
 	switch {
-	case window <= time.Hour:
-		return "5m"
 	case window <= 24*time.Hour:
 		return "1h"
 	case window <= 7*24*time.Hour:

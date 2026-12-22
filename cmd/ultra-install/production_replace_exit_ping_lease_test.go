@@ -15,7 +15,7 @@ func TestReplacementPingStageLeaseCleanup(t *testing.T) {
 		"status":  replacementPingUnitStatusProgram,
 		"release": replacementPingReleaseProgram,
 	})
-	for _, scenario := range []string{"persisted-failure", "stop-during-acquire", "dispatcher-killed", "stop-before-dispatch"} {
+	for _, scenario := range []string{"persisted-failure", "stop-during-acquire", "dispatcher-killed", "stop-before-dispatch", "stop-before-publish"} {
 		t.Run(scenario, func(t *testing.T) {
 			command := exec.Command("python3", "-c", replacementPingStageLeaseFixture, string(programs), t.TempDir(), scenario)
 			if out, err := command.CombinedOutput(); err != nil {
@@ -71,7 +71,7 @@ ns={'__name__':'fixture'};exec(status,ns)
 ns['subprocess']=types.SimpleNamespace(run=lambda *a,**k:types.SimpleNamespace(returncode=0,stdout='LoadState=not-found\nActiveState=inactive\n'))
 def stop():ns['stop_worker']('publication','stage',binding)
 def observe():return ns['observe']('publication','stop-stage',binding,1)
-def start():return subprocess.Popen([sys.executable,str(driver),json.dumps(r),'stage','0'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+def start(mode='stage'):return subprocess.Popen([sys.executable,str(driver),json.dumps(r),mode,'0'],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
 def wait_file(p):
  deadline=time.monotonic()+5
  while not p.exists():
@@ -95,6 +95,9 @@ if scenario=='persisted-failure':
  (root/'fail').touch();p=start();finish(p,'exit_ping_topology_lease_failed');assert (root/'lease').exists();stop();cleanup()
 elif scenario=='stop-before-dispatch':
  stop();assert observe()['verified'];p=start();finish(p);assert not (root/'acquiring').exists() and not (root/'lease').exists()
+elif scenario=='stop-before-publish':
+ ns['stop_worker']('publication','publish',binding);assert ns['observe']('publication','stop-publish',binding,1)['verified']
+ p=start('publish');finish(p,'exit_ping_publish_cancelled');assert not (d/'publication-publish.json').exists()
 else:
  (root/'block').touch();p=start()
  try:

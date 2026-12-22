@@ -99,6 +99,79 @@ pathlib.Path(LOG).write_text('inspect-bootstrap\n')
 	if err := os.WriteFile(executable, []byte("#!"+python+"\n"+fake), 0700); err != nil {
 		t.Fatal(err)
 	}
+	for _, cached := range []bool{false, true} {
+		t.Run(strconv.FormatBool(cached), func(t *testing.T) {
+			state := filepath.Join(t.TempDir(), "state")
+			if err := ensurePrivateBootstrapDirectory(state); err != nil {
+				t.Fatal(err)
+			}
+			var resumedPlan installplan.InstallPlan
+			if err := json.Unmarshal(raw, &resumedPlan); err != nil {
+				t.Fatal(err)
+			}
+			if err := installplan.ValidateBootstrapPlan(&resumedPlan); err != nil {
+				t.Fatal(err)
+			}
+			if err := preflightAutomation(&resumedPlan); err != nil {
+				t.Fatal(err)
+			}
+			identity, err := json.Marshal(&resumedPlan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(identity)
+			root := filepath.Join(state, "bootstrap-"+hex.EncodeToString(sum[:]))
+			if err := ensurePrivateBootstrapDirectory(root); err != nil {
+				t.Fatal(err)
+			}
+			attempt, err := beginBootstrapAttempt(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = freezeLifecycleExecution(&resumedPlan, attempt, state); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.Mkdir(filepath.Join(attempt, "apply"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(attempt, "apply", "job.json"), []byte(`{}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if cached {
+				completion, err := json.Marshal(
+					operatorCompletion{
+						Schema:      1,
+						Path:        attempt,
+						ID:          lifecycleID(attempt),
+						Kind:        "bootstrap",
+						Version:     p.Automation.Version,
+						Commit:      strings.Repeat("a", 40),
+						ManifestSHA: strings.Repeat("b", 64),
+					},
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = os.WriteFile(filepath.Join(attempt, operatorCompletionFile), completion, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestPublishedApplyPreflightProcess$")
+			cmd.Env = append(
+				os.Environ(),
+				"ULTRA_PREFLIGHT_TEST_PLAN="+plan,
+				"ULTRA_ANSIBLE_EXECUTABLE="+executable,
+				"ULTRA_INSTALL_STATE_DIR="+state,
+			)
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "bootstrap_engine_conflicts_with_legacy_job") {
+				t.Fatalf("expected engine conflict before finalization, got %v: %s", err, out)
+			}
+			if _, err := os.Stat(log); !os.IsNotExist(err) {
+				t.Fatalf("Ansible unexpectedly invoked: %v", err)
+			}
+		})
+	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestPublishedApplyPreflightProcess$")
 	cmd.Env = append(
 		os.Environ(),

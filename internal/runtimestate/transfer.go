@@ -54,6 +54,7 @@ type transferRecord struct {
 	keys                  []string
 	account, exit, period string
 	n                     int64
+	admittedAt            time.Time
 }
 
 func (s *Store) startTransfers() {
@@ -121,7 +122,7 @@ func (s *Store) refreshTransferPolicyLocked() {
 	a.exits = s.quotaExits
 	a.confirmed = s.snapshotConfirmedAt
 	a.err = errors.Join(err, s.snapshotErr, s.quotaIndexErr)
-	a.journalFull = s.journalErr != nil || s.journalSize >= MaxPendingBytes-1024*1024
+	a.journalFull = s.journalErr != nil || len(s.journalRejected) != 0 || s.journalSize >= MaxPendingBytes-1024*1024
 	if hadError || a.err != nil || wasFull != a.journalFull {
 		a.signalChanged()
 	}
@@ -277,7 +278,7 @@ func (a *transferAccounting) admit(account, exit, period string, n int64, now ti
 	if left < n || sharedLeft < n || personal.PoolScope != global.PoolScope {
 		return Transfer{}, ErrQuota
 	}
-	record := &transferRecord{keys: []string{u, g}, account: account, exit: exit, period: period, n: n}
+	record := &transferRecord{keys: []string{u, g}, account: account, exit: exit, period: period, n: n, admittedAt: now.UTC()}
 	t := Transfer{accounting: a, record: record}
 	if personal.PoolScope != "" {
 		id := ProviderPoolID(personal.PoolScope)
@@ -306,6 +307,15 @@ func (a *transferAccounting) admit(account, exit, period string, n int64, now ti
 		a.active[record] = struct{}{}
 	}
 	return t, nil
+}
+
+// AdmissionTime is the trusted time at which this buffer was authorized.
+// Callers use it for traffic attribution, not for quota calculation.
+func (t Transfer) AdmissionTime() time.Time {
+	if t.record == nil {
+		return time.Time{}
+	}
+	return t.record.admittedAt
 }
 
 // BeginTransfer admits a buffer without waiting for bbolt in the ordinary
@@ -344,23 +354,30 @@ func (s *Store) BeginTransfer(ctx context.Context, account, exit string, n int64
 // ValidateTransferAuthorization gates bridge-local direct traffic against the
 // same in-memory policy without charging an exit.
 func (s *Store) ValidateTransferAuthorization(account string) error {
+	_, err := s.ValidateTransferAuthorizationAt(account)
+	return err
+}
+
+// ValidateTransferAuthorizationAt is the direct-route counterpart of
+// BeginTransfer. It returns the admission time without reserving bytes.
+func (s *Store) ValidateTransferAuthorizationAt(account string) (time.Time, error) {
 	a := s.transfers
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := s.now()
 	if err := a.validateLease(now); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if a.journalFull {
-		return ErrJournalFull
+		return time.Time{}, ErrJournalFull
 	}
 	period := now.UTC().Format("2006-01")
 	for _, exit := range a.exits[quotaAuthorizationKey{account: account, period: period}] {
 		if _, err := a.admit(account, exit, period, 1, now, false); err == nil {
-			return nil
+			return now.UTC(), nil
 		}
 	}
-	return ErrQuota
+	return time.Time{}, ErrQuota
 }
 
 func (t Transfer) Complete(delivered bool) {
@@ -493,7 +510,7 @@ func (s *Store) flushTransfersLocked() error {
 func (s *Store) updateTransferJournalStatus() {
 	if a := s.transfers; a != nil {
 		a.mu.Lock()
-		full := s.journalErr != nil || s.journalSize >= MaxPendingBytes-1024*1024
+		full := s.journalErr != nil || len(s.journalRejected) != 0 || s.journalSize >= MaxPendingBytes-1024*1024
 		if full != a.journalFull {
 			a.journalFull = full
 			a.signalChanged()

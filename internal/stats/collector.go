@@ -1,4 +1,4 @@
-// Package stats polls the in-process Xray stats API and persists traffic deltas to PostgreSQL.
+// Package stats checkpoints measured traffic and replays durable batches to PostgreSQL.
 package stats
 
 import (
@@ -13,9 +13,6 @@ import (
 	"github.com/google/uuid"
 
 	xraystats "github.com/xtls/xray-core/features/stats"
-
-	"github.com/NikitaDmitryuk/ultra/internal/auth"
-	"github.com/NikitaDmitryuk/ultra/internal/db"
 )
 
 // XrayInstance is the subset of proxy.Runner used by the collector.
@@ -27,24 +24,24 @@ type XrayInstance interface {
 
 // TrafficDB is the subset of db.TrafficRepo used by the collector.
 type TrafficDB interface {
-	RecordSamples(ctx context.Context, samples []db.TrafficSample) error
+	BatchReceiver
 	PruneOldSamples(ctx context.Context, retention time.Duration) (int64, error)
+}
+
+// BatchReceiver validates a replay snapshot and commits individual batches.
+type BatchReceiver interface {
+	PreflightBatches(ctx context.Context, batches []runtimestate.TrafficBatch) error
+	RecordBatch(ctx context.Context, batch runtimestate.TrafficBatch) error
 }
 
 // SampleRetention is how long raw traffic_stats rows are kept before pruning.
 // Monthly aggregates in monthly_traffic are unaffected and kept indefinitely.
 const SampleRetention = 60 * 24 * time.Hour // 60 days
 
-// UserLister provides the current active user list.
-type UserLister interface {
-	List() []auth.User
-}
-
-// Collector periodically reads per-user traffic counters from Xray and writes deltas to DB.
+// Collector periodically checkpoints measured traffic for durable replay.
 type Collector struct {
 	xray     XrayInstance
 	traffic  TrafficDB
-	users    UserLister
 	interval time.Duration
 	log      *slog.Logger
 
@@ -58,20 +55,17 @@ type Collector struct {
 	closeErr    error
 }
 
-// New creates a Collector. interval is how often to poll (minimum 10 s).
-func New(xray XrayInstance, traffic TrafficDB, users UserLister, interval time.Duration, log *slog.Logger) *Collector {
-	if interval < 10*time.Second {
-		interval = 60 * time.Second
-	}
+// NewDurable checkpoints independently of PostgreSQL availability every five seconds.
+func NewDurable(xray XrayInstance, traffic TrafficDB, state *runtimestate.Store, log *slog.Logger) *Collector {
 	if log == nil {
 		log = slog.Default()
 	}
 	return &Collector{
 		xray:     xray,
 		traffic:  traffic,
-		users:    users,
-		interval: interval,
+		interval: 5 * time.Second,
 		log:      log,
+		state:    state,
 		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
 	}
@@ -91,11 +85,9 @@ func (c *Collector) Close() error {
 
 func (c *Collector) loop() {
 	defer close(c.done)
-	if c.state != nil {
-		workerDone := make(chan struct{})
-		go func() { defer close(workerDone); c.replayLoop() }()
-		defer func() { <-workerDone }()
-	}
+	workerDone := make(chan struct{})
+	go func() { defer close(workerDone); c.replayLoop() }()
+	defer func() { <-workerDone }()
 	t := time.NewTicker(c.interval)
 	defer t.Stop()
 	prune := time.NewTicker(time.Minute)
@@ -105,23 +97,16 @@ func (c *Collector) loop() {
 	for {
 		select {
 		case <-c.stop:
-			if c.state != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				c.closeErr = c.Checkpoint(ctx)
-				cancel()
-			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			c.closeErr = c.Checkpoint(ctx)
+			cancel()
 			return
-		case now := <-t.C:
-			if c.state != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				if err := c.Checkpoint(ctx); err != nil {
-					c.log.Warn("stats: checkpoint failed", "err", err)
-				}
-
-				cancel()
-			} else {
-				c.collect(now)
+		case <-t.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := c.Checkpoint(ctx); err != nil {
+				c.log.Warn("stats: checkpoint failed", "err", err)
 			}
+			cancel()
 		case <-prune.C:
 			c.prune()
 		}
@@ -147,90 +132,6 @@ func (c *Collector) prune() {
 	}
 }
 
-// collect reads Xray traffic counters for every active user, resets them to zero (delta model),
-// and writes non-zero samples to the database.
-func (c *Collector) collect(at time.Time) {
-	sm := c.xray.GetStatsManager()
-	if sm == nil {
-		return
-	}
-
-	users := c.users.List()
-	if all, ok := c.users.(interface{ ListAll() []auth.User }); ok {
-		users = all.ListAll()
-	}
-	var measured map[string]map[string][2]int64
-	meter, hasMeter := c.xray.(interface {
-		DrainRouteTraffic() map[string]map[string][2]int64
-	})
-	if hasMeter {
-		measured = meter.DrainRouteTraffic()
-	}
-	samples := make([]db.TrafficSample, 0, len(users))
-
-	for _, u := range users {
-		if u.UUID == "" || (u.Kind != "" && u.Kind != "vless") {
-			continue
-		}
-		upKey := "user>>>" + u.UUID + ">>>traffic>>>uplink"
-		downKey := "user>>>" + u.UUID + ">>>traffic>>>downlink"
-
-		var upBytes, downBytes int64
-		if cnt := sm.GetCounter(upKey); cnt != nil {
-			upBytes = cnt.Set(0) // atomic swap: read current value and reset to 0
-		}
-		if cnt := sm.GetCounter(downKey); cnt != nil {
-			downBytes = cnt.Set(0)
-		}
-
-		for _, route := range u.Routes {
-			if cnt := sm.GetCounter("user>>>" + route.UUID + ">>>traffic>>>uplink"); cnt != nil {
-				upBytes += cnt.Set(0)
-			}
-			if cnt := sm.GetCounter("user>>>" + route.UUID + ">>>traffic>>>downlink"); cnt != nil {
-				downBytes += cnt.Set(0)
-			}
-		}
-		if hasMeter {
-			credentials := []string{u.UUID}
-			for _, route := range u.Routes {
-				credentials = append(credentials, route.UUID)
-			}
-			for _, credential := range credentials {
-				for tag, bytes := range measured[credential] {
-					samples = append(
-						samples,
-						db.TrafficSample{UserUUID: u.UUID, CollectedAt: at, UplinkBytes: bytes[0], DownlinkBytes: bytes[1], ExitTag: tag},
-					)
-				}
-			}
-			continue
-		}
-		samples = append(samples, db.TrafficSample{
-			UserUUID:      u.UUID,
-			CollectedAt:   at,
-			UplinkBytes:   upBytes,
-			DownlinkBytes: downBytes,
-		})
-	}
-
-	if len(samples) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := c.traffic.RecordSamples(ctx, samples); err != nil {
-		c.log.Warn("stats: failed to record traffic samples", "err", err)
-	}
-}
-
-// NewDurable checkpoints independently of PostgreSQL availability every five seconds.
-func NewDurable(xray XrayInstance, traffic TrafficDB, users UserLister, state *runtimestate.Store, log *slog.Logger) *Collector {
-	c := New(xray, traffic, users, time.Minute, log)
-	c.interval = 5 * time.Second
-	c.state = state
-	return c
-}
 func (c *Collector) SetTrafficDB(traffic TrafficDB) { c.mu.Lock(); c.traffic = traffic; c.mu.Unlock() }
 
 // Checkpoint retains a drained batch in memory on a disk error; it never drains twice.
@@ -257,14 +158,52 @@ func (c *Collector) checkpoint(ctx context.Context, full bool) error {
 		c.pendingFull = false
 	}
 	meter, ok := c.xray.(interface {
-		DrainAccountTraffic() map[string]map[string][2]int64
+		DrainAccountTrafficBuckets() map[string]map[string]map[time.Time][2]int64
 	})
 	if !ok {
-		return errors.New("route traffic meter required")
+		legacy, legacyOK := c.xray.(interface {
+			DrainAccountTraffic() map[string]map[string][2]int64
+		})
+		if !legacyOK {
+			return errors.New("route traffic meter required")
+		}
+		return c.appendCheckpoint(full, c.legacyBatch(legacy.DrainAccountTraffic()))
 	}
+	measured := meter.DrainAccountTrafficBuckets()
+	batch := runtimestate.TrafficBatch{
+		Version:     runtimestate.TrafficBatchV1,
+		NodeID:      c.state.NodeID(),
+		BatchID:     uuid.NewString(),
+		CollectedAt: time.Now().UTC(),
+	}
+	for account, tags := range measured {
+		for tag, byHour := range tags {
+			for admittedAt, n := range byHour {
+				if n[0] == 0 && n[1] == 0 {
+					continue
+				}
+				batch.Version = runtimestate.TrafficBatchV2
+				admittedAt = admittedAt.UTC()
+				batch.Samples = append(batch.Samples, runtimestate.Sample{
+					AccountID: account, ExitID: exitIDFromOutboundTag(tag), ExitTag: tag,
+					Period: admittedAt.Format("2006-01"), CollectedAt: admittedAt,
+					UplinkBytes: n[0], DownlinkBytes: n[1],
+				})
+			}
+		}
+	}
+	return c.appendCheckpoint(full, batch)
+}
+
+func (c *Collector) legacyBatch(measured map[string]map[string][2]int64) runtimestate.TrafficBatch {
 	at := time.Now().UTC()
-	batch := runtimestate.TrafficBatch{Version: 1, NodeID: c.state.NodeID(), BatchID: uuid.NewString(), CollectedAt: at}
-	for account, tags := range meter.DrainAccountTraffic() {
+	batch := runtimestate.TrafficBatch{
+		Version:     runtimestate.TrafficBatchV1,
+		NodeID:      c.state.NodeID(),
+		BatchID:     uuid.NewString(),
+		CollectedAt: at,
+	}
+	for account, tags := range measured {
 		for tag, n := range tags {
 			batch.Samples = append(
 				batch.Samples,
@@ -279,6 +218,10 @@ func (c *Collector) checkpoint(ctx context.Context, full bool) error {
 			)
 		}
 	}
+	return batch
+}
+
+func (c *Collector) appendCheckpoint(full bool, batch runtimestate.TrafficBatch) error {
 	// Empty measurement still flushes conservative durable reservations after a crash.
 	appendBatch := c.state.AppendBatch
 	if full {
@@ -307,32 +250,39 @@ func (c *Collector) Replay(ctx context.Context) error {
 	if traffic == nil {
 		return errors.New("traffic database unavailable")
 	}
-	durable, ok := traffic.(interface {
-		RecordBatch(context.Context, runtimestate.TrafficBatch) error
-	})
-	if !ok {
-		return errors.New("traffic database lacks batch support")
+	return ReplayPending(ctx, c.state, traffic)
+}
+
+// ReplayPending validates one complete queue snapshot before the first write or
+// acknowledgement. Checkpoints appended during replay wait for the next pass.
+// Callers must serialize replay; the collector uses replayMu, offline drain
+// owns the store exclusively.
+func ReplayPending(ctx context.Context, state *runtimestate.Store, receiver BatchReceiver) error {
+	if state == nil {
+		return errors.New("durable store unavailable")
 	}
-	for {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	batches, err := state.PendingBatches(0)
+	if err != nil || len(batches) == 0 {
+		return err
+	}
+	if err := receiver.PreflightBatches(ctx, batches); err != nil {
+		return err
+	}
+	for _, b := range batches {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		batches, err := c.state.PendingBatches(64)
-		if err != nil {
+		if err := receiver.RecordBatch(ctx, b); err != nil {
 			return err
 		}
-		if len(batches) == 0 {
-			return nil
-		}
-		for _, b := range batches {
-			if err = durable.RecordBatch(ctx, b); err != nil {
-				return err
-			}
-			if err = c.state.AckBatch(b.BatchID); err != nil {
-				return err
-			}
+		if err := state.AckBatch(b.BatchID); err != nil {
+			return err
 		}
 	}
+	return nil
 }
 func (c *Collector) replayLoop() {
 	ticker := time.NewTicker(5 * time.Second)
