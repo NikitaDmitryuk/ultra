@@ -146,6 +146,35 @@ func TestAutomationReleasePreflightRejectsIncompleteAndModified(t *testing.T) {
 	if err != nil || statusPlan.Automation.ReleaseDir != dir || p.Automation.ReleaseDir == dir {
 		t.Fatalf("status override changed canonical plan or failed: %v", err)
 	}
+	helper := []byte("verified helper")
+	if err := os.WriteFile(filepath.Join(dir, "ssh-direct-socket.py"), helper, 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest["assets"] = append(append([]map[string]any{}, assets...), map[string]any{"name": "ssh-direct-socket.py", "size": len(helper), "sha256": digestSHA256(helper)})
+	write()
+	statusPlan.SSH.ManualUpdateDirectInterface = "eth0"
+	statusPlan.Automation.Version = "v9.9.9"
+	if err := admitStatusDirectSSH(statusPlan); err == nil {
+		t.Fatal("status admitted an unverified release")
+	}
+	statusPlan.Automation.Version = "v1.2.3"
+	statusPlan.SSH.ManualUpdateDirectInterface = "invalid interface"
+	if err := admitStatusDirectSSH(statusPlan); err == nil {
+		t.Fatal("status accepted invalid direct interface")
+	}
+	statusPlan.SSH.ManualUpdateDirectInterface = "eth0"
+	if err := admitStatusDirectSSH(statusPlan); err != nil || statusPlan.SSH.ManualUpdateDirectHelper == "" {
+		t.Fatalf("status failed to admit verified helper: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ssh-direct-socket.py"), []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	statusPlan.SSH.ManualUpdateDirectHelper = ""
+	if err := admitStatusDirectSSH(statusPlan); err == nil || statusPlan.SSH.ManualUpdateDirectHelper != "" {
+		t.Fatal("status admitted corrupt helper")
+	}
+	manifest["assets"] = assets
+	write()
 	p.Automation.Version = "v9.9.9"
 	if _, err := statusPlanWithRelease(p, dir); err == nil {
 		t.Fatal("status accepted another release version")

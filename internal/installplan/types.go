@@ -258,6 +258,7 @@ const (
 	CodeSSHUnreachable             = "SSH_UNREACHABLE"
 	CodeDNSMismatch                = "DNS_MISMATCH"
 	CodePortBlocked                = "PORT_BLOCKED"
+	CodeBridgeIngressUnknown       = "BRIDGE_INGRESS_UNKNOWN"
 	CodeMissingBotToken            = "MISSING_BOT_TOKEN"
 	CodeRemotePackageInstallFailed = "REMOTE_PACKAGE_INSTALL_FAILED"
 	CodeNoExitDeployed             = "NO_EXIT_DEPLOYED"

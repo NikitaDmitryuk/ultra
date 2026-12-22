@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -142,40 +143,51 @@ func TestConfigSeparatesBridgeAddressFromSSHTarget(t *testing.T) {
 	if len(sshTargets) != 2 || sshTargets[0] != "192.0.2.10" || sshTargets[1] != "192.0.2.20" {
 		t.Fatalf("doctor SSH targets = %v", sshTargets)
 	}
-	if len(dialTargets) != 3 || dialTargets[0] != "192.0.2.10" ||
-		dialTargets[1] != "192.0.2.10" || dialTargets[2] != "192.0.2.10" {
+	if len(dialTargets) != 2 || dialTargets[0] != "192.0.2.10" ||
+		dialTargets[1] != "192.0.2.10" {
 		t.Fatalf("doctor service targets = %v", dialTargets)
 	}
 
 	p.Bot.Enabled = false
-	var corePorts []int
+	p.Bridge.ReuseSpec = false
+	completePlanFixture(p)
+	var xhttpPorts []int
 	report = Doctor(context.Background(), p, DoctorOptions{DialTCP: func(_ context.Context, host string, port int) error {
 		if host != p.Bridge.Address {
 			t.Fatalf("doctor probed non-bridge address %q", host)
 		}
-		corePorts = append(corePorts, port)
-		if port == p.Bridge.TunnelPort {
-			return errors.New("vpn unavailable")
+		xhttpPorts = append(xhttpPorts, port)
+		if len(xhttpPorts) == 1 && port == 443 {
+			return errors.New("ingress unavailable")
 		}
 		return nil
-	}})
-	if report.OK || len(report.Issues) != 1 || report.Issues[0].Node != "bridge" {
-		t.Fatalf("doctor must fail on VPN port even with bot disabled: %#v", report)
+	}, EnvRoot: dir})
+	if report.OK || len(report.Issues) != 1 || report.Issues[0].Node != "bridge" || len(xhttpPorts) != 3 || xhttpPorts[0] != 443 || xhttpPorts[1] != 80 {
+		t.Fatalf("doctor XHTTP ingress: report=%#v ports=%v", report, xhttpPorts)
 	}
-	if len(corePorts) != 1 || corePorts[0] != p.Bridge.TunnelPort {
-		t.Fatalf("doctor core ports = %v", corePorts)
-	}
-	p.Automation.Ingress = nil
-	corePorts = nil
-	report = Doctor(context.Background(), p, DoctorOptions{DialTCP: func(_ context.Context, host string, port int) error {
-		if host != p.Bridge.Address {
-			t.Fatalf("doctor probed non-bridge address %q", host)
-		}
-		corePorts = append(corePorts, port)
-		return nil
-	}})
-	if !report.OK || len(corePorts) != 1 || corePorts[0] != p.Bridge.TunnelPort {
-		t.Fatalf("doctor without configured HTTP services should probe only VPN port: report=%#v ports=%v", report, corePorts)
+	p.Bridge.ReuseSpec = true
+	p.Bot.Enabled = false
+	for _, ingress := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reuse_ingress_%t", ingress), func(t *testing.T) {
+			p.Automation.Ingress = nil
+			if ingress {
+				p.Automation.Ingress = &AutomationIngress{Domain: "edge.example.com", Email: "owner@example.com", Path: "/connect"}
+			}
+			var ports []int
+			report := Doctor(context.Background(), p, DoctorOptions{DialTCP: func(_ context.Context, host string, port int) error {
+				if host != p.Bridge.Address {
+					t.Fatalf("doctor probed non-bridge address %q", host)
+				}
+				ports = append(ports, port)
+				return nil
+			}})
+			if !report.OK || len(report.Issues) != 1 || report.Issues[0].Code != CodeBridgeIngressUnknown || report.Issues[0].Severity != SeverityWarning {
+				t.Fatalf("doctor must report unknown reused endpoint: %#v", report)
+			}
+			if (!ingress && len(ports) != 0) || (ingress && (len(ports) != 1 || ports[0] != 80)) {
+				t.Fatalf("unexpected reused bridge probes: %v", ports)
+			}
+		})
 	}
 }
 
