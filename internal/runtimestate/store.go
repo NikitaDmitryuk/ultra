@@ -4,6 +4,7 @@ package runtimestate
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -1219,6 +1220,58 @@ func (s *Store) PendingBatches(limit int) ([]TrafficBatch, error) {
 	}
 	return out, e
 }
+
+// PendingBatchIDs takes a key-only snapshot; replay decodes its immutable payloads
+// separately so it can make progress before reading the full backlog.
+func (s *Store) PendingBatchIDs(ctx context.Context) ([]string, error) {
+	var ids []string
+	err := s.db.View(func(tx *bolt.Tx) error {
+		c := tx.Bucket(batchBucket).Cursor()
+		for k, _ := c.First(); k != nil; k, _ = c.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			ids = append(ids, string(k))
+		}
+		return nil
+	})
+	return ids, err
+}
+
+// PendingBatchPage reads an initial segment of ids with a bounded decoder input.
+// A single large batch must still be replayable and cannot be split without
+// changing its accounting identity.
+func (s *Store) PendingBatchPage(ctx context.Context, ids []string) ([]TrafficBatch, error) {
+	const maxPageBytes = 1 << 20
+	var batches []TrafficBatch
+	err := s.db.View(func(tx *bolt.Tx) error {
+		node := string(tx.Bucket(metaBucket).Get([]byte("node_id")))
+		bucket := tx.Bucket(batchBucket)
+		size := 0
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			k := []byte(id)
+			raw := bucket.Get(k)
+			if raw == nil {
+				return errors.New("pending traffic batch missing from replay snapshot")
+			}
+			if len(batches) != 0 && size+len(raw) > maxPageBytes {
+				break
+			}
+			b, err := decodeJournalBatch(k, raw, node)
+			if err != nil {
+				return err
+			}
+			batches = append(batches, b)
+			size += len(raw)
+		}
+		return nil
+	})
+	return batches, err
+}
+
 func (s *Store) AckBatch(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

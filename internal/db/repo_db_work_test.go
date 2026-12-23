@@ -45,6 +45,7 @@ func countedDB(t *testing.T, d *DB) (*DB, *statementCounter) {
 
 func TestBatchSetWritesPreserveDestinationsAndBoundStatements(t *testing.T) {
 	d := openTestDB(t)
+	seedTrafficMembership(t, d, "exit")
 	ctx := context.Background()
 	at := time.Date(2026, 2, 1, 1, 2, 3, 0, time.FixedZone("east", 3*3600))
 	user := uuid.NewString()

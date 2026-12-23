@@ -295,6 +295,8 @@ class Transaction:
         self.units = [name + ".service" for name in self.names]
         self.state_path = stage / "state.json"
         self.state = None
+        self.journal_fd = None
+        self.journal_pid = None
         if self.state_path.exists():
             regular(self.state_path)
             self.state = json.loads(self.state_path.read_text())
@@ -377,6 +379,8 @@ class Transaction:
             except (ValueError, OSError, UpdateError) as error:
                 version = "installed" if installed else "candidate"
                 raise UpdateError(f"{version} bridge relay does not prove final checkpoint and journal drain support") from error
+        if "ultra-install" not in self.manifest["sha256"]:
+            raise UpdateError("bridge readiness verifier missing from staged manifest")
 
     def bridge_invocation(self):
         status = self.properties(RELAY, STOP_FIELDS)
@@ -397,6 +401,8 @@ class Transaction:
             raise UpdateError("relay uses an unsupported command line")
         if self.properties(RELAY, STOP_FIELDS) != status:
             raise UpdateError("bridge invocation changed during validation")
+        if self.journal_pid is not None and status["MainPID"] != self.journal_pid:
+            raise UpdateError("bridge invocation changed after journal binding")
         return {name: status[name] for name in INVOCATION_FIELDS}
 
     def inhibit_target(self):
@@ -721,6 +727,9 @@ class Transaction:
         return None
 
     def start_relay(self):
+        # The bound stopped invocation has already been checkpointed and drained.
+        # Keep its descriptor for path checks, but allow the fresh process PID.
+        self.journal_pid = None
         starting_after = time.monotonic_ns() // 1000
         command(["systemctl", "--job-mode=fail", "start", RELAY], 45)
         if self.manifest["role"] == "bridge":
@@ -748,15 +757,67 @@ class Transaction:
                 raise UpdateError("service did not become active")
         if invocation is not None and self.bridge_invocation() != invocation:
             raise UpdateError("bridge invocation changed during startup")
+        if invocation is not None:
+            # release-probe implements the same authenticated readiness contract
+            # used by the calling manual-update path, without exposing credentials.
+            try:
+                command([str(self.stage / "ultra-install"), "release-probe"], 100)
+            except CommandTimeout as error:
+                raise UpdateError("bridge readiness probe timed out") from error
+            self.require_journal_binding()
+            if self.bridge_invocation() != invocation:
+                raise UpdateError("bridge invocation changed during readiness probe")
+            self.require_process_journal(invocation["ExecMainPID"])
+            if self.bridge_invocation() != invocation:
+                raise UpdateError("bridge invocation changed during journal verification")
+            self.require_journal_binding()
+            status = self.properties("ultra-bot.service", ("ActiveState", "MainPID", "Job"))
+            if status["ActiveState"] != "active" or status["Job"] or int(status["MainPID"]) <= 1:
+                raise UpdateError("bot did not remain active during readiness probe")
+
+    def require_process_journal(self, pid):
+        if self.journal_fd is None or not pid.isdecimal() or int(pid) <= 1:
+            raise UpdateError("cannot verify bridge journal binding")
+        info = os.fstat(self.journal_fd)
+        for entry in (Path('/proc') / pid / 'fd').iterdir():
+            try:
+                if os.path.samestat(info, entry.stat()):
+                    return
+            except FileNotFoundError:
+                continue
+        raise UpdateError("running relay does not hold the canonical journal")
 
     def require_journal_binding(self):
-        raise UpdateError("bridge journal identity cannot be proven across checkpoint and drain; manual recovery required")
+        if self.journal_fd is None:
+            fd = os.open(JOURNAL, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size == 0 or info.st_nlink != 1:
+                    raise UpdateError("journal must be a nonempty regular file without hard links")
+                pid = self.property(RELAY, "MainPID")
+                if not pid.isdecimal() or int(pid) <= 1:
+                    raise UpdateError("cannot bind journal without a running relay")
+                self.journal_fd = fd
+                self.require_process_journal(pid)
+                if self.property(RELAY, "MainPID") != pid:
+                    raise UpdateError("running relay does not hold the canonical journal")
+                self.journal_pid = pid
+            except BaseException:
+                self.journal_fd = None
+                os.close(fd)
+                raise
+        info = os.fstat(self.journal_fd)
+        current = os.lstat(JOURNAL)
+        if (not stat.S_ISREG(current.st_mode) or current.st_size == 0 or current.st_nlink != 1
+                or not os.path.samestat(info, current)):
+            raise UpdateError("canonical journal changed during update")
 
     def drain(self, phase):
         if self.manifest["role"] == "bridge":
             self.require_journal_binding()
             self.phase(phase)
             self.relay_command(BIN / "ultra-relay", ["-runtime-state", JOURNAL, "-drain-journal"])
+            self.require_journal_binding()
 
     def restore_files(self, checkpoint):
         self.require_inhibited_checkpoint(checkpoint)
@@ -780,7 +841,16 @@ class Transaction:
     def restore(self, expected_invocation=None):
         invocation = None
         if self.manifest["role"] == "bridge":
+            previous_journal = None
+            if self.journal_fd is not None:
+                self.require_journal_binding()
+                previous_journal = os.fstat(self.journal_fd)
+                os.close(self.journal_fd)
+                self.journal_fd = None
+                self.journal_pid = None
             self.require_journal_binding()
+            if previous_journal is not None and not os.path.samestat(previous_journal, os.fstat(self.journal_fd)):
+                raise UpdateError("journal changed before rollback")
             self.validate_checkpoint_support()
             invocation = self.bridge_invocation()
             if expected_invocation is not None and invocation != expected_invocation:

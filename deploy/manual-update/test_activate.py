@@ -338,6 +338,24 @@ class ActivationTests(unittest.TestCase):
                     tx.activate()
             restore.assert_called_once_with(expected_invocation="candidate invocation")
 
+    def test_readiness_timeout_attempts_rollback_without_false_success(self):
+        for rollback_fails in (False, True):
+            with self.subTest(rollback_fails=rollback_fails), tempfile.TemporaryDirectory() as directory:
+                tx = activate.Transaction(Path(directory), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+                tx.state = {"phase": "prepared", "previous": {}, "candidate_spec_sha256": ""}
+                with (patch.object(tx, "validate_originals"), patch.object(tx, "validate_running"),
+                      patch.object(tx, "validate_prepared_ingress"), patch.object(tx, "validate_checkpoint_support"),
+                      patch.object(tx, "bridge_invocation"), patch.object(tx, "require_stopped_checkpoint"),
+                      patch.object(tx, "stop"), patch.object(tx, "relay_command"),
+                      patch.object(tx, "start_relay", return_value="candidate"),
+                      patch.object(tx, "finish_start", side_effect=activate.UpdateError("bridge readiness probe timed out")),
+                      patch.object(tx, "restore", side_effect=activate.UpdateError("rollback failed") if rollback_fails else None) as restore,
+                      patch.object(tx, "install_candidate_spec"), patch.object(activate, "copy_binary")):
+                    with self.assertRaises(activate.UpdateError):
+                        tx.activate()
+                    restore.assert_called_once_with(expected_invocation="candidate")
+                    self.assertNotEqual("activated", tx.state["phase"])
+
     def test_uncertain_stop_or_drain_never_switches_or_restores(self):
         for failure in ("stop", "drain"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
@@ -397,6 +415,18 @@ class ActivationTests(unittest.TestCase):
                         tx.activate()
                     stop.assert_not_called()
                     self.assertEqual("prepared", tx.state["phase"])
+
+    def test_bridge_requires_staged_readiness_verifier_before_stop(self):
+        tx = activate.Transaction(Path("/unused"), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+        tx.state = {"phase": "prepared"}
+        caps = json.dumps([activate.CHECKPOINT_CAPABILITY]).encode()
+        with (patch.object(tx, "validate_originals"), patch.object(tx, "validate_running"),
+              patch.object(tx, "validate_prepared_ingress"), patch.object(tx, "relay_command", return_value=caps),
+              patch.object(activate, "command", return_value=caps), patch.object(tx, "stop") as stop):
+            with self.assertRaisesRegex(activate.UpdateError, "readiness verifier missing"):
+                tx.activate()
+            stop.assert_not_called()
+            self.assertEqual("prepared", tx.state["phase"])
 
     def test_stop_success_requires_clean_same_invocation_and_a_fresh_journal_receipt(self):
         tx = activate.Transaction(Path("/unused"), {"role": "bridge", "sha256": {"ultra-relay": ""}})
@@ -667,22 +697,135 @@ class InhibitAndLockTests(unittest.TestCase):
             parent.symlink_to(root, target_is_directory=True)
             self.assertTrue(stat.S_ISREG((parent / journal.name).lstat().st_mode))
 
-    def test_bridge_paths_fail_closed_before_stop_drain_or_switch(self):
+    def test_journal_binding_tracks_open_relay_file_and_rejects_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal = root / "runtime.db"
+            journal.write_bytes(b"journal")
+            tx = activate.Transaction(root, {"role": "bridge", "sha256": {"ultra-relay": ""}})
+            with (journal.open("rb"), patch.object(activate, "JOURNAL", str(journal)),
+                  patch.object(tx, "property", return_value=str(os.getpid()))):
+                tx.require_journal_binding()
+                self.addCleanup(os.close, tx.journal_fd)
+                journal.rename(root / "original")
+                journal.write_bytes(b"replacement")
+                with self.assertRaisesRegex(activate.UpdateError, "journal changed"):
+                    tx.require_journal_binding()
+
+    def test_journal_binding_rejects_missing_relay_fd_and_hardlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal = root / "runtime.db"
+            journal.write_bytes(b"journal")
+            tx = activate.Transaction(root, {"role": "bridge", "sha256": {"ultra-relay": ""}})
+            with patch.object(activate, "JOURNAL", str(journal)), patch.object(tx, "property", return_value=str(os.getpid())):
+                with patch.object(Path, "iterdir", return_value=iter(())):
+                    with self.assertRaisesRegex(activate.UpdateError, "does not hold"):
+                        tx.require_journal_binding()
+                os.link(journal, root / "alias")
+                with self.assertRaisesRegex(activate.UpdateError, "hard links"):
+                    tx.require_journal_binding()
+
+    def test_drain_rechecks_bound_file_before_returning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal = root / "runtime.db"
+            journal.write_bytes(b"journal")
+            tx = activate.Transaction(root, {"role": "bridge", "sha256": {"ultra-relay": ""}})
+            tx.state = {"phase": "inhibiting"}
+            def replace(*_):
+                journal.rename(root / "original")
+                journal.write_bytes(b"replacement")
+            with (journal.open("rb"), patch.object(activate, "JOURNAL", str(journal)),
+                  patch.object(tx, "property", return_value=str(os.getpid())),
+                  patch.object(tx, "relay_command", side_effect=replace)):
+                with self.assertRaisesRegex(activate.UpdateError, "journal changed"):
+                    tx.drain("draining")
+                self.addCleanup(os.close, tx.journal_fd)
+                self.assertEqual("draining", tx.state["phase"])
+
+    def test_start_after_checkpoint_accepts_fresh_pid_for_activation_and_restore(self):
+        for phase in ("starting", "rollback_starting"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                tx = activate.Transaction(Path(directory), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+                tx.state = {"phase": phase}
+                tx.journal_pid = "100"
+                fresh = {"NRestarts": "0", "ExecMainStartTimestampMonotonic": "99999999999999999"}
+                def running():
+                    self.assertIsNone(tx.journal_pid)
+                    return fresh
+                with patch.object(activate, "command"), patch.object(tx, "bridge_invocation", side_effect=running):
+                    self.assertEqual(fresh, tx.start_relay())
+
+    def test_finish_start_requires_readiness_and_fresh_journal_for_both_paths(self):
+        for phase in ("starting", "rollback_starting"):
+            for failure in (None, "diagnostic", "journal"):
+                with self.subTest(phase=phase, failure=failure), tempfile.TemporaryDirectory() as directory:
+                    tx = activate.Transaction(Path(directory), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+                    tx.state = {"phase": phase}
+                    invocation = {"ExecMainPID": "123"}
+                    calls = []
+                    def run(args, *unused):
+                        if args[0].endswith("ultra-install"):
+                            calls.append("readiness")
+                            if failure == "diagnostic":
+                                raise activate.UpdateError("not ready")
+                    def journal(pid):
+                        calls.append("journal")
+                        self.assertEqual("123", pid)
+                        if failure == "journal":
+                            raise activate.UpdateError("journal missing")
+                    with (patch.object(activate, "command", side_effect=run),
+                          patch.object(tx, "properties", return_value={"ActiveState": "active", "MainPID": "123", "Job": ""}),
+                          patch.object(tx, "bridge_invocation", return_value=invocation),
+                          patch.object(tx, "require_journal_binding"),
+                          patch.object(tx, "require_process_journal", side_effect=journal)):
+                        if failure:
+                            with self.assertRaises(activate.UpdateError):
+                                tx.finish_start(invocation)
+                            self.assertEqual(phase, tx.state["phase"])
+                        else:
+                            tx.finish_start(invocation)
+                        self.assertEqual(["readiness"] + ([] if failure == "diagnostic" else ["journal"]), calls)
+
+    def test_restore_files_does_not_mark_rolled_back_when_readiness_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             tx = activate.Transaction(Path(directory), {"role": "bridge", "sha256": {"ultra-relay": ""}})
-            with (patch.object(tx, "stop") as stop, patch.object(tx, "relay_command") as drain,
-                  patch.object(activate, "copy_binary") as copy):
-                for phase, action in ((None, lambda: tx.prepare({"role": "bridge"})),
-                                      ("prepared", tx.activate), ("activated", tx.restore),
-                                      ("draining", lambda: tx.drain("draining"))):
-                    tx.state = None if phase is None else {"phase": phase}
-                    with self.subTest(phase=phase), self.assertRaisesRegex(activate.UpdateError, "journal identity cannot be proven"):
-                        action()
-                    if phase is not None:
-                        self.assertEqual(phase, tx.state["phase"])
-                stop.assert_not_called()
-                drain.assert_not_called()
-                copy.assert_not_called()
+            tx.state = {"phase": "rollback_draining", "previous": {}, "spec_sha256": "fixture"}
+            with (patch.object(tx, "require_inhibited_checkpoint"), patch.object(tx, "install_previous_spec"),
+                  patch.object(tx, "release_inhibit"), patch.object(tx, "start_relay", return_value={"ExecMainPID": "123"}),
+                  patch.object(tx, "finish_start", side_effect=activate.UpdateError("not ready"))):
+                with self.assertRaisesRegex(activate.UpdateError, "not ready"):
+                    tx.restore_files({})
+                self.assertEqual("rollback_starting", tx.state["phase"])
+
+    def test_bot_exit_during_probe_prevents_success_for_activation_and_rollback(self):
+        for phase in ("starting", "rollback_starting"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory:
+                tx = activate.Transaction(Path(directory), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+                tx.state = {"phase": phase}
+                invocation = {"ExecMainPID": "123"}
+                statuses = iter([{"ActiveState": "active", "MainPID": "123", "Job": ""},
+                                 {"ActiveState": "failed", "MainPID": "0", "Job": ""}])
+                with (patch.object(activate, "command"), patch.object(tx, "properties", side_effect=lambda *_: next(statuses)),
+                      patch.object(tx, "bridge_invocation", return_value=invocation),
+                      patch.object(tx, "require_journal_binding"), patch.object(tx, "require_process_journal")):
+                    with self.assertRaisesRegex(activate.UpdateError, "bot did not remain active"):
+                        tx.finish_start(invocation)
+                    self.assertEqual(phase, tx.state["phase"])
+
+    def test_probe_timeout_is_not_an_uncertain_systemd_timeout(self):
+        tx = activate.Transaction(Path("/unused"), {"role": "bridge", "sha256": {"ultra-relay": ""}})
+        invocation = {"ExecMainPID": "123"}
+        def run(args, *unused):
+            if args[0].endswith("ultra-install"):
+                raise activate.CommandTimeout("probe")
+        with (patch.object(activate, "command", side_effect=run),
+              patch.object(tx, "properties", return_value={"ActiveState": "active", "MainPID": "123", "Job": ""}),
+              patch.object(tx, "bridge_invocation", return_value=invocation)):
+            with self.assertRaisesRegex(activate.UpdateError, "readiness probe timed out") as raised:
+                tx.finish_start(invocation)
+            self.assertNotIsInstance(raised.exception, activate.CommandTimeout)
 
     def test_concurrent_worker_cannot_enter_transaction(self):
         with tempfile.TemporaryDirectory() as directory:

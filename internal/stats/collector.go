@@ -45,14 +45,15 @@ type Collector struct {
 	interval time.Duration
 	log      *slog.Logger
 
-	state       *runtimestate.Store
-	mu          sync.Mutex
-	pending     *runtimestate.TrafficBatch
-	pendingFull bool
-	replayMu    sync.Mutex
-	stop        chan struct{}
-	done        chan struct{}
-	closeErr    error
+	state              *runtimestate.Store
+	mu                 sync.Mutex
+	pending            *runtimestate.TrafficBatch
+	pendingFull        bool
+	recoveryCheckpoint bool
+	replaying          chan struct{}
+	stop               chan struct{}
+	done               chan struct{}
+	closeErr           error
 }
 
 // NewDurable checkpoints independently of PostgreSQL availability every five seconds.
@@ -61,13 +62,14 @@ func NewDurable(xray XrayInstance, traffic TrafficDB, state *runtimestate.Store,
 		log = slog.Default()
 	}
 	return &Collector{
-		xray:     xray,
-		traffic:  traffic,
-		interval: 5 * time.Second,
-		log:      log,
-		state:    state,
-		stop:     make(chan struct{}),
-		done:     make(chan struct{}),
+		xray:      xray,
+		traffic:   traffic,
+		interval:  5 * time.Second,
+		log:       log,
+		state:     state,
+		replaying: make(chan struct{}, 1),
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 }
 
@@ -135,7 +137,10 @@ func (c *Collector) prune() {
 func (c *Collector) SetTrafficDB(traffic TrafficDB) { c.mu.Lock(); c.traffic = traffic; c.mu.Unlock() }
 
 // Checkpoint retains a drained batch in memory on a disk error; it never drains twice.
-func (c *Collector) Checkpoint(ctx context.Context) error     { return c.checkpoint(ctx, false) }
+func (c *Collector) Checkpoint(ctx context.Context) error { return c.checkpoint(ctx, false) }
+
+// CheckpointFull queues one recovery reconciliation per process, independent of
+// replay or control refresh failures. Restoring an older DB requires a restart.
 func (c *Collector) CheckpointFull(ctx context.Context) error { return c.checkpoint(ctx, true) }
 func (c *Collector) checkpoint(ctx context.Context, full bool) error {
 	c.mu.Lock()
@@ -154,9 +159,11 @@ func (c *Collector) checkpoint(ctx context.Context, full bool) error {
 		if err := appendPending(*c.pending); err != nil {
 			return err
 		}
+		c.recoveryCheckpoint = c.recoveryCheckpoint || c.pendingFull
 		c.pending = nil
 		c.pendingFull = false
 	}
+	full = full && !c.recoveryCheckpoint
 	meter, ok := c.xray.(interface {
 		DrainAccountTrafficBuckets() map[string]map[string]map[time.Time][2]int64
 	})
@@ -232,18 +239,26 @@ func (c *Collector) appendCheckpoint(full bool, batch runtimestate.TrafficBatch)
 		c.pendingFull = full
 		return err
 	}
+	c.recoveryCheckpoint = c.recoveryCheckpoint || full
 	return nil
 }
 
 func exitIDFromOutboundTag(tag string) string {
+	if tag == "exit-ping-block" {
+		return "block"
+	}
 	if id := strings.TrimPrefix(tag, "to-exit-"); id != tag {
 		return id
 	}
 	return strings.TrimPrefix(tag, "gaming-to-exit-")
 }
 func (c *Collector) Replay(ctx context.Context) error {
-	c.replayMu.Lock()
-	defer c.replayMu.Unlock()
+	select {
+	case c.replaying <- struct{}{}:
+		defer func() { <-c.replaying }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	c.mu.Lock()
 	traffic := c.traffic
 	c.mu.Unlock()
@@ -253,10 +268,10 @@ func (c *Collector) Replay(ctx context.Context) error {
 	return ReplayPending(ctx, c.state, traffic)
 }
 
-// ReplayPending validates one complete queue snapshot before the first write or
-// acknowledgement. Checkpoints appended during replay wait for the next pass.
-// Callers must serialize replay; the collector uses replayMu, offline drain
-// owns the store exclusively.
+// ReplayPending preflights bounded pages of a fixed key snapshot before writing
+// them. An invalid page remains queued; earlier confirmed pages stay committed.
+// Checkpoints appended during replay wait for the next pass. Callers must
+// serialize replay; offline drain owns the store exclusively.
 func ReplayPending(ctx context.Context, state *runtimestate.Store, receiver BatchReceiver) error {
 	if state == nil {
 		return errors.New("durable store unavailable")
@@ -264,23 +279,31 @@ func ReplayPending(ctx context.Context, state *runtimestate.Store, receiver Batc
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	batches, err := state.PendingBatches(0)
-	if err != nil || len(batches) == 0 {
+	ids, err := state.PendingBatchIDs(ctx)
+	if err != nil {
 		return err
 	}
-	if err := receiver.PreflightBatches(ctx, batches); err != nil {
-		return err
-	}
-	for _, b := range batches {
-		if err := ctx.Err(); err != nil {
+	const maxPageBatches = 64
+	for len(ids) != 0 {
+		batches, err := state.PendingBatchPage(ctx, ids[:min(len(ids), maxPageBatches)])
+		if err != nil {
 			return err
 		}
-		if err := receiver.RecordBatch(ctx, b); err != nil {
+		if err := receiver.PreflightBatches(ctx, batches); err != nil {
 			return err
 		}
-		if err := state.AckBatch(b.BatchID); err != nil {
-			return err
+		for _, b := range batches {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := receiver.RecordBatch(ctx, b); err != nil {
+				return err
+			}
+			if err := state.AckBatch(b.BatchID); err != nil {
+				return err
+			}
 		}
+		ids = ids[len(batches):]
 	}
 	return nil
 }

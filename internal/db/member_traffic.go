@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -110,7 +111,7 @@ func (r *MemberRepo) Traffic(ctx context.Context, id int64, now time.Time) (Memb
 			return result, e
 		}
 		q, err := NewRuntimeQuotaRepo(r.db, r.state).SubscriptionQuota(ctx, fromPGUUID(accountID), now)
-		if err != nil {
+		if err != nil && !errors.Is(err, errSubscriptionRuntimeUnavailable) {
 			return result, err
 		}
 		if q.Scope != "" {

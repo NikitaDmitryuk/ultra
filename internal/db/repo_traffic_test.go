@@ -28,8 +28,14 @@ func recordTrafficFixtures(ctx context.Context, d *DB, samples []trafficFixtureS
 		if strings.HasPrefix(s.ExitTag, "gaming-to-exit-") {
 			exitID = strings.TrimPrefix(s.ExitTag, "gaming-to-exit-")
 		}
+		// Fixture routes include removed/manual exits; seed their historical scope.
+		if exitID != "" && exitID != "direct" && exitID != "block" {
+			if _, err := d.Pool.Exec(ctx, `INSERT INTO quota_exit_membership VALUES($1,'manual') ON CONFLICT DO NOTHING`, exitID); err != nil {
+				return err
+			}
+		}
 		batch := runtimestate.TrafficBatch{
-			Version: 1, NodeID: uuid.NewString(), BatchID: uuid.NewString(), CollectedAt: s.CollectedAt,
+			Version: runtimestate.TrafficBatchV2, NodeID: uuid.NewString(), BatchID: uuid.NewString(), CollectedAt: s.CollectedAt,
 			Samples: []runtimestate.Sample{{AccountID: account, ExitID: exitID, ExitTag: s.ExitTag,
 				Period: s.CollectedAt.UTC().Format("2006-01"), CollectedAt: s.CollectedAt,
 				UplinkBytes: s.UplinkBytes, DownlinkBytes: s.DownlinkBytes}},

@@ -375,11 +375,27 @@ func (r *bridgeRuntime) refresh(ctx context.Context, database *db.DB, users *aut
 	r.mu.RUnlock()
 	checkpoint := r.collector.Checkpoint
 	if recovering {
+		// Make room for reconciliation before queuing all cumulative reservations.
+		// A replay deadline can still commit validated pages; the next refresh resumes.
+		stage = "traffic_replay"
+		if err := r.collector.Replay(c); err != nil {
+			return err
+		}
 		checkpoint = r.collector.CheckpointFull
 	}
 	stage = "traffic_checkpoint"
 	if err := checkpoint(c); err != nil {
-		return err
+		if !errors.Is(err, runtimestate.ErrJournalFull) {
+			return err
+		}
+		stage = "traffic_replay"
+		if err := r.collector.Replay(c); err != nil {
+			return err
+		}
+		stage = "traffic_checkpoint"
+		if err := checkpoint(c); err != nil {
+			return err
+		}
 	}
 	quotas := db.NewQuotaRepo(database)
 	stage = "traffic_replay"

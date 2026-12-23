@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+var errSubscriptionRuntimeUnavailable = errors.New("subscription runtime quota unavailable")
+
 // PoolQuota exposes a single owner's ceiling; physical route statistics stay separate.
 type PoolQuota struct {
 	Scope         string     `json:"scope"`
@@ -117,10 +119,11 @@ func (r *QuotaRepo) SubscriptionQuota(ctx context.Context, account string, now t
 	}
 	if r.state != nil {
 		personal, global, localErr := r.state.PoolUsage(account, "vultr")
-		if localErr == nil {
-			q.Used = max(q.Used, personal)
-			p.Used = max(p.Used, global)
+		if localErr != nil {
+			return q, errors.Join(errSubscriptionRuntimeUnavailable, localErr)
 		}
+		q.Used = max(q.Used, personal)
+		p.Used = max(p.Used, global)
 	}
 	available := int64(0)
 	// Advertise only budget usable through at least one enabled, confirmed exit.
@@ -143,11 +146,9 @@ func (r *QuotaRepo) SubscriptionQuota(ctx context.Context, account string, now t
 			return q, err
 		}
 		if r.state != nil {
-			localLeft, localErr := r.state.Remaining(account, b.ID)
-			if localErr != nil {
-				left = 0
-			} else {
-				left = min(left, localLeft)
+			left, err = subscriptionLocalRemaining(r.state, account, b.ID, left)
+			if err != nil {
+				return q, errors.Join(errSubscriptionRuntimeUnavailable, err)
 			}
 		}
 		available = max(available, left)
@@ -163,6 +164,16 @@ func (r *QuotaRepo) SubscriptionQuota(ctx context.Context, account string, now t
 		}
 	}
 	return q, tx.Commit(ctx)
+}
+
+func subscriptionLocalRemaining(state interface {
+	Remaining(string, string) (int64, error)
+}, account, exit string, left int64) (int64, error) {
+	localLeft, err := state.Remaining(account, exit)
+	if err != nil {
+		return 0, err
+	}
+	return min(left, localLeft), nil
 }
 
 // ProviderWatermark must be obtained before making the external observation.
@@ -436,6 +447,9 @@ func (r *TrafficRepo) PreflightBatches(ctx context.Context, batches []runtimesta
 		nodes, ids := make([]pgtype.UUID, 0, len(page)), make([]pgtype.UUID, 0, len(page))
 		unique := make([]runtimestate.TrafficBatch, 0, len(page))
 		for _, batch := range page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			identity, err := validateTrafficBatch(batch)
 			if err != nil {
 				return err
@@ -503,6 +517,18 @@ func (r *pendingBatchRoutes) collect(samples []runtimestate.Sample, normalize bo
 	for i := range samples {
 		s := &samples[i]
 		exitID := s.ExitID
+		if s.ExitID == "exit-ping-block" || s.ExitTag == "exit-ping-block" {
+			if s.ExitTag != "exit-ping-block" || (s.ExitID != "exit-ping-block" && s.ExitID != "block") || s.ChargeTotalBytes != 0 {
+				return errors.New("invalid exit ping block route")
+			}
+			exitID = "block"
+			if normalize {
+				s.ExitID = exitID
+			}
+		}
+		if exitID == "block" && s.ChargeTotalBytes != 0 {
+			return errors.New("invalid charged block route")
+		}
 		const prefix = "gaming-to-exit-"
 		if strings.HasPrefix(s.ExitID, prefix) {
 			physical := strings.TrimPrefix(s.ExitID, prefix)
@@ -524,6 +550,8 @@ func (r *pendingBatchRoutes) collect(samples []runtimestate.Sample, normalize bo
 				r.ids = make(map[string]struct{})
 			}
 			r.ids[exitID] = struct{}{}
+		} else if strings.HasPrefix(s.ExitTag, "to-exit-") || strings.HasPrefix(s.ExitTag, prefix) || s.ExitTag == "to-exit" {
+			return errors.New("physical traffic tag without classified exit")
 		}
 	}
 	return nil
@@ -544,9 +572,8 @@ func (r *pendingBatchRoutes) validate(ctx context.Context, tx pgx.Tx) error {
 	}
 	var unknown bool
 	err := tx.QueryRow(ctx, `SELECT
- (EXISTS(SELECT 1 FROM quota_exit_membership WHERE scope='vultr') AND
  EXISTS(SELECT 1 FROM unnest($1::text[]) AS pending(exit_id)
- WHERE NOT EXISTS(SELECT 1 FROM quota_exit_membership m WHERE m.exit_id=pending.exit_id))) OR
+ WHERE NOT EXISTS(SELECT 1 FROM quota_exit_membership m WHERE m.exit_id=pending.exit_id)) OR
  EXISTS(SELECT 1 FROM unnest($2::text[]) AS legacy(exit_id)
  WHERE NOT EXISTS(SELECT 1 FROM quota_exit_membership m WHERE m.exit_id=legacy.exit_id)
  OR EXISTS(SELECT 1 FROM quota_exit_membership m WHERE m.exit_id='gaming-to-exit-' || legacy.exit_id))`, ids, legacy).Scan(&unknown)

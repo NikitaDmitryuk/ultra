@@ -213,7 +213,7 @@ func TestCheckpointPreservesAdmissionHour(t *testing.T) {
 	t.Fatal("traffic batch was not recorded")
 }
 
-func TestReplayPreflightChecksWholeSnapshotAndDefersConcurrentAppend(t *testing.T) {
+func TestReplayPreflightsPagesAndDefersConcurrentAppend(t *testing.T) {
 	state, err := runtimestate.Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -234,28 +234,83 @@ func TestReplayPreflightChecksWholeSnapshotAndDefersConcurrentAppend(t *testing.
 	}
 	invalid := errors.New("last batch rejected")
 	stub := &batchStub{check: func(b []runtimestate.TrafficBatch) error {
-		if len(b) != 65 || b[64].BatchID != "064" {
-			t.Fatalf("preflight missed the former page boundary: %d", len(b))
+		if b[0].BatchID == "000" && len(b) == 64 {
+			appendBatch(65)
+			return nil
+		}
+		if len(b) != 1 || b[0].BatchID != "064" {
+			t.Fatalf("unexpected preflight page: %d starting with %s", len(b), b[0].BatchID)
 		}
 		return invalid
 	}}
 	c := NewDurable(nil, stub, state, nil)
-	if err := c.Replay(context.Background()); !errors.Is(err, invalid) || stub.calls != 0 {
-		t.Fatalf("replay wrote before preflight: calls=%d err=%v", stub.calls, err)
+	if err := c.Replay(context.Background()); !errors.Is(err, invalid) || stub.calls != 64 {
+		t.Fatalf("replay did not stop at the rejected page: calls=%d err=%v", stub.calls, err)
 	}
-	if count, _, _, err := state.PendingStats(); err != nil || count != 65 {
-		t.Fatalf("preflight failure modified queue: count=%d err=%v", count, err)
+	if count, _, _, err := state.PendingStats(); err != nil || count != 2 {
+		t.Fatalf("rejected page or concurrent append was lost: count=%d err=%v", count, err)
 	}
 	stub.check = func(b []runtimestate.TrafficBatch) error {
-		appendBatch(65)
+		appendBatch(66)
 		return nil
 	}
-	if err := c.Replay(context.Background()); err != nil || stub.calls != 65 {
+	if err := c.Replay(context.Background()); err != nil || stub.calls != 66 {
 		t.Fatalf("replay escaped preflight snapshot: calls=%d err=%v", stub.calls, err)
 	}
 	pending, err := state.PendingBatches(0)
-	if err != nil || len(pending) != 1 || pending[0].BatchID != "065" {
+	if err != nil || len(pending) != 1 || pending[0].BatchID != "066" {
 		t.Fatalf("unvalidated batch not deferred: %v %v", pending, err)
+	}
+}
+
+func TestReplayLargeSnapshotResumesAfterCancellation(t *testing.T) {
+	state, err := runtimestate.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	const total = 25334
+	node, account, at := state.NodeID(), uuid.NewString(), time.Now().UTC()
+	for i := range total {
+		if err := state.AppendBatch(runtimestate.TrafficBatch{NodeID: node, BatchID: fmt.Sprintf("%05d", i), CollectedAt: at,
+			Samples: []runtimestate.Sample{{AccountID: account, ExitID: "direct", UplinkBytes: 1}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	receiver := &batchStub{}
+	receiver.check = func(page []runtimestate.TrafficBatch) error {
+		if len(page) > 64 {
+			t.Fatalf("unbounded preflight: %d", len(page))
+		}
+		if receiver.calls != 0 {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	}
+	collector := NewDurable(nil, receiver, state, nil)
+	if err := collector.Replay(ctx); !errors.Is(err, context.Canceled) || receiver.calls != 64 {
+		t.Fatalf("first replay: committed %d, error %v", receiver.calls, err)
+	}
+	receiver.check = nil
+	if err := collector.Replay(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, err := state.PendingStats(); err != nil || n != 0 || receiver.calls != total || len(receiver.received) != total {
+		t.Fatalf("retry: pending %d, committed %d, unique %d, error %v", n, receiver.calls, len(receiver.received), err)
+	}
+}
+
+func TestReplayLockRespectsContext(t *testing.T) {
+	collector := NewDurable(nil, nil, nil, nil)
+	collector.replaying <- struct{}{}
+	defer func() { <-collector.replaying }()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := collector.Replay(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("blocked replay: %v", err)
 	}
 }
 
@@ -300,5 +355,13 @@ func TestRetryRetainsFullReconciliationMode(t *testing.T) {
 	}
 	if c.pending != nil || c.pendingFull {
 		t.Fatal("acknowledged memory batch retained")
+	}
+	for range 3 {
+		if e = c.CheckpointFull(ctx); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if n, _, _, err := state.PendingStats(); err != nil || n != 1 {
+		t.Fatalf("retry queued full reconciliation again: %d %v", n, err)
 	}
 }

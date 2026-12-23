@@ -11,11 +11,26 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	"github.com/NikitaDmitryuk/ultra/internal/stats"
 	"github.com/google/uuid"
+	xraystats "github.com/xtls/xray-core/features/stats"
 )
 
 type lostBatchResponse struct {
 	*TrafficRepo
 	err error
+}
+
+type noMeasuredTraffic struct{}
+
+func (*noMeasuredTraffic) GetStatsManager() xraystats.Manager { return nil }
+func (*noMeasuredTraffic) DrainAccountTraffic() map[string]map[string][2]int64 {
+	return nil
+}
+
+func seedTrafficMembership(t *testing.T, d *DB, exitID string) {
+	t.Helper()
+	if _, err := d.Pool.Exec(context.Background(), `INSERT INTO quota_exit_membership VALUES($1,'manual')`, exitID); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (r lostBatchResponse) RecordBatch(ctx context.Context, b runtimestate.TrafficBatch) error {
@@ -27,6 +42,7 @@ func (r lostBatchResponse) RecordBatch(ctx context.Context, b runtimestate.Traff
 
 func TestRecordBatchV2LostResponseAfterReopen(t *testing.T) {
 	d := openTestDB(t)
+	seedTrafficMembership(t, d, "exit")
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "state.db")
 	state, err := runtimestate.Open(path)
@@ -87,7 +103,7 @@ func TestRecordBatchV2LostResponseAfterReopen(t *testing.T) {
 	}
 }
 
-func TestReplayPreflightRejectsInvalidAccountBeyondFirstPage(t *testing.T) {
+func TestReplayPreflightRetainsInvalidPage(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
 	state, err := runtimestate.Open(filepath.Join(t.TempDir(), "state.db"))
@@ -115,19 +131,179 @@ func TestReplayPreflightRejectsInvalidAccountBeyondFirstPage(t *testing.T) {
 		}
 	}
 	if err := stats.ReplayPending(ctx, state, repo); err == nil || err.Error() != "invalid traffic sample account ID" {
-		t.Fatalf("whole-queue preflight did not reject tail: %v", err)
+		t.Fatalf("page preflight did not reject tail: %v", err)
 	}
-	if count, _, _, err := state.PendingStats(); err != nil || count != 65 {
-		t.Fatalf("preflight acknowledged a prefix: %d %v", count, err)
+	if count, _, _, err := state.PendingStats(); err != nil || count != 1 {
+		t.Fatalf("preflight did not retain just the invalid page: %d %v", count, err)
 	}
 	var count int
-	if err := d.Pool.QueryRow(ctx, `SELECT count(*) FROM traffic_batches`).Scan(&count); err != nil || count != 0 {
-		t.Fatalf("preflight committed a prefix: %d %v", count, err)
+	if err := d.Pool.QueryRow(ctx, `SELECT count(*) FROM traffic_batches`).Scan(&count); err != nil || count != 64 {
+		t.Fatalf("preflight did not commit just the valid page: %d %v", count, err)
+	}
+}
+
+func TestReplayBacklogPreservesPingBlockAndResumesUncertainCommit(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	state, err := runtimestate.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	account, user, exit := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	seedTrafficMembership(t, d, exit)
+	if _, err := d.Pool.Exec(ctx, `INSERT INTO traffic_accounts(account_id) VALUES($1)`, account); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Pool.Exec(ctx, `INSERT INTO users(uuid,name,account_id) VALUES($1,'journal-backlog',$2)`, user, account); err != nil {
+		t.Fatal(err)
+	}
+	const total = 257
+	at := time.Now().UTC()
+	period := at.Format("2006-01")
+	for i := range total {
+		id := uuid.UUID{14: byte((i + 1) >> 8), 15: byte(i + 1)}
+		b := runtimestate.TrafficBatch{NodeID: state.NodeID(), BatchID: id.String(), CollectedAt: at,
+			Samples: []runtimestate.Sample{{AccountID: account, ExitID: exit, ExitTag: "to-exit-" + exit, UplinkBytes: 2, ChargeTotalBytes: 100}}}
+		if i%64 == 63 {
+			b.Version = runtimestate.TrafficBatchV2
+			b.Samples[0].CollectedAt = at
+			b.Samples[0].Period = period
+			b.Samples = append(b.Samples, runtimestate.Sample{AccountID: account, ExitID: "exit-ping-block", ExitTag: "exit-ping-block",
+				UplinkBytes: 3, CollectedAt: at, Period: period})
+		}
+		if err := state.AppendBatch(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo := NewTrafficRepo(d)
+	lost := errors.New("commit acknowledgement lost")
+	if err := stats.ReplayPending(ctx, state, lostBatchResponse{repo, lost}); !errors.Is(err, lost) {
+		t.Fatalf("first replay: %v", err)
+	}
+	if n, _, _, err := state.PendingStats(); err != nil || n != total {
+		t.Fatalf("ambiguous commit removed batch: %d %v", n, err)
+	}
+	if err := stats.ReplayPending(ctx, state, repo); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, err := state.PendingStats(); err != nil || n != 0 {
+		t.Fatalf("replay left entries: %d %v", n, err)
+	}
+	var batches, physical, charged, blocked, blockCharge, hourly int
+	if err := d.Pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM traffic_batches WHERE node_id=$1),
+ (SELECT uplink_bytes FROM account_exit_usage WHERE account_id=$2 AND exit_id=$3),
+ (SELECT charged_bytes FROM account_exit_usage WHERE account_id=$2 AND exit_id=$3),
+ (SELECT uplink_bytes FROM account_exit_usage WHERE account_id=$2 AND exit_id='block'),
+ (SELECT charged_bytes FROM account_exit_usage WHERE account_id=$2 AND exit_id='block'),
+ (SELECT uplink_bytes FROM traffic_hourly WHERE user_uuid=$4 AND exit_tag='exit-ping-block')`, state.NodeID(), account, exit, user).
+		Scan(&batches, &physical, &charged, &blocked, &blockCharge, &hourly); err != nil ||
+		batches != total || physical != total*2 || charged != 100 || blocked != 12 || blockCharge != 0 || hourly != blocked {
+		t.Fatalf("replay totals: batches=%d physical=%d charged=%d block=%d/%d hourly=%d err=%v", batches, physical, charged, blocked, blockCharge, hourly, err)
+	}
+}
+
+func TestReplayDeletedPre025ExitRequiresHistoricalBudgetEvidence(t *testing.T) {
+	ctx := context.Background()
+	d, err := OpenLazy(ctx, testSchemaDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(d.Close)
+	tx, err := d.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `CREATE TABLE schema_migrations(version int PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		t.Fatal(err)
+	}
+	for v := 1; v <= 24; v++ {
+		if v == 23 {
+			if err := repairAccountingSchema(ctx, tx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := tx.Exec(ctx, migrationSQL(v)); err != nil {
+			t.Fatalf("migration %d: %v", v, err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version) VALUES ($1)`, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state, err := runtimestate.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = state.Close() })
+	exit, account := uuid.NewString(), uuid.NewString()
+	now := time.Now().UTC()
+	period := now.Format("2006-01")
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := d.Pool.Exec(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO exit_nodes(id,name,address,port,tunnel_uuid) VALUES($1::uuid,'retired static','192.0.2.1',443,$1::text)`, exit)
+	exec(`INSERT INTO exit_traffic_budgets(exit_id,monthly_bytes,source) VALUES($1,1000000,'manual')`, exit)
+	exec(`INSERT INTO traffic_accounts(account_id) VALUES($1)`, account)
+	exec(`INSERT INTO account_exit_usage(account_id,exit_id,period,uplink_bytes,charged_bytes) VALUES($1,$2,$3,11,20)`, account, exit, period)
+	// Capture the positive evidence an operator could retrieve from a pre-delete backup.
+	var historicalScope string
+	if err := d.Pool.QueryRow(ctx, `SELECT source FROM exit_traffic_budgets WHERE exit_id=$1`, exit).Scan(&historicalScope); err != nil || historicalScope != "manual" {
+		t.Fatalf("historical budget scope: %q %v", historicalScope, err)
+	}
+	b := runtimestate.TrafficBatch{NodeID: state.NodeID(), BatchID: uuid.NewString(), CollectedAt: now,
+		Samples: []runtimestate.Sample{{AccountID: account, ExitID: exit, ExitTag: "to-exit-" + exit, UplinkBytes: 3, ChargeTotalBytes: 30}}}
+	if err := state.AppendBatch(b); err != nil {
+		t.Fatal(err)
+	}
+	exec(`DELETE FROM exit_nodes WHERE id=$1`, exit)
+	if err := d.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r := NewTrafficRepo(d)
+	pending, err := state.PendingBatches(1)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("expected original batch: %d %v", len(pending), err)
+	}
+	if err := stats.ReplayPending(ctx, state, r); err == nil || err.Error() != "unclassified pending quota route" {
+		t.Fatalf("recorded usage was treated as scope proof: %v", err)
+	}
+	if err := r.RecordBatch(ctx, pending[0]); err == nil || err.Error() != "unclassified pending quota route" {
+		t.Fatalf("write accepted without scope proof: %v", err)
+	}
+	var budget, membership, receipt bool
+	if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM exit_traffic_budgets WHERE exit_id=$1::uuid),
+ EXISTS(SELECT 1 FROM quota_exit_membership WHERE exit_id=$1::text), EXISTS(SELECT 1 FROM traffic_batches WHERE batch_id=$2)`, exit, b.BatchID).
+		Scan(&budget, &membership, &receipt); err != nil || budget || membership || receipt {
+		t.Fatalf("unexpected budget/membership/receipt: %v/%v/%v %v", budget, membership, receipt, err)
+	}
+	// Restore only the proven historical scope, not the deleted node or budget.
+	exec(`INSERT INTO quota_exit_membership(exit_id,scope) VALUES($1,$2)`, exit, historicalScope)
+	if err := stats.ReplayPending(ctx, state, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RecordBatch(ctx, pending[0]); err != nil {
+		t.Fatalf("retry of original batch: %v", err)
+	}
+	if n, _, _, err := state.PendingStats(); err != nil || n != 0 {
+		t.Fatalf("journal not acknowledged: %d %v", n, err)
+	}
+	var up, charged int64
+	if err := d.Pool.QueryRow(ctx, `SELECT uplink_bytes,charged_bytes FROM account_exit_usage WHERE account_id=$1 AND exit_id=$2 AND period=$3`, account, exit, period).
+		Scan(&up, &charged); err != nil || up != 14 || charged != 30 {
+		t.Fatalf("unexpected replay usage %d/%d: %v", up, charged, err)
 	}
 }
 
 func TestRecordBatchLegacyReplayAfterLostAckKeepsIdentity(t *testing.T) {
 	d := openTestDB(t)
+	seedTrafficMembership(t, d, "exit")
 	ctx := context.Background()
 	const user = "33333333-3333-3333-3333-333333333333"
 	const account = "44444444-4444-4444-4444-444444444444"
@@ -162,6 +338,7 @@ func TestRecordBatchLegacyReplayAfterLostAckKeepsIdentity(t *testing.T) {
 
 func TestBatchMonthlyTrafficAcrossHoursAndMonths(t *testing.T) {
 	d := openTestDB(t)
+	seedTrafficMembership(t, d, "exit")
 	ctx := context.Background()
 	user := uuid.NewString()
 	if _, err := d.Pool.Exec(ctx, `INSERT INTO users(uuid,name) VALUES($1,'monthly-batch')`, user); err != nil {
@@ -226,6 +403,7 @@ func TestBatchMonthlyTrafficAcrossHoursAndMonths(t *testing.T) {
 
 func TestBatchIdempotencyRotationAndDeletion(t *testing.T) {
 	d := openTestDB(t)
+	seedTrafficMembership(t, d, "exit")
 	ctx := context.Background()
 	user := uuid.NewString()
 	if _, e := d.Pool.Exec(ctx, `INSERT INTO users(uuid,name) VALUES($1,'batch')`, user); e != nil {
@@ -346,6 +524,7 @@ func TestNotificationLeaseGeneration(t *testing.T) {
 
 func TestLateBatchAfterOlderBackupCreatesOnlyAccountingTombstone(t *testing.T) {
 	d := openTestDB(t)
+	seedTrafficMembership(t, d, "restored-exit")
 	ctx := context.Background()
 	owner := uuid.NewString()
 	at := time.Now().UTC()
@@ -419,6 +598,7 @@ func TestMemberNotificationClaimRetryAndTerminal(t *testing.T) {
 
 func TestFullCheckpointRestoresOlderDatabaseWithoutIdleLedgerGrowth(t *testing.T) {
 	d := openTestDB(t)
+	seedTrafficMembership(t, d, "restore-exit")
 	ctx := context.Background()
 	user := uuid.NewString()
 	if _, err := d.Pool.Exec(ctx, `INSERT INTO users(uuid,name) VALUES($1,'restore')`, user); err != nil {
@@ -446,29 +626,19 @@ func TestFullCheckpointRestoresOlderDatabaseWithoutIdleLedgerGrowth(t *testing.T
 		t.Fatal(err)
 	}
 	repo := NewTrafficRepo(d)
+	meter := &noMeasuredTraffic{}
+	c := stats.NewDurable(meter, repo, state, nil)
 	checkpoint := func(full bool) {
 		t.Helper()
-		b := runtimestate.TrafficBatch{NodeID: state.NodeID(), BatchID: uuid.NewString(), CollectedAt: now}
-		var e error
+		write := c.Checkpoint
 		if full {
-			e = state.AppendBatchFull(b)
-		} else {
-			e = state.AppendBatch(b)
+			write = c.CheckpointFull
 		}
-		if e != nil {
-			t.Fatal(e)
+		if err := write(ctx); err != nil {
+			t.Fatal(err)
 		}
-		pending, e := state.PendingBatches(100)
-		if e != nil {
-			t.Fatal(e)
-		}
-		for _, batch := range pending {
-			if e = repo.RecordBatch(ctx, batch); e != nil {
-				t.Fatal(e)
-			}
-			if e = state.AckBatch(batch.BatchID); e != nil {
-				t.Fatal(e)
-			}
+		if err := c.Replay(ctx); err != nil {
+			t.Fatal(err)
 		}
 	}
 	checkpoint(false)
@@ -487,7 +657,13 @@ func TestFullCheckpointRestoresOlderDatabaseWithoutIdleLedgerGrowth(t *testing.T
 	if _, err = d.Pool.Exec(ctx, `UPDATE account_exit_usage SET charged_bytes=0 WHERE account_id=$1`, u.AccountID); err != nil {
 		t.Fatal(err)
 	}
-	checkpoint(true)
+	c = stats.NewDurable(meter, repo, state, nil)
+	for range 3 {
+		checkpoint(true)
+	}
+	if err = d.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM traffic_batches WHERE node_id=$1`, state.NodeID()).Scan(&after); err != nil || after != before+1 {
+		t.Fatalf("recovery ledger growth %d -> %d: %v", before, after, err)
+	}
 	var charged, up, down int64
 	if err = d.Pool.QueryRow(ctx, `SELECT charged_bytes,uplink_bytes,downlink_bytes FROM account_exit_usage WHERE account_id=$1 AND exit_id='restore-exit'`, u.AccountID).Scan(&charged, &up, &down); err != nil ||
 		charged != runtimestate.ReservationChunk ||

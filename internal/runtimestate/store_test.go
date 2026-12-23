@@ -509,6 +509,38 @@ func TestClosedStoreCannotUsePrepaidFastPath(t *testing.T) {
 	}
 }
 
+func TestPendingBatchPageBoundsPayloadButAcceptsLargeBatch(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "runtime.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	at := time.Now().UTC()
+	for i, id := range []string{"a", "b", "c", "d"} {
+		length := 600 << 10
+		if id == "c" {
+			length = 2 << 20
+		}
+		b := TrafficBatch{NodeID: s.NodeID(), BatchID: id, CollectedAt: at, Samples: []Sample{{
+			AccountID: "owner", ExitID: "direct", ExitTag: strings.Repeat("x", length), UplinkBytes: int64(i + 1),
+		}}}
+		if err := s.AppendBatch(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	ids, err := s.PendingBatchIDs(ctx)
+	if err != nil || len(ids) != 4 {
+		t.Fatalf("snapshot: %v %v", ids, err)
+	}
+	for i, id := range ids {
+		page, err := s.PendingBatchPage(ctx, ids[i:])
+		if err != nil || len(page) != 1 || page[0].BatchID != id {
+			t.Fatalf("page %q: %d entries, %v", id, len(page), err)
+		}
+	}
+}
+
 func TestJournalCounterAppendDuplicateAckAndReopen(t *testing.T) {
 	s, path, now, _ := fixture(t, ReservationChunk)
 	batch := TrafficBatch{
