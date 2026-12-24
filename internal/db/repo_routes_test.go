@@ -41,6 +41,21 @@ func TestGamingRoutesCoexistAndFollowLocationCapability(t *testing.T) {
 	if err != nil || provisioned.Phase != GamingProvisioning {
 		t.Fatalf("missing pending cloud capability: %+v, %v", provisioned, err)
 	}
+	if _, err := d.Pool.Exec(ctx, `INSERT INTO cloud_offers(id,actor,expires_at,body) VALUES($1,1,now(),'{}')`, exitID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Pool.Exec(ctx, `INSERT INTO cloud_operations(id,state,body) VALUES($1,'pending','{}')`, exitID); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := routes.PendingGamingOperations(ctx); err != nil || len(pending) != 0 {
+		t.Fatalf("picked up an active cloud operation: %+v, %v", pending, err)
+	}
+	if _, err := d.Pool.Exec(ctx, `UPDATE cloud_operations SET state='ready' WHERE id=$1`, exitID); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := routes.PendingGamingOperations(ctx); err != nil || len(pending) != 1 || pending[0] != provisioned {
+		t.Fatalf("missed ready operation awaiting Gaming publication: %+v, %v", pending, err)
+	}
 	attached, err = routes.Attach(ctx, []auth.User{u})
 	if err != nil {
 		t.Fatal(err)

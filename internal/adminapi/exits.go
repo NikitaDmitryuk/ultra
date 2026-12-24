@@ -245,7 +245,7 @@ func (s *Server) clientExitSelection(
 	}
 	hidden := map[string]bool{}
 	for _, route := range u.Routes {
-		if route.ExitID != nil && !route.Published {
+		if route.Purpose != auth.RouteGaming && route.ExitID != nil && !route.Published {
 			hidden[*route.ExitID] = true
 		}
 	}

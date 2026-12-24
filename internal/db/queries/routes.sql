@@ -61,9 +61,12 @@ SELECT * FROM vpn_locations WHERE published AND exit_id IS NOT NULL ORDER BY nam
 SELECT * FROM vpn_locations WHERE id=$1 AND published AND exit_id IS NOT NULL FOR UPDATE;
 
 -- name: ListPendingGamingOperations :many
-SELECT * FROM vpn_locations
-WHERE published AND exit_id IS NOT NULL AND gaming_state IN ('enabling','disabling') AND gaming_phase<>'provisioning'
-ORDER BY id;
+SELECT l.* FROM vpn_locations l
+ WHERE l.published AND l.exit_id IS NOT NULL AND l.gaming_state IN ('enabling','disabling')
+   AND (l.gaming_phase <> 'provisioning' OR (l.applied AND EXISTS (
+     SELECT 1 FROM cloud_operations o WHERE o.id=l.exit_id AND o.state='ready'
+   )))
+ ORDER BY l.id;
 
 -- name: SaveGamingOperation :one
 UPDATE vpn_locations SET

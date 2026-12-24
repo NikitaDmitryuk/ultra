@@ -237,9 +237,12 @@ func (q *Queries) ListGamingLocations(ctx context.Context) ([]VpnLocation, error
 }
 
 const listPendingGamingOperations = `-- name: ListPendingGamingOperations :many
-SELECT id, provider_region, name, exit_id, published, applied, gaming_enabled, gaming_generation, gaming_applied_generation, gaming_state, gaming_phase, gaming_error_code FROM vpn_locations
-WHERE published AND exit_id IS NOT NULL AND gaming_state IN ('enabling','disabling') AND gaming_phase<>'provisioning'
-ORDER BY id
+SELECT l.id, l.provider_region, l.name, l.exit_id, l.published, l.applied, l.gaming_enabled, l.gaming_generation, l.gaming_applied_generation, l.gaming_state, l.gaming_phase, l.gaming_error_code FROM vpn_locations l
+ WHERE l.published AND l.exit_id IS NOT NULL AND l.gaming_state IN ('enabling','disabling')
+   AND (l.gaming_phase <> 'provisioning' OR (l.applied AND EXISTS (
+     SELECT 1 FROM cloud_operations o WHERE o.id=l.exit_id AND o.state='ready'
+   )))
+ ORDER BY l.id
 `
 
 func (q *Queries) ListPendingGamingOperations(ctx context.Context) ([]VpnLocation, error) {

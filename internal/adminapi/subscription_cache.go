@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/subscriptionmeta"
 )
@@ -39,6 +40,19 @@ func (s *Server) handleSubscriptionCache(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "subscription cache unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	// Read route publication from the same database as the revision. The runtime
+	// user snapshot can lag behind a committed Gaming transition.
+	routesByUser := map[string][]auth.RouteCredential{}
+	if s.GamingRoutes != nil {
+		users := s.users.ListAll()
+		if err := s.GamingRoutes.AttachCredentials(r.Context(), users); err != nil {
+			http.Error(w, "subscription cache unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		for _, user := range users {
+			routesByUser[user.UUID] = user.Routes
+		}
+	}
 	entries := map[string]subscriptionCacheEntry{}
 	now := time.Now().UTC()
 	for _, token := range tokens {
@@ -50,6 +64,14 @@ func (s *Server) handleSubscriptionCache(w http.ResponseWriter, r *http.Request)
 		if !ok {
 			http.Error(w, "subscription cache incomplete", http.StatusServiceUnavailable)
 			return
+		}
+		if s.GamingRoutes != nil {
+			var found bool
+			user.Routes, found = routesByUser[id]
+			if !found {
+				http.Error(w, "subscription cache changed during generation", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		_, _, _, nodes := s.clientExitSelection(user)
 		quotaHeaders := http.Header{}

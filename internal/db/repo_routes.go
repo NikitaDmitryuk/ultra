@@ -14,10 +14,10 @@ import (
 type RouteRepo struct{ db *DB }
 
 func NewRouteRepo(d *DB) *RouteRepo { return &RouteRepo{db: d} }
-func (r *RouteRepo) Attach(ctx context.Context, users []auth.User) ([]auth.User, error) {
+func (r *RouteRepo) AttachCredentials(ctx context.Context, users []auth.User) error {
 	rows, e := r.db.Queries.AttachRouteCredentials(ctx)
 	if e != nil {
-		return nil, e
+		return e
 	}
 	byOwner := map[string][]auth.RouteCredential{}
 	for _, row := range rows {
@@ -42,6 +42,13 @@ func (r *RouteRepo) Attach(ctx context.Context, users []auth.User) ([]auth.User,
 
 	for i := range users {
 		users[i].Routes = byOwner[users[i].UUID]
+	}
+	return nil
+}
+
+func (r *RouteRepo) Attach(ctx context.Context, users []auth.User) ([]auth.User, error) {
+	if err := r.AttachCredentials(ctx, users); err != nil {
+		return nil, err
 	}
 	quotaRows, e := r.db.Queries.AttachBlockedExits(ctx)
 	if e != nil {

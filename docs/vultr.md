@@ -252,6 +252,9 @@ UUID локации сохраняется при замене VPS в регио
 Для VPS, созданной с Gaming, этап `apply` подтверждает игровую генерацию после
 применения маршрутов на bridge. Пока `gaming_phase=provisioning`, Gaming не
 выдаётся в подписке, даже если обычная локация уже опубликована.
+Если VPS уже в `ready`, но Gaming остался в `provisioning`, worker проверяет
+привязку VPS, firewall и игровой туннель, затем применяет маршруты на bridge и
+завершает публикацию без переустановки exit.
 
 Источники: [операции](../internal/cloud/service.go), [установщик worker](../internal/cloudinstall/provisioner.go),
 [выбор маршрута](../internal/auth/exit_selection.go), [профили](happ.md).

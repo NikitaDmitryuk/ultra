@@ -140,6 +140,9 @@ func (p *Provisioner) stepGamingLocation(
 	lockTopology func(context.Context) (func(), error),
 	op db.GamingOperation,
 ) db.GamingErrorCode {
+	if op.Phase == db.GamingProvisioning {
+		return p.recoverProvisionedGaming(ctx, lockTopology, op)
+	}
 	unlockTopology, err := lockTopology(ctx)
 	if err != nil {
 		return db.GamingInternalError
@@ -175,6 +178,52 @@ func (p *Provisioner) stepGamingLocation(
 	default:
 		return db.GamingInternalError
 	}
+}
+
+func (p *Provisioner) recoverProvisionedGaming(ctx context.Context, lockTopology func(context.Context) (func(), error), op db.GamingOperation) db.GamingErrorCode {
+	owner, node, _, err := p.gamingTarget(ctx, op)
+	if err != nil || !owner.Offer.GamingEnabled || !p.GamingReady() {
+		return db.GamingInternalError
+	}
+	instance, err := p.API.Get(ctx, owner.InstanceID)
+	if err != nil || !gamingInstanceMatches(owner, node, instance) {
+		return db.GamingExitVerifyFailed
+	}
+	if err := p.API.CheckGamingFirewall(ctx, owner.FirewallID, p.BridgeIP, node.Port); err != nil {
+		return db.GamingExitVerifyFailed
+	}
+	if err := p.Verify(ctx, &owner, instance); err != nil {
+		return db.GamingExitVerifyFailed
+	}
+	unlockTopology, err := lockTopology(ctx)
+	if err != nil {
+		return gamingTransitionCode(err)
+	}
+	defer unlockTopology()
+	unlockCloud, err := db.NewCloudRepo(p.DB).Lock(ctx)
+	if err != nil {
+		return gamingTransitionCode(err)
+	}
+	defer unlockCloud()
+	if err := p.Configurer.Ready(ctx); err != nil {
+		return db.GamingInternalError
+	}
+	if err := p.checkGamingPhase(ctx, op); err != nil {
+		return gamingTransitionCode(err)
+	}
+	current, currentNode, _, err := p.gamingTarget(ctx, op)
+	if err != nil || !current.Offer.GamingEnabled || !gamingInstanceMatches(current, currentNode, instance) || currentNode != node ||
+		current.InstallAttempt != owner.InstallAttempt {
+		return db.GamingInternalError
+	}
+	if err := p.Apply(ctx); err != nil {
+		return db.GamingBridgeApplyFailed
+	}
+	_, err = p.Routes.CompleteGaming(ctx, op.LocationID, op.Generation)
+	if err == nil {
+		err = p.Refresh(ctx)
+	}
+	return gamingTransitionCode(err)
 }
 
 func (p *Provisioner) stepGamingExit(ctx context.Context, op db.GamingOperation) db.GamingErrorCode {

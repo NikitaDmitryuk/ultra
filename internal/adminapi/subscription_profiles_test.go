@@ -143,12 +143,21 @@ func TestHappProfilesPreserveRouteCredentials(t *testing.T) {
 		{ID: "b", Host: "b.example", Port: 443, ServerName: "b.example", Path: "/connect"},
 	}}
 	exit := "nl"
-	user := auth.User{UUID: "owner", Routes: []auth.RouteCredential{{UUID: "country", ExitID: &exit, Published: true}}}
+	user := auth.User{UUID: "owner", Routes: []auth.RouteCredential{
+		{UUID: "country", ExitID: &exit, Published: true},
+		{UUID: "gaming", ExitID: &exit, Purpose: auth.RouteGaming},
+	}}
+	manager, err := exits.NewManager(selectionExitRepo{nodes: []exits.Node{{ID: exit, Enabled: true, CountryCode: "NL"}}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{exits: manager}
+	_, _, health, nodes := server.clientExitSelection(user)
 	profiles, err := subscriptionHapp(
 		spec,
 		user,
-		[]exits.Node{{ID: exit, Enabled: true, CountryCode: "NL"}},
-		map[string]exits.Health{exit: {Eligible: true}},
+		nodes,
+		health,
 	)
 	if err != nil || len(profiles) != 2 {
 		t.Fatalf("profiles=%d err=%v", len(profiles), err)
