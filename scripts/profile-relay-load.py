@@ -94,6 +94,23 @@ def summarize(rows):
             "ttfb_p95_ms": ttfb[math.ceil(len(ttfb) * .95) - 1] if ttfb else None}
 
 
+def latency_probe(args, stop, phase, rows):
+    while not stop.is_set():
+        start = time.monotonic()
+        label = phase[0]
+        if label == "preflight":
+            stop.wait(0.2)
+            continue
+        at = time.time()
+        response = curl(args, args.latency_url, "--fail", "--max-filesize", "4096",
+                        "--output", "/dev/null", "--write-out", "%{time_starttransfer} %{time_total}")
+        ttfb, total = map(float, response.stdout.split())
+        if phase[0] == label:
+            rows[label].append({"started_unix": at, "finished_unix": time.time(), "bytes": 0,
+                                "ok": response.returncode == 0, "ttfb_ms": ttfb * 1000, "total_ms": total * 1000})
+        stop.wait(max(0, 1 - (time.monotonic() - start)))
+
+
 def check_bridge(args, report, phase):
     state = admin(args.ssh, "/v1/hardening")
     report["bridge"].append({"phase": phase, **state})
@@ -149,7 +166,7 @@ def window_summary(args, capture, load):
     return summarize([row for row in load if row["started_unix"] >= start and row["finished_unix"] <= end])
 
 
-def run(args, report):
+def run(args, report, phase):
     prove_egress(args)
     report["egress_preflight"] = True
     caps = admin(args.ssh, "/v1/diagnostics/capabilities")
@@ -163,13 +180,18 @@ def run(args, report):
     ):
         raise RuntimeError("network interface is not available to the bridge profiler")
     wait_for_empty_queue(args, report, "baseline")
+    if args.latency_url:
+        phase[0] = "idle"
+        time.sleep(10)
     baseline = report["samples"]["baseline"]
+    phase[0] = "baseline"
     for _ in range(3):
         baseline.append(sample(args, 0))
         if not baseline[-1]["ok"]:
             raise RuntimeError("HTTPS fixture failed at baseline")
 
     load = report["samples"]["load"]
+    phase[0] = "load"
     stop, warmed = threading.Event(), threading.Event()
     deadline = time.monotonic() + sum(duration + 12 for _, duration in schedule) + 10
 
@@ -206,6 +228,7 @@ def run(args, report):
 
     prove_egress(args)
     report["egress_recovery"] = True
+    phase[0] = "recovery"
     recovery = report["samples"]["recovery"]
     for _ in range(3):
         recovery.append(sample(args, 0))
@@ -222,8 +245,9 @@ def main():
     parser.add_argument("--exit-ip", required=True, type=ipaddress.ip_address)
     parser.add_argument("--echo", required=True, help="HTTPS egress IP echo endpoint")
     parser.add_argument("--target", required=True, help="HTTPS fixture returning exactly --bytes")
+    parser.add_argument("--latency-url", help="optional lightweight HTTPS probe (up to 4096 bytes), at most 1 Hz")
     parser.add_argument("--bytes", type=int, default=2 * 1024 * 1024)
-    parser.add_argument("--streams", type=int, choices=range(1, 5), default=2)
+    parser.add_argument("--streams", type=int, choices=range(1, 9), default=2)
     parser.add_argument("--kib-per-second", type=int, default=512, help="download rate per stream")
     parser.add_argument("--cpu-seconds", type=int, choices=(10, 30), default=30)
     parser.add_argument("--kinds", nargs="+", choices=ARTIFACTS, default=["cpu"],
@@ -239,26 +263,40 @@ def main():
     if (proxy.scheme != "socks5h" or proxy.hostname not in ("127.0.0.1", "::1")
             or not proxy.port or proxy.username is not None or proxy.path or proxy.query or proxy.fragment):
         parser.error("--proxy must be an explicit loopback socks5h:// address")
-    for url in (args.target, args.echo):
+    for url in filter(None, (args.target, args.echo, args.latency_url)):
         parsed = urlsplit(url)
         if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
             parser.error("URLs must use HTTPS without credentials")
-    if (not args.ssh or not 64 <= args.kib_per_second <= 1024
+    if (not args.ssh or not 64 <= args.kib_per_second <= 1525
             or not 65536 <= args.bytes <= 4 * 1024 * 1024
             or args.bytes > 5 * args.kib_per_second * 1024):
-        parser.error("require a bridge command, 64–1024 KiB/s, and 64 KiB–4 MiB fitting in five seconds")
+        parser.error("require a bridge command, 64–1525 KiB/s, and 64 KiB–4 MiB fitting in five seconds")
 
     os.umask(0o077)
     args.output.mkdir(mode=0o700)
     report = {"started_at": datetime.now(timezone.utc).isoformat(), "bridge": [], "captures": {},
               "settings": {key: getattr(args, key) for key in ("bytes", "streams", "kib_per_second", "cpu_seconds", "kinds")},
               "samples": {phase: [] for phase in ("baseline", "load", "recovery")}}
+    phase = ["preflight"]
+    stop_probe = threading.Event()
     try:
-        run(args, report)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            probe = None
+            if args.latency_url:
+                report["latency_samples"] = {key: [] for key in ("idle", "baseline", "load", "recovery")}
+                probe = pool.submit(latency_probe, args, stop_probe, phase, report["latency_samples"])
+            try:
+                run(args, report, phase)
+            finally:
+                stop_probe.set()
+                if probe is not None:
+                    probe.result()
     except (RuntimeError, ValueError, KeyError, OSError, subprocess.TimeoutExpired) as error:
         report["error"] = str(error)
     finally:
         report["summary"] = {phase: summarize(rows) for phase, rows in report["samples"].items()}
+        if "latency_samples" in report:
+            report["latency_summary"] = {phase: summarize(rows) for phase, rows in report["latency_samples"].items()}
         (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({"output": str(args.output), "summary": report["summary"], "error": report.get("error")}))
     return int("error" in report)
