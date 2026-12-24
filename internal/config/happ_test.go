@@ -73,6 +73,49 @@ func TestHappProfilePublicBridges(t *testing.T) {
 	}
 }
 
+func TestHappProfileSingleBridge(t *testing.T) {
+	user := auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee"}
+	for _, tt := range []struct {
+		name, tag string
+		bridges   []SubscriptionBridge
+	}{
+		{name: "default", tag: "bridge-primary"},
+		{
+			name: "explicit", tag: "bridge-custom",
+			bridges: []SubscriptionBridge{{ID: "custom", Host: "bridge.example.com", Port: 443, ServerName: "bridge.example.com", Path: "/vpn"}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			spec := &Spec{
+				PrimaryXHTTP: &PrimaryXHTTPIngress{
+					Host: "primary.example.com", Published: BoolPtr(true),
+					PublicXHTTPTLSSpec: PublicXHTTPTLSSpec{Port: 443, ServerName: "primary.example.com", Path: "/vpn"},
+				},
+				SubscriptionBridges: tt.bridges,
+			}
+			profile, err := BuildHappProfile(spec, user, "Автоматически")
+			if err != nil {
+				t.Fatal(err)
+			}
+			outbounds := profile["outbounds"].([]any)
+			if len(outbounds) != 1 || profile["routing"] != nil || profile["burstObservatory"] != nil {
+				t.Fatal("the sole bridge must be the default outbound without waiting for a probe")
+			}
+			outbound := outbounds[0].(map[string]any)
+			if outbound["tag"] != tt.tag || outbound["protocol"] != "vless" || outbound["settings"].(map[string]any)["id"] != user.UUID {
+				t.Fatal("wrong bridge outbound or credential")
+			}
+			data, err := json.Marshal(profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = core.LoadConfig("json", bytes.NewReader(data)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestHappTLSOnlyEndpoints(t *testing.T) {
 	spec := &Spec{
 		PrimaryXHTTP: &PrimaryXHTTPIngress{

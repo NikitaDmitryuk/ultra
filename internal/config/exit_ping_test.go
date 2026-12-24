@@ -111,7 +111,13 @@ func TestExitPingRoutesRespectRestrictions(t *testing.T) {
 }
 
 func TestHappExitPingObservatory(t *testing.T) {
-	s := &Spec{Role: RoleBridge, DevMode: true, ExitPing: true, HappExitPing: true, HappProviderID: "test"}
+	s := &Spec{
+		Role: RoleBridge, DevMode: true, ExitPing: true, HappExitPing: true, HappProviderID: "test",
+		SubscriptionBridges: []SubscriptionBridge{
+			{ID: "primary", Host: "primary.example.com", Port: 443, ServerName: "primary.example.com", Path: "/vpn"},
+			{ID: "reserve", Host: "reserve.example.com", Port: 443, ServerName: "reserve.example.com", Path: "/vpn"},
+		},
+	}
 	profile, err := BuildHappProfile(s, auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee"}, "Auto")
 	if err != nil {
 		t.Fatal(err)

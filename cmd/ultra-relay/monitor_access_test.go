@@ -61,6 +61,26 @@ func TestMonitorOutputPrivateAtomicAndRejectsLinks(t *testing.T) {
 func TestMonitorProfileIsValidAndDoesNotDownloadProbeBody(t *testing.T) {
 	spec := &config.Spec{Role: config.RoleBridge, DevMode: true, PublicHost: "127.0.0.1", VLESSPort: 24443}
 	u := auth.User{UUID: "11111111-2222-3333-4444-555555555555", Kind: "vless", IsActive: true}
+	t.Run("single bridge", func(t *testing.T) {
+		raw, err := monitorProfile(spec, u, []string{"https://probe.example/health"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = core.LoadConfig("json", bytes.NewReader(raw)); err != nil {
+			t.Fatal(err)
+		}
+		var profile map[string]json.RawMessage
+		if err = json.Unmarshal(raw, &profile); err != nil {
+			t.Fatal(err)
+		}
+		if profile["burstObservatory"] != nil {
+			t.Fatal("the monitor must not wait for a probe when there is only one bridge")
+		}
+	})
+	spec.SubscriptionBridges = []config.SubscriptionBridge{
+		{ID: "primary", Host: "primary.example.com", Port: 443, ServerName: "primary.example.com", Path: "/vpn"},
+		{ID: "reserve", Host: "reserve.example.com", Port: 443, ServerName: "reserve.example.com", Path: "/vpn"},
+	}
 	raw, e := monitorProfile(spec, u, []string{"https://probe.example/health"})
 	if e != nil {
 		t.Fatal(e)

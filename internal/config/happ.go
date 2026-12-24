@@ -77,11 +77,7 @@ func BuildHappProfile(spec *Spec, user auth.User, name string) (map[string]any, 
 			return nil, err
 		}
 	}
-	probeURL := "https://www.google.com/generate_204"
-	if spec.HappExitPing {
-		probeURL = ExitPingURL
-	}
-	return map[string]any{
+	profile := map[string]any{
 		"remarks": name,
 		"log":     map[string]any{"loglevel": "warning"},
 		"inbounds": []any{
@@ -94,29 +90,41 @@ func BuildHappProfile(spec *Spec, user auth.User, name string) (map[string]any, 
 			},
 		},
 		"outbounds": outbounds,
-		"burstObservatory": map[string]any{
-			"subjectSelector": []string{"bridge-"},
-			"pingConfig": map[string]any{
-				"destination": probeURL,
-				"interval":    "10s",
-				"sampling":    1,
-				"timeout":     "5s",
-				"httpMethod":  "GET",
+	}
+	if len(outbounds) == 2 {
+		// A sole bridge needs no health-based choice. Route the first request
+		// through it even before an observatory could report a result.
+		profile["outbounds"] = outbounds[1:]
+		return profile, nil
+	}
+
+	probeURL := "https://www.google.com/generate_204"
+	if spec.HappExitPing {
+		probeURL = ExitPingURL
+	}
+	profile["burstObservatory"] = map[string]any{
+		"subjectSelector": []string{"bridge-"},
+		"pingConfig": map[string]any{
+			"destination": probeURL,
+			"interval":    "10s",
+			"sampling":    1,
+			"timeout":     "5s",
+			"httpMethod":  "GET",
+		},
+	}
+	profile["routing"] = map[string]any{
+		"domainStrategy": "AsIs",
+		"balancers": []any{
+			map[string]any{
+				"tag":         "bridges",
+				"selector":    []string{"bridge-"},
+				"fallbackTag": "block",
+				"strategy":    map[string]any{"type": "leastPing"},
 			},
 		},
-		"routing": map[string]any{
-			"domainStrategy": "AsIs",
-			"balancers": []any{
-				map[string]any{
-					"tag":         "bridges",
-					"selector":    []string{"bridge-"},
-					"fallbackTag": "block",
-					"strategy":    map[string]any{"type": "leastPing"},
-				},
-			},
-			"rules": []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "bridges"}},
-		},
-	}, nil
+		"rules": []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "bridges"}},
+	}
+	return profile, nil
 }
 
 // BuildHappFaultProfiles is a restricted acceptance export. Unreachable .invalid
