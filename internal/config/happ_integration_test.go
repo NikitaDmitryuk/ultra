@@ -20,10 +20,15 @@ import (
 )
 
 func TestHappBridgeFailoverLocalTransfer(t *testing.T) {
-	testHappBridgeFailover(t)
+	testHappBridgeTransfer(t, 2)
 }
 
-func testHappBridgeFailover(t *testing.T) {
+func TestHappSingleBridgeFirstRequest(t *testing.T) {
+	testHappBridgeTransfer(t, 1)
+}
+
+func testHappBridgeTransfer(t *testing.T, bridgeCount int) {
+	t.Helper()
 	var directRequests atomic.Int64
 	directTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		directRequests.Add(1)
@@ -44,7 +49,7 @@ func testHappBridgeFailover(t *testing.T) {
 	var tlsCertificates []string
 	var servers [2]proxy.Runner
 	var configs [2][]byte
-	for i := range servers {
+	for i := range bridgeCount {
 		label := fmt.Sprintf("bridge-%d", i)
 		destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/generate_204" {
@@ -120,7 +125,9 @@ func testHappBridgeFailover(t *testing.T) {
 	}
 	profile["inbounds"].([]any)[0].(map[string]any)["port"] = freePort(t)
 	// A local HTTP probe avoids an external dependency; cadence and strategy stay unchanged.
-	profile["burstObservatory"].(map[string]any)["pingConfig"].(map[string]any)["destination"] = directTarget.URL + "/generate_204"
+	if observer, ok := profile["burstObservatory"].(map[string]any); ok {
+		observer["pingConfig"].(map[string]any)["destination"] = directTarget.URL + "/generate_204"
+	}
 	data, err := json.Marshal(profile)
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +157,18 @@ func testHappBridgeFailover(t *testing.T) {
 			return ""
 		}
 		return string(body)
+	}
+	if bridgeCount == 1 {
+		if got := request(); got != "bridge-0" {
+			t.Fatalf("first request did not pass through the bridge: %q", got)
+		}
+		if err = servers[0].Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := request(); got != "" || directRequests.Load() != 0 {
+			t.Fatalf("request bypassed the unavailable bridge: %q", got)
+		}
+		return
 	}
 	wait := func(want string) string {
 		t.Helper()
