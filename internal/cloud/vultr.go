@@ -367,13 +367,18 @@ func checkGamingFirewallRules(rules []vultrGamingFirewallRule, bridgeIP string, 
 			if !vultrPortMayMatch(current.Port, tunnelPort) {
 				continue
 			}
-			if current.IPType == "v4" && current.Size == 32 && current.Subnet == bridgeIP && current.Source == "" {
+			if current.isBridgeIPv4Host(bridgeIP) {
 				continue
 			}
 		}
 		return ErrConflict
 	}
 	return nil
+}
+
+func (r vultrGamingFirewallRule) isBridgeIPv4Host(bridgeIP string) bool {
+	return r.IPType == "v4" && r.Size == 32 && r.Subnet == bridgeIP &&
+		(r.Source == "" || r.Source == bridgeIP+"/32")
 }
 
 // Vultr represents a port range as first:last. Treat omitted or unrecognized
@@ -402,8 +407,7 @@ func (v *Vultr) SetGamingFirewall(ctx context.Context, firewallID, bridgeIP stri
 	}
 	found := false
 	for _, current := range rules {
-		if current.IPType != want.IPType || current.Protocol != want.Protocol || current.Subnet != want.Subnet ||
-			current.Size != want.Size || current.Port != want.Port || current.Source != want.Source {
+		if current.Protocol != want.Protocol || current.Port != want.Port || !current.isBridgeIPv4Host(want.Subnet) {
 			continue
 		}
 		if enabled {

@@ -122,6 +122,7 @@ func TestSetGamingFirewallReconcilesOnlyBridgeScopedUDP(t *testing.T) {
 		Subnet   string `json:"subnet"`
 		Size     int    `json:"subnet_size"`
 		Port     string `json:"port"`
+		Source   string `json:"source,omitempty"`
 	}
 	rules := []rule{
 		{ID: 1, IPType: "v4", Protocol: "tcp", Subnet: "192.0.2.10", Size: 32, Port: "443"},
@@ -149,6 +150,7 @@ func TestSetGamingFirewallReconcilesOnlyBridgeScopedUDP(t *testing.T) {
 				t.Errorf("create request included server-assigned id %d", added.ID)
 			}
 			added.ID = 3
+			added.Source = added.Subnet + "/32"
 			rules = append(rules, added)
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodDelete:
@@ -176,6 +178,12 @@ func TestSetGamingFirewallReconcilesOnlyBridgeScopedUDP(t *testing.T) {
 	if len(rules) != 3 || rules[2].Protocol != "udp" || rules[2].Subnet != "192.0.2.10" || rules[2].Port != "443" {
 		t.Fatalf("enabled rules = %#v", rules)
 	}
+	if err := api.CheckGamingFirewall(ctx, "fw", "192.0.2.10", 443); err != nil {
+		t.Fatal("check normalized gaming rule:", err)
+	}
+	if err := api.SetGamingFirewall(ctx, "fw", "192.0.2.10", 443, true); err != nil || len(rules) != 3 {
+		t.Fatalf("idempotent enable: rules=%#v err=%v", rules, err)
+	}
 	if err := api.SetGamingFirewall(ctx, "fw", "192.0.2.10", 443, false); err != nil {
 		t.Fatal("disable gaming rule:", err)
 	}
@@ -195,6 +203,7 @@ func TestSetGamingFirewallRejectsBroaderRulesWithoutEditingThem(t *testing.T) {
 		"other IPv4 host": {IPType: "v4", Protocol: "udp", Subnet: "198.51.100.7", Size: 32, Port: "443"},
 		"omitted port":    {IPType: "v4", Protocol: "udp", Subnet: "0.0.0.0", Size: 0},
 		"provider source": {IPType: "v4", Protocol: "udp", Subnet: "192.0.2.10", Size: 32, Port: "443", Source: "cloudflare"},
+		"mismatched CIDR": {IPType: "v4", Protocol: "udp", Subnet: "192.0.2.10", Size: 32, Port: "443", Source: "192.0.2.0/24"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
