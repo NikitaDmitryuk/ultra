@@ -644,6 +644,23 @@ class ActivationTests(unittest.TestCase):
                 self.assertEqual(["systemctl", "is-active", "--quiet", "nginx.service"], commands.call_args_list[0].args[0])
                 self.assertIn(unittest.mock.call(["/usr/sbin/nginx", "-t"], 15), commands.call_args_list)
 
+    def test_bridge_ingress_publication_matches_relay_default(self):
+        with self.ingress_fixture("bridge") as (tx, _, _, connections, _):
+            spec = self.legacy_spec("bridge")
+            endpoint = spec["primary_xhttp"]
+            endpoint.pop("published", None)
+            self.assertEqual(64, len(tx.validate_ingress(spec)))
+            endpoint["published"] = None
+            self.assertEqual(64, len(tx.validate_ingress(spec)))
+            connections.clear()
+            for value in (False, 1, "true"):
+                with self.subTest(published=value):
+                    endpoint["published"] = value
+                    with self.assertRaisesRegex(activate.UpdateError, "ingress migration required") as error:
+                        tx.validate_ingress(spec)
+                    self.assertEqual("primary XHTTP ingress is not published", str(error.exception.__cause__))
+            self.assertEqual([], connections)
+
     def test_legacy_ingress_and_conversion_flag_cannot_prepare_or_stop(self):
         for convert in (False, True):
             with self.subTest(convert=convert), self.ingress_fixture("exit") as (tx, marker, config, connections, commands):

@@ -517,7 +517,8 @@ class Transaction:
                 raise UpdateError("loaded ingress configuration differs")
             if role == "bridge":
                 endpoint = spec["primary_xhttp"]
-                if endpoint.get("published") is not True:
+                published = endpoint.get("published")
+                if published is not None and published is not True:
                     raise UpdateError("primary XHTTP ingress is not published")
                 base, path = endpoint["backend_port"], endpoint["path"]
                 listen_port = endpoint["port"]
