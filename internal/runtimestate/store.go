@@ -449,7 +449,7 @@ func (s *Store) SetQuotaLimits(limits []QuotaLimit) error {
 // Both writer locks are held across the policy transaction and migration of held
 // records, so a completion cannot observe only half of the new charging policy.
 func (s *Store) commitLimits(limits []QuotaLimit, updateSnapshot func(*bolt.Tx) error) error {
-	if err := s.flushTransfersLocked(); err != nil {
+	if err := s.flushTransfersLocked(false); err != nil {
 		return err
 	}
 	if s.policyErr != nil {
@@ -941,7 +941,7 @@ func (s *Store) Reserve(account, exit string, want int64) (int64, error) {
 	// Persist earlier completed bytes before capturing a durable emergency baseline.
 	// Otherwise a crash could leave the baseline ahead of the durable spend.
 	if a != nil {
-		if err := s.flushTransfersLocked(); err != nil {
+		if err := s.flushTransfersLocked(false); err != nil {
 			return 0, err
 		}
 	}

@@ -419,7 +419,7 @@ func (a *transferAccounting) signalChanged() {
 
 // A callback failure is safe to retry. A commit error is ambiguous: never
 // retry it in this process, as the same deltas might already be durable.
-// The caller holds Store.mu; the accounting lock serializes policy and admissions.
+// The caller holds Store.mu, which serializes durable changes to quota policy.
 func (s *Store) flushTransfers() error {
 	a := s.transfers
 	if a == nil {
@@ -427,10 +427,13 @@ func (s *Store) flushTransfers() error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return s.flushTransfersLocked()
+	return s.flushTransfersLocked(true)
 }
 
-func (s *Store) flushTransfersLocked() error {
+// Policy transitions and prepaid reservations keep the accounting lock throughout
+// their transaction. Ordinary flushes can admit new buffers against the unchanged
+// policy while the snapshot is being committed.
+func (s *Store) flushTransfersLocked(allowConcurrentTransfers bool) error {
 	a := s.transfers
 	if a.flushErr != nil {
 		return a.flushErr
@@ -449,15 +452,15 @@ func (s *Store) flushTransfersLocked() error {
 	if a.update != nil {
 		update = a.update
 	}
-	var callbackErr error
-	err := update(func(tx *bolt.Tx) (err error) {
-		defer func() { callbackErr = err }()
+	// Policy changes need Store.mu, so this map is stable for the transaction.
+	uncertainPoolRows := a.uncertainPoolRows
+	write := func(tx *bolt.Tx) error {
 		rows := tx.Bucket(quotaBucket)
 		for k, n := range deltas {
 			key := []byte(k)
 			var q quotaState
 			raw := rows.Get(key)
-			if charge, ok := a.uncertainPoolRows[k]; raw == nil && ok {
+			if charge, ok := uncertainPoolRows[k]; raw == nil && ok {
 				q.QuotaLimit = charge
 			} else if err := json.Unmarshal(raw, &q); err != nil {
 				return err
@@ -478,7 +481,20 @@ func (s *Store) flushTransfersLocked() error {
 			}
 		}
 		return nil
-	})
+	}
+	var callbackErr error
+	err := func() error {
+		// Keep the snapshot in completed until commit succeeds, so admissions still
+		// charge it against both quota and the bounded uncommitted byte budget.
+		if allowConcurrentTransfers {
+			a.mu.Unlock()
+			defer a.mu.Lock()
+		}
+		return update(func(tx *bolt.Tx) error {
+			callbackErr = write(tx)
+			return callbackErr
+		})
+	}()
 	if err != nil {
 		if callbackErr == nil {
 			a.flushErr = err

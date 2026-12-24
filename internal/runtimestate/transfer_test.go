@@ -13,6 +13,75 @@ import (
 	boltErrors "go.etcd.io/bbolt/errors"
 )
 
+func TestTransferAdmissionWhileFlushCommits(t *testing.T) {
+	s, _, _, _ := fixture(t, 1000)
+	defer func() { _ = s.Close() }()
+	ctx := context.Background()
+	first, err := s.BeginTransfer(ctx, "account", "exit", 600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Complete(true)
+
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	finishCommit := func() { releaseOnce.Do(func() { close(release) }) }
+	defer finishCommit()
+	var startOnce sync.Once
+	s.mu.Lock()
+	s.transfers.update = func(fn func(*bolt.Tx) error) error {
+		startOnce.Do(func() { close(started) })
+		<-release
+		return s.db.Update(fn)
+	}
+	s.mu.Unlock()
+	flushed := make(chan error, 1)
+	go func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		flushed <- s.flushTransfers()
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("quota commit did not start")
+	}
+
+	transferred := make(chan error, 1)
+	go func() {
+		second, err := s.BeginTransfer(ctx, "account", "exit", 250)
+		if err != nil {
+			transferred <- err
+			return
+		}
+		second.Complete(true)
+		extra, err := s.BeginTransfer(ctx, "account", "exit", 151)
+		if err == nil {
+			extra.Complete(false)
+		}
+		if !errors.Is(err, ErrQuota) {
+			transferred <- fmt.Errorf("admission ignored pending spend: %v", err)
+			return
+		}
+		transferred <- nil
+	}()
+	select {
+	case err := <-transferred:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("transfers blocked on the quota commit")
+	}
+	finishCommit()
+	if err := <-flushed; err != nil {
+		t.Fatal(err)
+	}
+	if left, err := s.Remaining("account", "exit"); err != nil || left != 150 {
+		t.Fatalf("remaining after concurrent completion = %d, %v; want 150", left, err)
+	}
+}
+
 func TestAmbiguousTransferCommitFailsClosedWithoutRetry(t *testing.T) {
 	for _, committed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "not-committed", true: "committed"}[committed], func(t *testing.T) {
