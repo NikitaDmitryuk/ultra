@@ -609,7 +609,8 @@ class ActivationTests(unittest.TestCase):
 
             def connection(host, port, timeout):
                 self.assertEqual("127.0.0.1", host)
-                self.assertEqual(3, timeout)
+                landing = 18082 if role == "bridge" else 445
+                self.assertEqual(3 if port == landing else 15, timeout)
                 response = SimpleNamespace(status=200, read=lambda _: b"<html>Workbench</html>",
                                            getheader=lambda name: {"Content-Type": "text/html; charset=utf-8", "Server": "nginx"}[name])
                 return SimpleNamespace(request=lambda method, target: connections.append((port, method, target)),

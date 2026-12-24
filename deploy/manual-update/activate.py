@@ -556,7 +556,9 @@ class Transaction:
                 raise UpdateError("ingress does not route through Admission")
             responses = []
             for port, target in [(landing, "/"), (admission, path.rstrip("/") + "/" + "0" * 32)]:
-                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                # An unmatched GET waits for Admission's 10-second session timeout.
+                timeout = 15 if port == admission else 3
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
                 try:
                     connection.request("GET", target)
                     response = connection.getresponse()
