@@ -227,7 +227,14 @@
       ansible.builtin.command:
         argv: [sysctl, -p, /etc/sysctl.d/90-ultra-exit-tcp.conf]
       changed_when: true
-      when: relay_exit_tcp_notsent_lowat.stdout != '131072'
+      when:
+        - not ansible_check_mode
+        - relay_exit_tcp_notsent_lowat.stdout != '131072'
+    - name: Report live Exit TCP drift in check mode
+      ansible.builtin.debug:
+        msg: The live Exit TCP not-sent low-water mark would be set to 131072.
+      changed_when: relay_exit_tcp_notsent_lowat.stdout != '131072'
+      when: ansible_check_mode
 - name: Install and configure the Exit Nginx front door
   when: ultra_spec.role == 'exit'
   block:
