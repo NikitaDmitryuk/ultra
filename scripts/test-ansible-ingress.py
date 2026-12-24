@@ -186,6 +186,13 @@ assert 'location / {' in subscription_front
 relay_tasks = yaml.safe_load((source.parents[1] / 'roles/relay/tasks/main.yml').read_text())
 exit_install = next(task for task in relay_tasks if task.get('name') == 'Install and configure the Exit Nginx front door')
 assert exit_install['when'] == "ultra_spec.role == 'exit'"
+exit_queue = next(task for task in relay_tasks if task.get('name') == 'Bound the TCP write queue on dedicated exits')
+assert exit_queue['when'] == "ultra_spec.role == 'exit'"
+persist_queue, read_queue, apply_queue = exit_queue['block']
+assert persist_queue['ansible.builtin.copy']['content'] == 'net.ipv4.tcp_notsent_lowat = 131072\n'
+assert read_queue['ansible.builtin.command']['argv'] == ['sysctl', '-n', 'net.ipv4.tcp_notsent_lowat']
+assert apply_queue['ansible.builtin.command']['argv'] == ['sysctl', '-p', persist_queue['ansible.builtin.copy']['dest']]
+assert apply_queue['when'] == "relay_exit_tcp_notsent_lowat.stdout != '131072'"
 bridge_gaming_certificate = next(task for task in relay_tasks if task.get('name') ==
                                  'Copy the public ingress certificate for bridge Gaming Hysteria')
 assert "ultra_spec.primary_xhttp.published | default(true) | bool" in bridge_gaming_certificate['when']

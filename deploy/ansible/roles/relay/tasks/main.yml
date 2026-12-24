@@ -207,6 +207,27 @@
       loop:
         - /etc/ultra-relay/fullchain.pem
         - /etc/ultra-relay/privkey.pem
+- name: Bound the TCP write queue on dedicated exits
+  when: ultra_spec.role == 'exit'
+  block:
+    - name: Persist the Exit TCP not-sent low-water mark
+      ansible.builtin.copy:
+        content: "net.ipv4.tcp_notsent_lowat = 131072\n"
+        dest: /etc/sysctl.d/90-ultra-exit-tcp.conf
+        owner: root
+        group: root
+        mode: "0644"
+    - name: Read the live Exit TCP not-sent low-water mark
+      ansible.builtin.command:
+        argv: [sysctl, -n, net.ipv4.tcp_notsent_lowat]
+      register: relay_exit_tcp_notsent_lowat
+      changed_when: false
+      check_mode: false
+    - name: Apply the Exit TCP not-sent low-water mark
+      ansible.builtin.command:
+        argv: [sysctl, -p, /etc/sysctl.d/90-ultra-exit-tcp.conf]
+      changed_when: true
+      when: relay_exit_tcp_notsent_lowat.stdout != '131072'
 - name: Install and configure the Exit Nginx front door
   when: ultra_spec.role == 'exit'
   block:
