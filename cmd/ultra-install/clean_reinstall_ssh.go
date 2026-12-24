@@ -11,7 +11,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -23,10 +22,6 @@ import (
 )
 
 type cleanReinstallRouteRunner func(context.Context, ...string) ([]byte, error)
-
-func cleanReinstallIPRoute(ctx context.Context, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, "/usr/bin/ip", args...).Output()
-}
 
 // Only hardware-backed interfaces are accepted; virtual, loopback and tunnel
 // interfaces have no device entry under the kernel's physical device tree.
@@ -83,21 +78,6 @@ func cleanReinstallRoute(ctx context.Context, run cleanReinstallRouteRunner, add
 		return "", errors.New("route lookup ambiguous")
 	}
 	return routes[0].Dev, nil
-}
-
-func newCleanReinstallSystemTransport(
-	p *installplan.InstallPlan,
-	workspace, helperSHA string,
-	executable func() (string, error),
-	ctx context.Context,
-	run cleanReinstallRouteRunner,
-) (*cleanReinstallSSHTransport, error) {
-	if ctx == nil || run == nil {
-		return nil, errors.New("clean_reinstall_transport_configuration_invalid")
-	}
-	return newCleanReinstallTransport(p, workspace, helperSHA, executable,
-		func(name string) error { return cleanReinstallPhysicalInterface("/sys", name) },
-		func(address, source string) (string, error) { return cleanReinstallRoute(ctx, run, address, source) })
 }
 
 // A workspace is an operator-owned 0700 directory; each literal host has a

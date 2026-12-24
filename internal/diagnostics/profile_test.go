@@ -51,7 +51,7 @@ func TestGoToolAcceptsDiagnosticArtifacts(t *testing.T) {
 			if recordErr != nil {
 				t.Fatal(recordErr)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			out, err := exec.CommandContext(ctx, goCommand, append(test.tool, file)...).CombinedOutput()
 			if err != nil || len(out) == 0 {

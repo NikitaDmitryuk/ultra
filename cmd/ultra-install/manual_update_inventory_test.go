@@ -126,13 +126,25 @@ def exists(self):
  return mode in ('pins_trust','exact_pins','success_pins','bad_pins','second_error','second_exception','empty','malformed','wrong_host','other')
 Path.exists=exists
 Path.is_symlink=lambda self:False
+original_read_text=Path.read_text
+def read_text(self):
+ if self.name=='known_hosts':return '192.0.2.1 ssh-ed25519 key\n[192.0.2.1]:22 ssh-ed25519 key\n'
+ return original_read_text(self)
+Path.read_text=read_text
+lookups={}
 def run(argv,**kw):
  if argv[0]=='ssh-keygen':
+  if argv[1]=='-l':return types.SimpleNamespace(returncode=0)
+  host=argv[2]
+  lookups[host]=lookups.get(host,0)+1
+  if lookups[host]==2:
+   if mode in ('empty','fallback_empty'):return types.SimpleNamespace(returncode=1,stdout='',stderr='')
+   return types.SimpleNamespace(returncode=0,stdout=host+' ssh-ed25519 key\n',stderr='')
   if mode in ('exact_pins','exact_fallback'):raise ValueError('secret exact pins')
   if argv[2].startswith('[') and mode=='second_exception':raise ValueError('secret')
   if argv[2].startswith('[') and mode=='second_error':return types.SimpleNamespace(returncode=1,stdout='',stderr='secret')
   if mode in ('bad_pins','fallback_nonzero'):return types.SimpleNamespace(returncode=2,stdout='secret')
-  if mode in ('empty','fallback_empty'):return types.SimpleNamespace(returncode=0,stdout='# secret\n')
+  if mode in ('empty','fallback_empty'):return types.SimpleNamespace(returncode=1,stdout='# secret\n',stderr='')
   if mode in ('malformed','fallback_malformed'):return types.SimpleNamespace(returncode=0,stdout='secret wrong\n')
   if mode=='wrong_host':return types.SimpleNamespace(returncode=0,stdout='wrong ssh-ed25519 secret\n')
   if mode=='other':return types.SimpleNamespace(returncode=0,stdout=None)

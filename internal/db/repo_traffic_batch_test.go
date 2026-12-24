@@ -315,7 +315,8 @@ func TestReplayDeletedPre025ExitRequiresHistoricalBudgetEvidence(t *testing.T) {
 	}
 	var up, charged int64
 	if err := d.Pool.QueryRow(ctx, `SELECT uplink_bytes,charged_bytes FROM account_exit_usage WHERE account_id=$1 AND exit_id=$2 AND period=$3`, account, exit, period).
-		Scan(&up, &charged); err != nil || up != 14 ||
+		Scan(&up, &charged); err != nil ||
+		up != 14 ||
 		charged != 30 {
 		t.Fatalf("unexpected replay usage %d/%d: %v", up, charged, err)
 	}

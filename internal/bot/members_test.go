@@ -110,7 +110,10 @@ func TestSelfTrafficOwnerIsolation(t *testing.T) {
 		}
 		if valid {
 			body := w.Body.String()
-			if strings.Contains(body, "vultr") || strings.Contains(body, "Atlanta") || strings.Contains(body, "Secret") || strings.Contains(body, "old") || strings.Contains(body, "hidden") || !strings.Contains(body, `"quota_kind":"shared"`) ||
+			if strings.Contains(body, "vultr") || strings.Contains(body, "Atlanta") || strings.Contains(body, "Secret") ||
+				strings.Contains(body, "old") ||
+				strings.Contains(body, "hidden") ||
+				!strings.Contains(body, `"quota_kind":"shared"`) ||
 				!strings.Contains(body, `"quota_kind":"direct"`) ||
 				!strings.Contains(body, `"name":"Выход 1"`) ||
 				strings.Count(body, `"tag":"exit-1"`) != 3 ||
