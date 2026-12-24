@@ -386,7 +386,8 @@ class ActivationTests(unittest.TestCase):
                     patch.object(tx, "restore") as restore, patch.object(tx, "start_relay") as start,
                     patch.object(activate, "copy_binary") as copy_binary,
                 ):
-                    with self.assertRaisesRegex(activate.UpdateError, failure):
+                    expected = "bridge journal drain failed after final checkpoint" if failure == "drain" else "stop"
+                    with self.assertRaisesRegex(activate.UpdateError, expected):
                         tx.activate()
                     self.assertEqual("stopping" if failure == "stop" else "draining", tx.state["phase"])
                     self.assertEqual(int(failure == "drain"), drain.call_count)

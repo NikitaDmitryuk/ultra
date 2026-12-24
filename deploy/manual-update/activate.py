@@ -821,7 +821,11 @@ class Transaction:
         if self.manifest["role"] == "bridge":
             self.require_journal_binding()
             self.phase(phase)
-            self.relay_command(BIN / "ultra-relay", ["-runtime-state", JOURNAL, "-drain-journal"])
+            try:
+                self.relay_command(BIN / "ultra-relay", ["-runtime-state", JOURNAL, "-drain-journal"])
+            except UpdateError as error:
+                raise UpdateError("bridge journal drain failed after final checkpoint; retain start inhibit and journal: "
+                                  + str(error)) from error
             self.require_journal_binding()
 
     def restore_files(self, checkpoint):
