@@ -17,6 +17,21 @@ import activate
 
 
 class ActivationTests(unittest.TestCase):
+    def test_tunnel_recovery_checks_unit_files_without_systemctl_pattern(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'proc').mkdir()
+            for listing in (b'nginx.service enabled\n', b'ultra-tunnel-tls-reconcile.timer disabled\n'):
+                with patch.object(activate, 'command', side_effect=[b'', listing]) as command:
+                    if listing.startswith(b'nginx'):
+                        activate.reject_unaccepted_tunnel_recovery(root)
+                    else:
+                        with self.assertRaisesRegex(activate.UpdateError, 'unaccepted tunnel TLS recovery'):
+                            activate.reject_unaccepted_tunnel_recovery(root)
+                    self.assertEqual(command.call_args.args[0], [
+                        'systemctl', 'list-unit-files', '--no-legend', '--no-pager', '--plain',
+                    ])
+
     def test_unaccepted_tunnel_recovery_is_read_only_and_rejects_unknown_hook(self):
         template = Path(__file__).resolve().parents[1] / 'ansible/roles/tunnel_certificate/templates/deploy-certificate.sh.j2'
         with tempfile.TemporaryDirectory() as directory:

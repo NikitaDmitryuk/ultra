@@ -82,10 +82,12 @@ def reject_unaccepted_tunnel_recovery(root=Path('/')):
         for unit in units:
             if any(os.path.lexists(root / directory / (unit + suffix)) for suffix in ('', '.d')):
                 raise error
-    for action in ('list-units', 'list-unit-files'):
-        flags = ['--all'] if action == 'list-units' else []
-        if command(['systemctl', action, '--no-legend', '--no-pager', '--plain', *flags, '--', *units], 15).strip():
-            raise error
+    if command(['systemctl', 'list-units', '--no-legend', '--no-pager', '--plain', '--all', '--', *units], 15).strip():
+        raise error
+    # Some systemd versions exit 1 for a filtered list with no matching files.
+    unit_files = command(['systemctl', 'list-unit-files', '--no-legend', '--no-pager', '--plain'], 15)
+    if any(fields[0] in units for line in unit_files.splitlines() if (fields := line.decode().split())):
+        raise error
     if os.path.lexists(hook):
         regular(hook)
         raw = hook.read_bytes()
