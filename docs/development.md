@@ -443,6 +443,12 @@ Nginx 1.24. Для локального запуска задай этот па�
 подтверждает поведение пинга в Happ на устройстве.
 Источник: [проверка](../internal/config/primary_serverfirst_integration_test.go).
 
+`GOMAXPROCS=2 go test ./cmd/ultra-relay -run '^$' -bench '^BenchmarkXHTTPAdmissionDownlink$' -benchmem`
+сравнивает production reverse proxy с пулом буферов и без него. Вход — HTTP/1.1,
+Xray заменён локальным h2c источником с порциями 2 и 16 КиБ. `writes/MiB` считает
+вызовы `net.Conn.Write` на стороне admission, а не пакеты; для вывода о задержке
+или скорости VPN нужен замер на полном маршруте.
+
 `TestHappBridgeFailoverLocalTransfer` проверяет передачу через TLS/XHTTP профили
 и их failover в тестовой конфигурации, включая блокировку, когда оба пути недоступны.
 JSON-профили используют BurstObservatory с `sampling: 1`: результат читается как

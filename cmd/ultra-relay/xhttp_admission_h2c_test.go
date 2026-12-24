@@ -29,7 +29,7 @@ func h2cAdmissionFixture(t *testing.T, handler http.Handler) (*proxy.XHTTPAdmiss
 	if err != nil {
 		t.Fatal(err)
 	}
-	upstream := newXHTTPAdmissionUpstream(target)
+	upstream := proxy.NewXHTTPAdmissionUpstream(target)
 	t.Cleanup(upstream.Transport.(*http.Transport).CloseIdleConnections)
 	a := proxy.NewXHTTPAdmission("/connect", time.Second, 16, upstream, http.NotFoundHandler())
 	id := uuid.New()

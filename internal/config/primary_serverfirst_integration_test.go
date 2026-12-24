@@ -242,14 +242,8 @@ func startInteractiveAdmission(t *testing.T, primary *PrimaryXHTTPIngress, crede
 		w.Header().Set("Server", "nginx")
 		_, _ = io.WriteString(w, LandingHTML())
 	})
-	protocols := new(http.Protocols)
-	protocols.SetUnencryptedHTTP2(true)
-	transport := &http.Transport{Protocols: protocols}
-	t.Cleanup(transport.CloseIdleConnections)
-	upstream := &httputil.ReverseProxy{Transport: transport, FlushInterval: -1, Rewrite: func(req *httputil.ProxyRequest) {
-		req.SetURL(upstreamURL)
-		req.Out.Host = req.In.Host
-	}}
+	upstream := proxy.NewXHTTPAdmissionUpstream(upstreamURL)
+	t.Cleanup(upstream.Transport.(*http.Transport).CloseIdleConnections)
 	admission := proxy.NewXHTTPAdmission(primary.Path, 700*time.Millisecond, 4096, upstream, website)
 	admission.ReplaceCredentials([]string{credential})
 	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", primary.BackendPort+1))

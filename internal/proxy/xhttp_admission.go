@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +17,48 @@ import (
 )
 
 const defaultAbandonedSessionTimeout = 10 * time.Second
+
+// NewXHTTPAdmissionUpstream proxies admitted requests to the loopback Xray h2c listener.
+func NewXHTTPAdmissionUpstream(upstreamURL *url.URL) *httputil.ReverseProxy {
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	return &httputil.ReverseProxy{
+		Transport:  &http.Transport{Protocols: protocols, DialContext: dialer.DialContext},
+		BufferPool: &xhttpCopyBufferPool{},
+		Rewrite: func(request *httputil.ProxyRequest) {
+			request.SetURL(upstreamURL)
+			request.Out.Host = request.In.Host
+			request.Out.Header.Del("X-Ultra-Proxy")
+			// Nginx overwrites these headers, and this server listens only on
+			// loopback. Rewrite strips forwarding headers before this callback.
+			if request.In.Header.Get("X-Ultra-Proxy") == "1" {
+				if address := request.In.Header.Get("X-Forwarded-For"); net.ParseIP(address) != nil {
+					request.Out.Header.Set("X-Forwarded-For", address)
+					request.Out.Header.Set("X-Ultra-Proxy", "1")
+				}
+			}
+		},
+		FlushInterval: -1,
+	}
+}
+
+const xhttpCopyBufferSize = 32 << 10 // Match httputil.ReverseProxy's default copy buffer.
+
+type xhttpCopyBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *xhttpCopyBufferPool) Get() []byte {
+	if buf := p.pool.Get(); buf != nil {
+		return buf.(*[xhttpCopyBufferSize]byte)[:]
+	}
+	return make([]byte, xhttpCopyBufferSize)
+}
+
+func (p *xhttpCopyBufferPool) Put(buf []byte) {
+	p.pool.Put((*[xhttpCopyBufferSize]byte)(buf))
+}
 
 // XHTTPAdmission is a stream-up admission proof of concept. It must sit before
 // Xray, with the same credential snapshot. Admission requires read deadlines;

@@ -1,11 +1,9 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"time"
@@ -40,7 +38,7 @@ func makeXHTTPAdmission(spec *config.Spec) (*proxy.XHTTPAdmission, *http.Server,
 		return nil, nil, nil, fmt.Errorf("invalid XHTTP admission listener port")
 	}
 	upstreamURL, _ := url.Parse("http://127.0.0.1:" + strconv.Itoa(backendPort))
-	upstream := newXHTTPAdmissionUpstream(upstreamURL)
+	upstream := proxy.NewXHTTPAdmissionUpstream(upstreamURL)
 	website := landingHandler()
 	admission := proxy.NewXHTTPAdmission(path, 700*time.Millisecond, 4096, upstream, website)
 	if spec.Role == config.RoleExit {
@@ -55,32 +53,4 @@ func makeXHTTPAdmission(spec *config.Spec) (*proxy.XHTTPAdmission, *http.Server,
 		return nil, nil, nil, err
 	}
 	return admission, server, listener, nil
-}
-
-func newXHTTPAdmissionUpstream(upstreamURL *url.URL) *httputil.ReverseProxy {
-	protocols := new(http.Protocols)
-	protocols.SetUnencryptedHTTP2(true)
-	transport := &http.Transport{
-		Protocols: protocols,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, addr)
-		},
-	}
-	return &httputil.ReverseProxy{
-		Transport: transport,
-		Rewrite: func(request *httputil.ProxyRequest) {
-			request.SetURL(upstreamURL)
-			request.Out.Host = request.In.Host
-			request.Out.Header.Del("X-Ultra-Proxy")
-			// Nginx overwrites these headers, and this server listens only on
-			// loopback. Rewrite strips forwarding headers before this callback.
-			if request.In.Header.Get("X-Ultra-Proxy") == "1" {
-				if address := request.In.Header.Get("X-Forwarded-For"); net.ParseIP(address) != nil {
-					request.Out.Header.Set("X-Forwarded-For", address)
-					request.Out.Header.Set("X-Ultra-Proxy", "1")
-				}
-			}
-		},
-		FlushInterval: -1,
-	}
 }
