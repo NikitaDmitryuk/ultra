@@ -180,7 +180,11 @@ func (p *Provisioner) stepGamingLocation(
 	}
 }
 
-func (p *Provisioner) recoverProvisionedGaming(ctx context.Context, lockTopology func(context.Context) (func(), error), op db.GamingOperation) db.GamingErrorCode {
+func (p *Provisioner) recoverProvisionedGaming(
+	ctx context.Context,
+	lockTopology func(context.Context) (func(), error),
+	op db.GamingOperation,
+) db.GamingErrorCode {
 	owner, node, _, err := p.gamingTarget(ctx, op)
 	if err != nil || !owner.Offer.GamingEnabled || !p.GamingReady() {
 		return db.GamingInternalError
