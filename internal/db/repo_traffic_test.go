@@ -204,7 +204,7 @@ func TestTrafficTimelinesMergeUncompactedHistoryAndGroupBuckets(t *testing.T) {
 			oldDelete,
 		)
 	})
-	day := time.Now().UTC().Truncate(24 * time.Hour)
+	day := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
 	for _, h := range []int{1, 2, 7} {
 		if _, err := database.Pool.Exec(ctx, `INSERT INTO traffic_hourly(user_uuid,bucket_start,exit_tag,uplink_bytes) VALUES($1,$2,'x',1)`, userUUID, day.Add(time.Duration(h)*time.Hour)); err != nil {
 			t.Fatal(err)
