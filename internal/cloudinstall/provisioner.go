@@ -768,24 +768,36 @@ func (p *Provisioner) Publish(ctx context.Context, op *cloud.Operation) error {
 // accepted the resulting runtime. A retry can therefore skip an apply whose
 // receipt was committed before the caller lost its response.
 func (p *Provisioner) ApplyRoute(ctx context.Context, op *cloud.Operation) error {
-	if applied, err := p.Routes.IsApplied(ctx, op.ExitID); err != nil {
+	applied, err := p.Routes.IsApplied(ctx, op.ExitID)
+	if err != nil {
 		return err
-	} else if applied {
-		return p.Refresh(ctx)
 	}
-	// A new budget has no provider observation yet. Applying it immediately
-	// would confirm a location whose credential still falls back for quota.
-	if p.RefreshQuota == nil {
-		return cloud.ErrUnavailable
+	if !applied {
+		// A new budget has no provider observation yet. Applying it immediately
+		// would confirm a location whose credential still falls back for quota.
+		if p.RefreshQuota == nil {
+			return cloud.ErrUnavailable
+		}
+		if err := p.RefreshQuota(ctx); err != nil {
+			return err
+		}
+		if err := p.Apply(ctx); err != nil {
+			return err
+		}
+		if err := p.Routes.Applied(ctx, op.ExitID); err != nil {
+			return err
+		}
 	}
-	if e := p.RefreshQuota(ctx); e != nil {
-		return e
-	}
-	if e := p.Apply(ctx); e != nil {
-		return e
-	}
-	if e := p.Routes.Applied(ctx, op.ExitID); e != nil {
-		return e
+	if op.Offer.GamingEnabled {
+		gaming, err := p.Routes.GamingOperationByExit(ctx, op.ExitID)
+		if err != nil {
+			return err
+		}
+		if gaming.State == db.GamingEnabling && gaming.Phase == db.GamingProvisioning {
+			if _, err := p.Routes.CompleteGaming(ctx, gaming.LocationID, gaming.Generation); err != nil {
+				return err
+			}
+		}
 	}
 	return p.Refresh(ctx)
 }
