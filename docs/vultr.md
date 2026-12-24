@@ -255,6 +255,8 @@ UUID локации сохраняется при замене VPS в регио
 Если VPS уже в `ready`, но Gaming остался в `provisioning`, worker проверяет
 привязку VPS, firewall и игровой туннель, затем применяет маршруты на bridge и
 завершает публикацию без переустановки exit.
+Vultr может вернуть CIDR источника в поле `source`: для игрового UDP допустимо
+пустое значение или точное совпадение с адресом bridge в форме `/32`.
 
 Источники: [операции](../internal/cloud/service.go), [установщик worker](../internal/cloudinstall/provisioner.go),
 [выбор маршрута](../internal/auth/exit_selection.go), [профили](happ.md).
