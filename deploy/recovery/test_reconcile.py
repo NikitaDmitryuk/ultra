@@ -1,5 +1,7 @@
 import io
 import contextlib
+import hashlib
+import tarfile
 import json
 import os
 import pwd
@@ -65,6 +67,19 @@ class ReconcileTests(unittest.TestCase):
                        'bot_token_file':str(self.root / 'token'),'probe_profile_file':str(self.root / 'probe'),
                        'bridge_url':'https://bridge.example/happ','payload_url':'https://payload.example/',
                        'static_nodes':[{'id':'NL','name':'NL','provider':'vdsina','address':'192.0.2.2','known_hosts':str(self.pin)}]}
+        self.controller_root = self.root/'retained'
+        self.controller = self.controller_root/'managed-v2.5.0'
+        (self.controller/'age').mkdir(parents=True)
+        self.deployment = self.root/'deployment.json'
+        reconcile.atomic_json(self.deployment, {'controller_directory':str(self.controller)})
+        fixture_hashes = {}
+        for architecture in ('amd64','arm64'):
+            payload = (architecture+' retained age fixture').encode()
+            (self.controller/'age'/('age-v1.4.0-linux-'+architecture+'.tar.gz')).write_bytes(payload)
+            fixture_hashes[architecture] = hashlib.sha256(payload).hexdigest()
+        for name,value in [('DEPLOYMENT_FILE',self.deployment), ('CONTROLLER_RELEASE_ROOT',self.controller_root),
+                           ('AGE_ARCHIVE_SHA256',fixture_hashes)]:
+            patcher=mock.patch.object(reconcile,name,value);patcher.start();self.addCleanup(patcher.stop)
         self.nodes, _ = reconcile.desired_nodes(self.config, [])
         self.primary = {'id':ID,'name':'US','managed':True,'provider':'vultr','address':'192.0.2.3','host':'root@192.0.2.3',
                         'known_hosts':str(self.pin),'instance_id':'instance-owned','firewall_id':'firewall-owned'}
@@ -232,6 +247,76 @@ class ReconcileTests(unittest.TestCase):
         body=json.dumps({'updated_at':time.time(),'checks':checks,'current_checks':current}).encode()
         with mock.patch.object(reconcile,'execute',side_effect=[subprocess.CompletedProcess([],0,body)]*2), mock.patch.object(reconcile,'ansible_apply'):
             with self.assertRaises(ValueError):reconcile.monitor_ready(self.config,self.primary,'primary',True)
+
+    def test_install_passes_authenticated_retained_age_to_ansible_run(self):
+        with mock.patch.object(reconcile.subprocess,'Popen',side_effect=self.ansible_process) as run:
+            reconcile.install(self.config,self.primary)
+        arguments=run.call_args.args[0]
+        variables=json.loads(Path(arguments[arguments.index('--variables')+1]).read_text())
+        bundle=Path(variables['ultra_ansible_bundle_source'])
+        self.assertEqual(hashlib.sha256(bundle.read_bytes()).hexdigest(),variables['ultra_ansible_bundle_sha256'])
+        with tarfile.open(bundle) as content:
+            self.assertEqual(content.getnames(),['roles/age/files/age-v1.4.0-linux-amd64.tar.gz',
+                                                 'roles/age/files/age-v1.4.0-linux-arm64.tar.gz'])
+            for arch in ('amd64','arm64'):
+                self.assertEqual(content.extractfile('roles/age/files/age-v1.4.0-linux-'+arch+'.tar.gz').read(),
+                                 (arch+' retained age fixture').encode())
+        # Content-addressed source and deterministic bytes preserve frozen identity.
+        first=variables
+        with mock.patch.object(reconcile.subprocess,'Popen',side_effect=self.ansible_process) as run:
+            reconcile.install(self.config,self.primary)
+        arguments=run.call_args.args[0]
+        self.assertEqual(json.loads(Path(arguments[arguments.index('--variables')+1]).read_text()),first)
+
+    def test_age_bundle_interrupted_publication_retries_cleanly(self):
+        def interrupt(*args,**kwargs):
+            raise OSError('injected crash before atomic publication')
+        with mock.patch.object(reconcile.os,'link',side_effect=interrupt), mock.patch.object(reconcile,'ansible_apply') as apply:
+            with self.assertRaisesRegex(OSError,'injected crash'):
+                reconcile.install(self.config,self.primary)
+            apply.assert_not_called()
+        directory=Path(self.config['state_dir'])/'ansible-files'
+        self.assertEqual(list(directory.iterdir()),[])
+        with mock.patch.object(reconcile.subprocess,'Popen',side_effect=self.ansible_process) as run:
+            reconcile.install(self.config,self.primary)
+        variables=json.loads(Path(run.call_args.args[0][run.call_args.args[0].index('--variables')+1]).read_text())
+        source=Path(variables['ultra_ansible_bundle_source'])
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),variables['ultra_ansible_bundle_sha256'])
+        source.write_bytes(b'altered published final')
+        with mock.patch.object(reconcile,'ansible_apply') as apply:
+            with self.assertRaisesRegex(ValueError,'authenticated_reconcile_age_missing_or_changed'):
+                reconcile.install(self.config,self.primary)
+            apply.assert_not_called()
+        self.assertEqual(source.read_bytes(),b'altered published final')
+
+    def test_install_rejects_unauthenticated_age_before_dispatch(self):
+        for arch in ('amd64','arm64'):
+            archive=self.controller/'age'/('age-v1.4.0-linux-'+arch+'.tar.gz')
+            original=archive.read_bytes()
+            for kind in ('missing','tampered','symlink'):
+                with self.subTest(architecture=arch,kind=kind):
+                    archive.unlink()
+                    if kind=='tampered':archive.write_bytes(b'changed retained age')
+                    if kind=='symlink':
+                        target=self.root/'external-age';target.write_bytes(original);archive.symlink_to(target)
+                    with mock.patch.object(reconcile,'ansible_apply') as apply, mock.patch.object(reconcile.subprocess,'Popen') as dispatch:
+                        with self.assertRaisesRegex(ValueError,'authenticated_reconcile_age_missing_or_changed'):
+                            reconcile.install(self.config,self.primary)
+                        apply.assert_not_called();dispatch.assert_not_called()
+                    if archive.exists() or archive.is_symlink():archive.unlink()
+                    archive.write_bytes(original)
+
+    def test_install_rejects_foreign_or_symlinked_controller_path(self):
+        for name in ('../managed-v2.5.0','managed-v2.5.0/../managed-v2.5.0','foreign/managed-v2.5.0'):
+            reconcile.atomic_json(self.deployment,{'controller_directory':str(self.controller_root)+'/'+name})
+            with mock.patch.object(reconcile,'ansible_apply') as apply:
+                with self.assertRaises(ValueError):reconcile.install(self.config,self.primary)
+                apply.assert_not_called()
+        link=self.controller_root/'managed-v9.0.0';link.symlink_to(self.controller,target_is_directory=True)
+        reconcile.atomic_json(self.deployment,{'controller_directory':str(link)})
+        with mock.patch.object(reconcile,'ansible_apply') as apply:
+            with self.assertRaises(ValueError):reconcile.install(self.config,self.primary)
+            apply.assert_not_called()
 
     def test_fresh_receiver_projects_transitive_database_helper(self):
         with mock.patch.object(reconcile, 'ansible_apply') as apply:

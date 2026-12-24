@@ -12,7 +12,6 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
@@ -48,11 +47,7 @@ func TestQuotaWithoutFallbackBlocksActualTransfer(t *testing.T) {
 		SplitRouting:  BoolPtr(false),
 		Exit:          ExitTunnelSpec{Address: "127.0.0.1", Port: freePort(t), TunnelUUID: user.UUID},
 	}
-	strategy, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := BuildBridgeXRayJSON(spec, []auth.User{user}, nil, "", strategy, "error")
+	data, err := BuildBridgeXRayJSON(spec, []auth.User{user}, nil, "", "error")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,17 +2,19 @@ package adminapi
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
+	"github.com/NikitaDmitryuk/ultra/internal/exits"
 )
 
 type fakeUserManager struct {
@@ -125,6 +127,29 @@ func newHTTPTestServer(t *testing.T, users auth.UserManager, spec *config.Spec) 
 		t.Fatalf("NewServer: %v", err)
 	}
 	return httptest.NewServer(s.authMiddleware(s.mux))
+}
+
+func TestMutationRequiresAuthenticationWithoutSideEffects(t *testing.T) {
+	mgr := newFakeUserManager()
+	ts := newHTTPTestServer(t, mgr, nil)
+	defer ts.Close()
+	req, err := http.NewRequest(http.MethodPatch, ts.URL+"/v1/users/u1", bytes.NewBufferString(`{"name":"Changed"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			t.Errorf("close response body: %v", err)
+		}
+	}()
+	if resp.StatusCode != http.StatusUnauthorized || mgr.renameCalls != 0 || mgr.users["u1"].Name != "Alice" {
+		t.Fatalf("status=%d rename calls=%d name=%q", resp.StatusCode, mgr.renameCalls, mgr.users["u1"].Name)
+	}
 }
 
 func doAuthedJSON(
@@ -261,22 +286,74 @@ func TestHealthEndpointRespondsJSON(t *testing.T) {
 	}
 }
 
-func TestGetClientIncludesLegacyFieldsAndProfiles(t *testing.T) {
+func TestHealthEndpointIncludesExitCountryWithoutCity(t *testing.T) {
+	mgr := newFakeUserManager()
+	nodes := []exits.Node{{
+		ID: "exit-pl", Name: "Warsaw exit", Enabled: true, Priority: 1,
+		CountryCode: "PL", CountryName: "Poland", City: "Warsaw",
+	}}
+	exitMgr, err := exits.NewManager(selectionExitRepo{nodes: nodes}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector := exits.NewSelector(func(_ context.Context, n exits.Node) exits.Health {
+		return exits.Health{Reachable: true, InternetOK: true, Eligible: true}
+	})
+	selector.ProbeAndSelect(context.Background(), nodes)
+	s, err := NewServer("127.0.0.1:0", "secret", mgr, nil, &config.Spec{}, exitMgr, selector, nil, slog.Default(), nil)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/health", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	rec := httptest.NewRecorder()
+	s.authMiddleware(s.mux).ServeHTTP(rec, req)
+	body := rec.Body.Bytes()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status: got %d, body=%s", rec.Code, string(body))
+	}
+	var out map[string]any
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("decode health: %v", err)
+	}
+	assertCountry := func(label string, value any) {
+		t.Helper()
+		item, ok := value.(map[string]any)
+		if !ok {
+			t.Fatalf("expected %s object, got %#v", label, value)
+		}
+		if item["country_code"] != "PL" || item["country_name"] != "Poland" {
+			t.Errorf("%s country fields = %#v", label, item)
+		}
+		if _, ok := item["city"]; ok {
+			t.Errorf("%s unexpectedly exposes city: %#v", label, item["city"])
+		}
+	}
+	assertCountry("exit", out["exit"])
+	allExits, ok := out["exits"].([]any)
+	if !ok || len(allExits) != 1 {
+		t.Fatalf("expected one exit, got %#v", out["exits"])
+	}
+	assertCountry("exits[0]", allExits[0])
+}
+
+func TestGetClientIncludesCurrentFieldsAndXHTTPProfiles(t *testing.T) {
 	mgr := newFakeUserManager()
 	spec := &config.Spec{
 		Role:       config.RoleBridge,
 		VLESSPort:  443,
 		PublicHost: "edge.example.com",
-		Reality: config.RealitySpec{
-			Dest:        "www.example.com:443",
-			ServerNames: []string{"www.example.com"},
-			PrivateKey:  "priv",
-			PublicKey:   "pub",
-			ShortIDs:    []string{"abcd"},
+		PrimaryXHTTP: &config.PrimaryXHTTPIngress{
+			Host:        "edge.example.com",
+			BackendPort: 18080,
+			Published:   config.BoolPtr(true),
+			PublicXHTTPTLSSpec: config.PublicXHTTPTLSSpec{
+				Port: 443, ServerName: "edge.example.com", Path: "/connect",
+			},
 		},
-		AntiCensor: &config.AntiCensorSpec{
-			PublicXHTTPPort:     8443,
-			RealityFingerprints: []string{"firefox"},
+		// A second retired TLS endpoint must not be published as a fallback.
+		PublicXHTTPTLS: &config.PublicXHTTPTLSSpec{
+			Port: 8443, ServerName: "old.example.com", Path: "/old",
 		},
 		Exit: config.ExitTunnelSpec{Address: "127.0.0.1", Port: 65535, TunnelUUID: "tun"},
 	}
@@ -295,19 +372,52 @@ func TestGetClientIncludesLegacyFieldsAndProfiles(t *testing.T) {
 		t.Fatalf("legacy client fields missing: %#v", out)
 	}
 	profiles, ok := out["profiles"].([]any)
-	if !ok || len(profiles) != 2 {
-		t.Fatalf("profiles = %#v, want 2 entries", out["profiles"])
+	if !ok || len(profiles) != 1 {
+		t.Fatalf("profiles = %#v, want only the primary XHTTP/TLS entry", out["profiles"])
 	}
 	first := profiles[0].(map[string]any)
-	if first["id"] != config.ClientProfileFastTCPReality {
+	if first["id"] != "primary_xhttp_tls" {
 		t.Fatalf("first profile = %#v", first)
 	}
-	second := profiles[1].(map[string]any)
-	if second["id"] != config.ClientProfileFallbackXHTTPReality {
-		t.Fatalf("second profile = %#v", second)
+	for _, entry := range []map[string]any{out, first} {
+		if _, ok := entry["xray_client_json"].(map[string]any); !ok {
+			t.Fatal("outbound JSON is not an object")
+		}
+		encoded, ok := entry["full_xray_config_base64"].(string)
+		if !ok {
+			t.Fatal("full profile is not a string")
+		}
+		decoded, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil || !json.Valid(decoded) {
+			t.Fatal("full profile must be base64 encoded JSON")
+		}
 	}
-	if !strings.Contains(second["vless_uri"].(string), "type=xhttp") {
-		t.Fatalf("fallback profile URI = %s", second["vless_uri"])
+}
+
+func TestRemovedAdminUIKeepsAPIProtected(t *testing.T) {
+	ts := newHTTPTestServer(t, newFakeUserManager(), &config.Spec{})
+	defer ts.Close()
+	for _, path := range []string{"/admin", "/admin/", "/admin/index.html", "/administrator", "/v1/users"} {
+		resp, err := ts.Client().Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := resp.Body.Close(); err != nil {
+			t.Error(err)
+		}
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s without token: %d", path, resp.StatusCode)
+		}
+	}
+	for _, path := range []string{"/admin", "/admin/", "/admin/index.html"} {
+		resp, _ := doAuthedJSON(t, ts.Client(), http.MethodGet, ts.URL+path, nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s with token: %d", path, resp.StatusCode)
+		}
+	}
+	resp, _ := doAuthedJSON(t, ts.Client(), http.MethodGet, ts.URL+"/v1/users", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("users with token: %d", resp.StatusCode)
 	}
 }
 

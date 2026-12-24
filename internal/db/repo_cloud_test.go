@@ -79,30 +79,34 @@ func TestCloudConcurrentReservations(t *testing.T) {
 func TestCloudCapacityLockDoesNotWaitForWorker(t *testing.T) {
 	d := openTestDB(t)
 	repo := NewCloudRepo(d)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	unlockWorker, err := repo.Lock(ctx)
+	workerCtx, workerCancel := context.WithTimeout(context.Background(), time.Second)
+	defer workerCancel()
+	unlockWorker, err := repo.Lock(workerCtx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unlockWorker()
-	unlockCapacity, err := repo.LockCapacity(ctx)
+
+	// Other package tests share this database and advisory locks are database-wide,
+	// so first acquire the route lock instead of assuming nobody else owns it.
+	routeCtx, routeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer routeCancel()
+	tx, err := d.Pool.Begin(routeCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(routeCtx) //nolint:errcheck
+	if _, err = tx.Exec(routeCtx, `SELECT pg_advisory_xact_lock(817365007)`); err != nil {
+		t.Fatal("could not acquire shared route advisory lock:", err)
+	}
+
+	capacityCtx, capacityCancel := context.WithTimeout(context.Background(), time.Second)
+	defer capacityCancel()
+	unlockCapacity, err := repo.LockCapacity(capacityCtx)
 	if err != nil {
 		t.Fatal("capacity lock waited behind cloud worker:", err)
 	}
 	defer unlockCapacity()
-	tx, err := d.Pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
-	var routeLockAvailable bool
-	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(817365007)`).Scan(&routeLockAvailable); err != nil {
-		t.Fatal(err)
-	}
-	if !routeLockAvailable {
-		t.Fatal("capacity lock blocks the shared route/user/traffic advisory lock")
-	}
 }
 
 func TestRouteCredentialsLifecycle(t *testing.T) {

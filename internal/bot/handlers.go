@@ -8,12 +8,10 @@ import (
 	"fmt"
 	"strings"
 
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
-
 	"github.com/NikitaDmitryuk/ultra/internal/db"
 )
 
-func (b *Bot) handleUpdate(ctx context.Context, update tgbotapi.Update) {
+func (b *Bot) handleUpdate(ctx context.Context, update telegramUpdate) {
 	if update.Message == nil {
 		return
 	}
@@ -30,7 +28,7 @@ func (b *Bot) handleUpdate(ctx context.Context, update tgbotapi.Update) {
 	case "start":
 		b.handleStart(ctx, msg)
 	case "vpn":
-		b.sendMemberButton(msg.Chat.ID)
+		b.sendMemberButton(ctx, msg.Chat.ID)
 	case "app":
 		b.handleApp(ctx, msg)
 	case "addadmin":
@@ -40,10 +38,10 @@ func (b *Bot) handleUpdate(ctx context.Context, update tgbotapi.Update) {
 	}
 }
 
-func (b *Bot) handleStart(ctx context.Context, msg *tgbotapi.Message) {
+func (b *Bot) handleStart(ctx context.Context, msg *telegramMessage) {
 	token := strings.TrimSpace(msg.CommandArguments())
 	if token == "member" {
-		b.sendMemberButton(msg.Chat.ID)
+		b.sendMemberButton(ctx, msg.Chat.ID)
 		return
 	}
 	if strings.HasPrefix(token, "vpn_g_") || strings.HasPrefix(token, "vpn_i_") {
@@ -58,81 +56,80 @@ func (b *Bot) handleStart(ctx context.Context, msg *tgbotapi.Message) {
 	displayName := tgDisplayName(msg.From)
 	err := b.adminRepo.ConsumeInviteToken(ctx, token, msg.From.ID, displayName)
 	if errors.Is(err, db.ErrInvalidToken) {
-		b.reply(msg.Chat.ID, "Токен недействителен или уже использован.")
+		b.reply(ctx, msg.Chat.ID, "Токен недействителен или уже использован.")
 		return
 	}
 	if err != nil {
 		b.log.Error("consume invite token", "err", err)
-		b.reply(msg.Chat.ID, "Внутренняя ошибка. Попробуйте позже.")
+		b.reply(ctx, msg.Chat.ID, "Внутренняя ошибка. Попробуйте позже.")
 		return
 	}
-	b.reply(msg.Chat.ID,
+	b.reply(ctx, msg.Chat.ID,
 		fmt.Sprintf("Добро пожаловать, %s! Вы зарегистрированы как администратор.", displayName),
 	)
-	b.sendAppButton(msg.Chat.ID)
+	b.sendAppButton(ctx, msg.Chat.ID)
 }
 
-func (b *Bot) handleApp(ctx context.Context, msg *tgbotapi.Message) {
+func (b *Bot) handleApp(ctx context.Context, msg *telegramMessage) {
 	isAdmin, err := b.adminRepo.IsAdmin(ctx, msg.From.ID)
 	if err != nil {
 		b.log.Error("check admin", "err", err)
-		b.reply(msg.Chat.ID, "Внутренняя ошибка.")
+		b.reply(ctx, msg.Chat.ID, "Внутренняя ошибка.")
 		return
 	}
 	if !isAdmin {
-		b.sendMemberButton(msg.Chat.ID)
+		b.sendMemberButton(ctx, msg.Chat.ID)
 		return
 	}
-	b.sendMemberButton(msg.Chat.ID)
-	b.sendAppButton(msg.Chat.ID)
+	b.sendMemberButton(ctx, msg.Chat.ID)
+	b.sendAppButton(ctx, msg.Chat.ID)
 }
 
-func (b *Bot) handleAddAdmin(ctx context.Context, msg *tgbotapi.Message) {
+func (b *Bot) handleAddAdmin(ctx context.Context, msg *telegramMessage) {
 	isAdmin, err := b.adminRepo.IsAdmin(ctx, msg.From.ID)
 	if err != nil {
 		b.log.Error("check admin", "err", err)
-		b.reply(msg.Chat.ID, "Внутренняя ошибка.")
+		b.reply(ctx, msg.Chat.ID, "Внутренняя ошибка.")
 		return
 	}
 	if !isAdmin {
-		b.reply(msg.Chat.ID, "Только администраторы могут приглашать новых администраторов.")
+		b.reply(ctx, msg.Chat.ID, "Только администраторы могут приглашать новых администраторов.")
 		return
 	}
 
 	token, err := generateToken()
 	if err != nil {
 		b.log.Error("generate token", "err", err)
-		b.reply(msg.Chat.ID, "Не удалось сгенерировать токен.")
+		b.reply(ctx, msg.Chat.ID, "Не удалось сгенерировать токен.")
 		return
 	}
 	if err := b.adminRepo.CreateInviteToken(ctx, token); err != nil {
 		b.log.Error("store invite token", "err", err)
-		b.reply(msg.Chat.ID, "Не удалось сохранить токен.")
+		b.reply(ctx, msg.Chat.ID, "Не удалось сохранить токен.")
 		return
 	}
 	text := fmt.Sprintf(
 		"Токен приглашения администратора:\n\n`/start %s`\n\nОднократного использования. Передайте в личку новому администратору.",
 		token,
 	)
-	out := tgbotapi.NewMessage(msg.Chat.ID, text)
+	out := newTelegramMessage(msg.Chat.ID, text)
 	out.ParseMode = "Markdown"
-	if _, err := b.api.Send(out); err != nil {
+	if _, err := b.sendMessage(ctx, out); err != nil {
 		b.log.Error("send message", "err", err)
 	}
 }
 
-func (b *Bot) handleHelp(_ context.Context, msg *tgbotapi.Message) {
+func (b *Bot) handleHelp(ctx context.Context, msg *telegramMessage) {
 	text := "Команды:\n" +
 		"/app — открыть панель управления\n" +
 		"/addadmin — выдать приглашение нового администратора\n" +
 		"/help — эта справка\n\n" +
 		"Управление доступно через Mini App."
-	b.reply(msg.Chat.ID, text)
+	b.reply(ctx, msg.Chat.ID, text)
 }
 
 // webAppMarkup produces an inline keyboard with a single WebApp button.
-// The go-telegram-bot-api/v5 library predates WebApp buttons; we serialise
-// the JSON directly using an anonymous struct.
+// Keep its wire shape local to the application.
 func webAppMarkup(label, url string) any {
 	type webAppInfo struct {
 		URL string `json:"url"`
@@ -148,26 +145,26 @@ func webAppMarkup(label, url string) any {
 	}
 }
 
-func (b *Bot) sendAppButton(chatID int64) {
+func (b *Bot) sendAppButton(ctx context.Context, chatID int64) {
 	if b.miniAppURL == "" {
-		b.reply(chatID, "Mini App URL не настроен. Обратитесь к оператору.")
+		b.reply(ctx, chatID, "Mini App URL не настроен. Обратитесь к оператору.")
 		return
 	}
-	msg := tgbotapi.NewMessage(chatID, "Панель управления Ultra:")
-	msg.ReplyMarkup = webAppMarkup("Открыть панель управления", b.miniAppURL)
-	if _, err := b.api.Send(msg); err != nil {
+	msg := newTelegramMessage(chatID, "Панель управления Ultra:")
+	msg.ReplyMarkup = webAppMarkup("Открыть панель управления", strings.TrimRight(b.miniAppURL, "/")+"/app")
+	if _, err := b.sendMessage(ctx, msg); err != nil {
 		b.log.Error("send app button", "err", err)
 	}
 }
 
-func (b *Bot) reply(chatID int64, text string) {
-	msg := tgbotapi.NewMessage(chatID, text)
-	if _, err := b.api.Send(msg); err != nil {
+func (b *Bot) reply(ctx context.Context, chatID int64, text string) {
+	msg := newTelegramMessage(chatID, text)
+	if _, err := b.sendMessage(ctx, msg); err != nil {
 		b.log.Error("send reply", "err", err)
 	}
 }
 
-func tgDisplayName(u *tgbotapi.User) string {
+func tgDisplayName(u *telegramUser) string {
 	if u == nil {
 		return "unknown"
 	}

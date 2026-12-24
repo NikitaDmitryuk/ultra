@@ -215,8 +215,7 @@ func TestMemberActivitySurvivesSamplePruning(t *testing.T) {
 	if m.LastTrafficAt != nil {
 		t.Fatal("unused member marked active")
 	}
-	traffic := NewTrafficRepo(d)
-	if e = traffic.RecordSamples(ctx, []TrafficSample{{UserUUID: m.UUID, CollectedAt: time.Now(), UplinkBytes: 100}}); e != nil {
+	if e = recordTrafficFixtures(ctx, d, []trafficFixtureSample{{UserUUID: m.UUID, CollectedAt: time.Now(), UplinkBytes: 100}}); e != nil {
 		t.Fatal(e)
 	}
 	if _, e = d.Pool.Exec(ctx, `DELETE FROM traffic_stats WHERE user_uuid=$1`, m.UUID); e != nil {
@@ -245,8 +244,7 @@ func TestMemberTrafficRoutesAndLegacyTotals(t *testing.T) {
 		t.Fatal(e)
 	}
 	now := time.Now().UTC()
-	traffic := NewTrafficRepo(d)
-	if e = traffic.RecordSamples(ctx, []TrafficSample{{UserUUID: m.UUID, CollectedAt: now, UplinkBytes: 10, ExitTag: "direct"}, {UserUUID: m.UUID, CollectedAt: now, DownlinkBytes: 20, ExitTag: "to-exit-test"}, {UserUUID: m.UUID, CollectedAt: now, DownlinkBytes: 5}}); e != nil {
+	if e = recordTrafficFixtures(ctx, d, []trafficFixtureSample{{UserUUID: m.UUID, CollectedAt: now, UplinkBytes: 10, ExitTag: "direct"}, {UserUUID: m.UUID, CollectedAt: now, DownlinkBytes: 20, ExitTag: "to-exit-test"}, {UserUUID: m.UUID, CollectedAt: now, DownlinkBytes: 5}}); e != nil {
 		t.Fatal(e)
 	}
 	result, e := r.Traffic(ctx, 456, now)
@@ -256,7 +254,7 @@ func TestMemberTrafficRoutesAndLegacyTotals(t *testing.T) {
 	if len(result.DayRoutes) != 2 || len(result.Hours) != 2 {
 		t.Fatalf("missing route chart points: %+v", result)
 	}
-	if result.Uplink != 10 || result.Downlink != 25 || len(result.Routes) != 3 || len(result.Days) != 1 {
+	if result.Uplink != 10 || result.Downlink != 25 || len(result.Routes) != 2 || len(result.Days) != 1 {
 		t.Fatalf("incorrect breakdown: %+v", result)
 	}
 	all, e := r.Traffic(ctx, 0, now)
@@ -268,7 +266,7 @@ func TestMemberTrafficRoutesAndLegacyTotals(t *testing.T) {
 		t.Fatal(e)
 	}
 	result, e = r.Traffic(ctx, 456, now)
-	if e != nil || result.Downlink != 25 || len(result.Routes) != 3 {
+	if e != nil || result.Downlink != 25 || len(result.Routes) != 2 {
 		t.Fatal("reset lost route history", e)
 	}
 	if _, e = d.Pool.Exec(ctx, `DELETE FROM traffic_hourly WHERE user_uuid=(SELECT uuid FROM users WHERE telegram_id=456)`); e != nil {
@@ -313,30 +311,36 @@ func TestMemberTrafficDirectionsKeepRecreatedExitHistory(t *testing.T) {
 		}
 	}
 	for _, id := range []string{old, current, other} {
-		if err = NewTrafficRepo(d).RecordSamples(ctx, []TrafficSample{{UserUUID: m.UUID, CollectedAt: now, UplinkBytes: 10, DownlinkBytes: 20, ExitTag: "to-exit-" + id}}); err != nil {
+		if err = recordTrafficFixtures(ctx, d, []trafficFixtureSample{{UserUUID: m.UUID, CollectedAt: now, UplinkBytes: 10, DownlinkBytes: 20, ExitTag: "to-exit-" + id}}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err = NewTrafficRepo(d).RecordSamples(ctx, []TrafficSample{{UserUUID: m.UUID, CollectedAt: now, DownlinkBytes: 5, ExitTag: "direct"}}); err != nil {
+	if err = recordTrafficFixtures(ctx, d, []trafficFixtureSample{{UserUUID: m.UUID, CollectedAt: now, DownlinkBytes: 5, ExitTag: "direct"}}); err != nil {
 		t.Fatal(err)
 	}
 	result, err := r.Traffic(ctx, 456, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	byTag := map[string]RouteTraffic{}
+	if result.Uplink != 30 || result.Downlink != 65 {
+		t.Fatalf("lost history: %+v", result)
+	}
+	byTag := make(map[string]RouteTraffic, len(result.Routes))
 	for _, route := range result.Routes {
 		byTag[route.Tag] = route
 	}
-	if len(result.Routes) != 4 || len(result.DayRoutes) != 4 || result.Uplink != 30 || result.Downlink != 65 {
-		t.Fatalf("lost history: %+v", result)
+	direct := byTag["direct"]
+	if len(result.Routes) != 4 || direct.Name != "Напрямую с bridge" || direct.Downlink != 5 {
+		t.Fatalf("incorrect directions: %+v", result.Routes)
 	}
-	if byTag["direct"].Name != "Напрямую с bridge" {
-		t.Fatal("incorrect direct label")
+	for _, id := range []string{old, current, other} {
+		route, ok := byTag["to-exit-"+id]
+		if !ok || route.Uplink != 10 || route.Downlink != 20 || route.Enabled == nil || *route.Enabled != (id != old) {
+			t.Fatalf("incorrect exit %s: %+v", id, route)
+		}
 	}
-	a, b, c := byTag["to-exit-"+old], byTag["to-exit-"+current], byTag["to-exit-"+other]
-	if a.Group != "location:XX:test city" || a.Group != b.Group || a.Group == c.Group || a.Downlink != 20 || b.Downlink != 20 {
-		t.Fatalf("incorrect directions: %+v %+v %+v", a, b, c)
+	if len(result.DayRoutes) != 4 {
+		t.Fatalf("incorrect daily directions: %+v", result.DayRoutes)
 	}
 }
 

@@ -121,6 +121,11 @@ type ExitTrafficBudget struct {
 	ProviderObservedLocalBytes int64              `json:"provider_observed_local_bytes"`
 }
 
+type GamingCapabilityRevision struct {
+	Singleton bool  `json:"singleton"`
+	Revision  int64 `json:"revision"`
+}
+
 type MemberSubscriptionReissue struct {
 	ID               pgtype.UUID        `json:"id"`
 	MemberID         int64              `json:"member_id"`
@@ -350,12 +355,18 @@ type VpnInvite struct {
 }
 
 type VpnLocation struct {
-	ID             pgtype.UUID `json:"id"`
-	ProviderRegion pgtype.Text `json:"provider_region"`
-	Name           string      `json:"name"`
-	ExitID         pgtype.UUID `json:"exit_id"`
-	Published      bool        `json:"published"`
-	Applied        bool        `json:"applied"`
+	ID                      pgtype.UUID `json:"id"`
+	ProviderRegion          pgtype.Text `json:"provider_region"`
+	Name                    string      `json:"name"`
+	ExitID                  pgtype.UUID `json:"exit_id"`
+	Published               bool        `json:"published"`
+	Applied                 bool        `json:"applied"`
+	GamingEnabled           bool        `json:"gaming_enabled"`
+	GamingGeneration        int64       `json:"gaming_generation"`
+	GamingAppliedGeneration int64       `json:"gaming_applied_generation"`
+	GamingState             string      `json:"gaming_state"`
+	GamingPhase             string      `json:"gaming_phase"`
+	GamingErrorCode         string      `json:"gaming_error_code"`
 }
 
 type VpnMemberAudit struct {
@@ -382,4 +393,5 @@ type VpnRouteCredential struct {
 	Uuid       pgtype.UUID `json:"uuid"`
 	UserUuid   pgtype.UUID `json:"user_uuid"`
 	LocationID pgtype.UUID `json:"location_id"`
+	Purpose    string      `json:"purpose"`
 }

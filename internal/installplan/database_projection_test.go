@@ -11,7 +11,7 @@ import (
 func TestDatabasePhysicalHostFreshAndReuseProjection(t *testing.T) {
 	p := completePlanFixture(LegacyValuesToPlan(map[string]string{
 		"BRIDGE_IP": "192.0.2.1", "MAIN_EXIT_IP": "192.0.2.2", "DATABASE_IP": "192.0.2.40",
-		"REUSE_BRIDGE_SPEC": "false", "REALITY_DEST": "example.com:443",
+		"REUSE_BRIDGE_SPEC": "false",
 	}))
 	fresh, err := RenderDesiredState(p)
 	if err != nil {

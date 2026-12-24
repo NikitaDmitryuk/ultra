@@ -122,6 +122,41 @@
   ansible.builtin.command:
     argv: ["{{ ultra_controller_directory }}/venv/bin/ansible-playbook", --version]
   changed_when: false
+- name: Load the pinned recovery archive identity
+  ansible.builtin.include_vars:
+    file: "{{ role_path }}/../age/vars/main.yml"
+    name: controller_age
+- name: Ensure the immutable offline recovery archive directory
+  ansible.builtin.file:
+    path: "{{ ultra_controller_directory }}/age"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+- name: Inspect retained immutable recovery archives
+  ansible.builtin.stat:
+    path: "{{ ultra_controller_directory }}/age/age-{{ controller_age.age_version }}-linux-{{ item }}.tar.gz"
+    checksum_algorithm: sha256
+    follow: false
+  loop: [amd64, arm64]
+  register: controller_age_existing
+- name: Reject replacement of immutable recovery archives
+  ansible.builtin.assert:
+    that:
+      - >-
+        not item.stat.exists or
+        (item.stat.isreg | default(false) and
+        not item.stat.islnk | default(false) and
+        item.stat.checksum == controller_age.age_archive_sha256[item.item])
+  loop: "{{ controller_age_existing.results }}"
+- name: Retain verified release recovery archives for standalone restore
+  ansible.builtin.copy:
+    src: "{{ role_path }}/../age/files/age-{{ controller_age.age_version }}-linux-{{ item }}.tar.gz"
+    dest: "{{ ultra_controller_directory }}/age/age-{{ controller_age.age_version }}-linux-{{ item }}.tar.gz"
+    owner: root
+    group: root
+    mode: "0600"
+  loop: [amd64, arm64]
 - name: Seal the verified immutable controller executable and runtime
   ultra_release_retention:
     action: seal

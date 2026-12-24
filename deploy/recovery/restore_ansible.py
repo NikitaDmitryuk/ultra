@@ -15,12 +15,33 @@ from recovery import private
 from restore_common import APP_UNITS, AUTOMATION_UNITS
 
 
+def locked_pip_version(lock_bytes):
+    try:
+        lines = lock_bytes.decode('utf-8').splitlines()
+    except UnicodeDecodeError as error:
+        raise ValueError('authenticated_offline_runtime_missing') from error
+    versions = []
+    for line in lines:
+        pin = line.split(' --hash=', 1)[0].strip()
+        if not pin or pin.startswith('#'):
+            continue
+        name, separator, version = pin.partition('==')
+        if name.strip().lower().replace('_', '-') == 'pip':
+            if not separator or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,63}', version.strip()):
+                raise ValueError('authenticated_offline_runtime_missing')
+            versions.append(version.strip())
+    if len(versions) != 1:
+        raise ValueError('authenticated_offline_runtime_missing')
+    return versions[0]
+
+
 def prepare_runtime(config, directory):
     """Bootstrap pinned dependencies from authenticated artifact members, never /opt."""
     from restore_common import stage_manifests,sha
     stage=directory/'stage'; _,artifacts=stage_manifests(stage)
     arguments=[os.environ.get('ULTRA_INSTALL_BINARY','/usr/local/bin/ultra-install'),
                'prepare-recovery-runtime','--state-dir',str(directory/'operator-runtime')]
+    bundle_source = bundle_sha = None
     if config.get('release_dir'):
         if not Path(config['release_dir']).is_absolute():raise ValueError('absolute_runtime_release_required')
         arguments+=['--release-dir',config['release_dir']]
@@ -29,9 +50,35 @@ def prepare_runtime(config, directory):
         root=deployment.get('controller_directory','')
         if not re.fullmatch(r'/opt/ultra-ansible/releases/[A-Za-z0-9][A-Za-z0-9._-]{0,95}',root):
             raise ValueError('authenticated_offline_runtime_missing')
+        # These exact archives are selected by the authenticated artifact manifest,
+        # independently of the wheel runtime and of the failed machine's /opt.
+        age_members = {}
+        for architecture in ('amd64', 'arm64'):
+            name = 'age-v1.4.0-linux-' + architecture + '.tar.gz'
+            member = root.lstrip('/') + '/age/' + name
+            row = artifacts['files'].get(member)
+            source = stage/'artifacts'/member
+            if (not row or row.get('bytes', 0) <= 0 or row['bytes'] > 32*1024*1024 or
+                    source.is_symlink() or not source.is_file() or source.stat().st_size != row['bytes'] or
+                    sha(source) != row.get('sha256')):
+                raise ValueError('authenticated_offline_age_missing_or_changed')
+            age_members['roles/age/files/' + name] = source.read_bytes()
+        bundle_source = directory/'operator-age.tar.gz'
+        pending_age = bundle_source.with_suffix('.pending')
+        with pending_age.open('wb') as output,gzip.GzipFile(fileobj=output,mode='wb',mtime=0) as zipped,tarfile.open(fileobj=zipped,mode='w') as bundle:
+            for name,payload in sorted(age_members.items()):
+                header=tarfile.TarInfo(name);header.size=len(payload);header.mode=0o600
+                bundle.addfile(header,io.BytesIO(payload))
+        pending_age.chmod(0o600);pending_age.replace(bundle_source)
+        bundle_sha = sha(bundle_source)
         prefix=root.lstrip('/')+'/runtime/'
         selected={name[len(prefix):]:row for name,row in artifacts['files'].items() if name.startswith(prefix)}
-        if 'requirements.lock' not in selected or not any(name.startswith('wheels/pip-25.3-') for name in selected):
+        lock_row = selected.get('requirements.lock')
+        lock_path = stage/'artifacts'/prefix/'requirements.lock'
+        if not lock_row or lock_path.is_symlink() or not lock_path.is_file() or sha(lock_path) != lock_row.get('sha256'):
+            raise ValueError('authenticated_offline_runtime_changed')
+        pip_version = locked_pip_version(lock_path.read_bytes())
+        if sum(name.startswith('wheels/pip-' + pip_version + '-') for name in selected) != 1:
             raise ValueError('authenticated_offline_runtime_missing')
         if len(selected)>64 or sum(row.get('bytes',0) for row in selected.values())>128*1024*1024:
             raise ValueError('authenticated_offline_runtime_exceeds_bounds')
@@ -54,6 +101,15 @@ def prepare_runtime(config, directory):
     response=json.loads(result.stdout)
     executable=response.get('executable')
     if not isinstance(executable,str) or not Path(executable).is_absolute():raise ValueError('offline_recovery_runtime_invalid')
+    if config.get('release_dir'):
+        bundle_source = response.get('ansible_bundle_source')
+        bundle_sha = response.get('ansible_bundle_sha256')
+    if (not isinstance(bundle_source, (str, Path)) or not Path(bundle_source).is_absolute() or
+            not isinstance(bundle_sha, str) or not re.fullmatch(r'[a-f0-9]{64}', bundle_sha) or
+            Path(bundle_source).is_symlink() or sha(bundle_source) != bundle_sha):
+        raise ValueError('authenticated_offline_age_missing_or_changed')
+    config['ansible_bundle_source'] = str(bundle_source)
+    config['ansible_bundle_sha256'] = bundle_sha
     config['ansible_executable']=executable
     return executable
 
@@ -83,6 +139,8 @@ def phase(config, directory, plan, action, archive):
                  'ultra_restore_automation_units': AUTOMATION_UNITS,
                  'ultra_db_tunnel_host': plan['database_host'],
                  'ultra_db_tunnel_known_hosts_source': config['database_target']['known_hosts']}
+    variables.update({'ultra_ansible_bundle_source': config['ansible_bundle_source'],
+                      'ultra_ansible_bundle_sha256': config['ansible_bundle_sha256']})
     atomic_json(attempt / 'inventory.json', inventory)
     atomic_json(attempt / 'variables.json', variables)
     operation = attempt / 'operation'

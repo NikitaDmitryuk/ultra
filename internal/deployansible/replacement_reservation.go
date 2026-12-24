@@ -331,6 +331,15 @@ func ImportReplacementReservation(ctx context.Context, stateRoot string) (contex
 	return context.WithValue(ctx, replacementLeaseKey{}, lease), func() { _ = lease.Close() }, nil
 }
 
+// RequireReplacementHandoff rejects staging without the authenticated parent lease.
+func RequireReplacementHandoff(ctx context.Context) error {
+	lease, ok := ctx.Value(replacementLeaseKey{}).(*ReplacementLease)
+	if !ok || !lease.imported || lease.valid() != nil {
+		return ErrReplacementReserved
+	}
+	return nil
+}
+
 func replacementDispatchAdmission(ctx context.Context, root, directory string) (func(), error) {
 	if lease, ok := ctx.Value(replacementLeaseKey{}).(*ReplacementLease); ok {
 		if lease.root != root || lease.valid() != nil {

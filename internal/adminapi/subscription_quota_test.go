@@ -134,6 +134,9 @@ func TestSubscriptionQuotaOwnerFormatsAndCache(t *testing.T) {
 			if test.name == "missing" && w.Header().Get("announce") != "" {
 				t.Fatal("nonexistent pool announced")
 			}
+			if test.name == "error" && w.Header().Get("X-Ultra-Quota-State") != "unknown" {
+				t.Fatal("quota error not reported as unknown", w.Header())
+			}
 		})
 	}
 }

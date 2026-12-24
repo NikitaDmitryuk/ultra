@@ -11,7 +11,7 @@ import (
 
 func (b *Bot) cloudRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/database", b.cloudProxy)
-	for _, route := range []string{"GET /api/cloud/account", "GET /api/cloud/quotas", "GET /api/cloud/operations/{id}/events", "GET /api/cloud/replicas", "GET /api/cloud/catalog", "GET /api/cloud/operations", "POST /api/cloud/offers", "POST /api/cloud/offers/{id}/confirm", "POST /api/cloud/operations/{id}/action"} {
+	for _, route := range []string{"GET /api/cloud/account", "GET /api/cloud/quotas", "GET /api/cloud/operations/{id}/events", "GET /api/cloud/replicas", "GET /api/cloud/catalog", "GET /api/cloud/operations", "GET /api/cloud/locations", "GET /api/cloud/locations/{id}/gaming", "POST /api/cloud/locations/{id}/gaming", "POST /api/cloud/offers", "POST /api/cloud/offers/{id}/confirm", "POST /api/cloud/operations/{id}/action"} {
 		mux.HandleFunc(route, b.cloudProxy)
 	}
 }
@@ -37,6 +37,10 @@ func (b *Bot) cloudProxy(w http.ResponseWriter, r *http.Request) {
 		path = "/v1/cloud/catalog"
 	case "GET /api/cloud/operations":
 		path = "/v1/cloud/operations"
+	case "GET /api/cloud/locations":
+		path = "/v1/cloud/locations"
+	case "GET /api/cloud/locations/{id}/gaming", "POST /api/cloud/locations/{id}/gaming":
+		path = "/v1/cloud/locations/" + url.PathEscape(r.PathValue("id")) + "/gaming"
 	case "POST /api/cloud/offers":
 		path = "/v1/cloud/offers"
 	case "POST /api/cloud/offers/{id}/confirm":
@@ -50,7 +54,11 @@ func (b *Bot) cloudProxy(w http.ResponseWriter, r *http.Request) {
 	var input map[string]any
 	if r.Method == "POST" {
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
-		if json.NewDecoder(r.Body).Decode(&input) != nil {
+		decoder := json.NewDecoder(r.Body)
+		if r.Pattern == "POST /api/cloud/locations/{id}/gaming" {
+			decoder.UseNumber()
+		}
+		if decoder.Decode(&input) != nil {
 			memberHTTPError(w, 400)
 			return
 		}
@@ -70,6 +78,12 @@ func (b *Bot) cloudProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		memberHTTPError(w, status)
+		return
+	}
+	if r.Pattern == "POST /api/cloud/locations/{id}/gaming" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(result)
 		return
 	}
 	jsonOK(w, result)

@@ -41,6 +41,24 @@ func (s runtimeHostStore) managedTunnelAuthorityState(r runtimeHostRequest, allo
 		return false, nil
 	}
 	fail := runtimeHostError("managed_tunnel_preservation_unverified")
+	entries, err := os.ReadDir(s.path(managedTunnelState))
+	if err != nil {
+		return false, fail
+	}
+	for _, item := range entries {
+		if item.Name() == "pending" || strings.HasPrefix(item.Name(), ".candidate-") || strings.HasPrefix(item.Name(), ".retired-") {
+			return false, fail
+		}
+	}
+	for _, directory := range []string{"etc/systemd/system", "run/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"} {
+		for _, unit := range []string{"ultra-tunnel-tls-reconcile.service", "ultra-tunnel-tls-reconcile.timer"} {
+			for _, suffix := range []string{"", ".d"} {
+				if _, err := os.Lstat(s.path(filepath.Join(directory, unit+suffix))); !os.IsNotExist(err) {
+					return false, fail
+				}
+			}
+		}
+	}
 	journal, err := s.image(s.path(managedTunnelState + "/journal.json"))
 	if err != nil || !journal.Exists || journal.UID != uint32(os.Geteuid()) || journal.Mode != 0600 {
 		return false, fail
@@ -113,6 +131,9 @@ func (s runtimeHostStore) managedTunnelAuthorityState(r runtimeHostRequest, allo
 		}
 		if !found || readErr != nil || before.Mode != mode || !runtimeHostImagesEqual(current,
 			runtimeHostImage{true, before.Data, before.Mode, before.UID, before.GID}) {
+			return false, fail
+		}
+		if mode == 0700 && fmt.Sprintf("%x", sha256.Sum256(current.Data)) != expectedHook {
 			return false, fail
 		}
 	}

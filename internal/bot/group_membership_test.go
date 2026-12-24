@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db"
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
 type groupTransport func(*http.Request) (*http.Response, error)
@@ -39,7 +38,7 @@ func TestMembershipChecksAreCachedAndDoNotChangeAccess(t *testing.T) {
 		calls++
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response)), Header: http.Header{}}, nil
 	})}
-	b := &Bot{adminAPIURL: relay.URL, api: &tgbotapi.BotAPI{Client: client}}
+	b := &Bot{adminAPIURL: relay.URL, api: client}
 	b.refreshGroupMembership(context.Background())
 	m := b.memberView(db.Member{TelegramID: 123, Active: true})
 	if m.Group.State != "outside" || !m.Active || m.Group.CheckedAt == nil {
@@ -69,7 +68,7 @@ func TestNativeGroupPickerUsesPrivateGroupCriteria(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&request)
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":{}}`)), Header: http.Header{}}, nil
 	})}
-	b := &Bot{api: &tgbotapi.BotAPI{Client: client}}
+	b := &Bot{api: client}
 	if e := b.startPickerKind(context.Background(), 123, "group"); e != nil {
 		t.Fatal(e)
 	}

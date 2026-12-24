@@ -3,14 +3,12 @@ package installplan
 import (
 	"encoding/json"
 	"fmt"
-	"net"
 	"reflect"
 	"sort"
 	"strings"
 
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/install"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 )
 
 // RuntimeTransitionKind identifies the deployment choreography needed to apply a
@@ -176,6 +174,9 @@ func validatedRuntimePlan(p *InstallPlan, local bool) (*InstallPlan, error) {
 	if err = json.Unmarshal(planJSON, &desired); err != nil {
 		return nil, err
 	}
+	// Derived endpoint identity is internal state, never serialized operator policy.
+	desired.Features.SplitHTTPHost = p.Features.SplitHTTPHost
+	desired.Features.SplitHTTPPath = p.Features.SplitHTTPPath
 	desired.SourceValues = p.SourceValues
 	desired.ControllerLocalTarget = p.ControllerLocalTarget
 	desired.ControllerLocal = p.ControllerLocal
@@ -291,22 +292,23 @@ func projectRuntimeSpec(
 		}
 	}
 	var transitions []RuntimeTransition
-	strat, err := mimic.New(p.Features.Preset)
-	if err != nil {
-		return nil, nil, nil, err
-	}
 	host := strings.TrimSpace(p.Features.SplitHTTPHost)
+	if host == "" {
+		host = previous.SplithttpHost
+	}
 	effectiveHost := host
 	if effectiveHost == "" {
-		effectiveHost = strat.Host()
+		effectiveHost = config.DefaultTunnelHost
 	}
 	splitPath := strings.TrimSpace(p.Features.SplitHTTPPath)
+	if splitPath == "" {
+		splitPath = previous.SplithttpPath
+	}
 	doc, err := runtimeDocument(raw)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	owned := map[string]any{
-		"mimic_preset": strat.Name(), "tunnel_transport": p.Features.Transport,
 		"splithttp_host": host, "splithttp_path": splitPath,
 	}
 	tls := runtimeObject(doc, "splithttp_tls")
@@ -324,11 +326,7 @@ func projectRuntimeSpec(
 		delete(owned, "tunnel_tls_provision")
 	}
 	anti := runtimeObject(doc, "anti_censor")
-	for key, value := range map[string]any{
-		"profile": p.Features.AntiCensorProfile, "disable_doh": p.Features.DisableDOH,
-		"splithttp_padding":      p.Features.SplitHTTPPadding,
-		"splithttp_max_chunk_kb": p.Features.SplitHTTPMaxChunkKB,
-	} {
+	for key, value := range map[string]any{"disable_doh": p.Features.DisableDOH} {
 		runtimeSet(anti, key, value)
 	}
 	if exit {
@@ -341,15 +339,6 @@ func projectRuntimeSpec(
 		}
 		runtimeSet(anti, "warp_proxy_port", port)
 	} else {
-		runtimeSet(anti, "public_xhttp_port", p.Features.PublicXHTTPPort)
-		runtimeSet(anti, "reality_fingerprints", splitComma(p.Features.RealityFingerprintsCSV))
-		// Preserve unknown nested settings only when the fragment block exists.
-		// Omission returns to nil (disabled) instead of retaining old packets.
-		if p.Features.DisableFragment {
-			runtimeSet(anti, "fragment", map[string]any{"packets": ""})
-		} else {
-			delete(anti, "fragment")
-		}
 		owned["routing_mode"] = p.Features.RoutingMode
 		owned["geosite_block_tags"] = splitComma(p.Features.GeositeBlockTags)
 		owned["domain_direct"] = normalizeDomains(splitComma(p.Features.DomainDirect))
@@ -363,27 +352,6 @@ func projectRuntimeSpec(
 			runtimeSet(database, "primary_host", p.Database.PrimaryHost)
 			owned["database"] = database
 		}
-
-		flow := p.Features.VLESSFlow
-		if p.Features.DisableVLESSFlow {
-			flow = "none"
-		}
-		owned["vless_flow"] = flow
-		reality := runtimeObject(doc, "reality")
-		dest := strings.TrimSpace(p.Bridge.RealityDest)
-		if dest == "" {
-			return nil, nil, nil, fmt.Errorf("desired REALITY_DEST is required; no safe default exists")
-		}
-		if _, _, err := net.SplitHostPort(dest); err != nil {
-			return nil, nil, nil, fmt.Errorf("desired REALITY_DEST must be host:port")
-		}
-		sni := strings.TrimSpace(p.Bridge.RealitySNI)
-		if sni == "" {
-			sni, _, _ = net.SplitHostPort(dest)
-		}
-		runtimeSet(reality, "dest", dest)
-		runtimeSet(reality, "server_names", []string{sni})
-		owned["reality"] = reality
 		bot := runtimeObject(doc, "bot_telegram_proxy")
 		runtimeSet(bot, "enabled", p.Bot.Enabled || p.Features.BotTelegramProxy)
 		owned["bot_telegram_proxy"] = bot
@@ -416,8 +384,6 @@ func projectRuntimeSpec(
 		name          string
 		before, after any
 	}{
-		{"PRESET", previous.MimicPreset, spec.MimicPreset},
-		{"TRANSPORT", previous.TunnelTransport, spec.TunnelTransport},
 		{"SPLITHTTP_HOST", previous.SplithttpHost, spec.SplithttpHost},
 		{"SPLITHTTP_PATH", previous.SplithttpPath, spec.SplithttpPath},
 		{"SPLITHTTP_TLS_SERVER_NAME", previous.SplitHTTPTLS.ServerName, spec.SplitHTTPTLS.ServerName},
@@ -442,13 +408,6 @@ func projectRuntimeSpec(
 	if !exit {
 		if previous.AdminListen != spec.AdminListen {
 			appendTransition(RuntimeTransitionListener, "ADMIN_LISTEN")
-		}
-		priorPort := 0
-		if previous.AntiCensor != nil {
-			priorPort = previous.AntiCensor.PublicXHTTPPort
-		}
-		if priorPort != p.Features.PublicXHTTPPort {
-			appendTransition(RuntimeTransitionListener, "PUBLIC_XHTTP_PORT")
 		}
 		priorBot := previous.BotTelegramProxy != nil && previous.BotTelegramProxy.Enabled
 		if priorBot != spec.BotTelegramProxy.Enabled {

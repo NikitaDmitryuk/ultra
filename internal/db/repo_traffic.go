@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db/sqlc"
@@ -12,15 +11,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-// TrafficSample is a single per-user traffic delta collected from Xray.
-type TrafficSample struct {
-	ExitTag       string
-	UserUUID      string
-	CollectedAt   time.Time
-	UplinkBytes   int64
-	DownlinkBytes int64
-}
 
 // MonthlyTotal holds aggregated traffic for a user in one calendar month.
 type MonthlyTotal struct {
@@ -76,99 +66,30 @@ func (r *TelegramRepo) TrafficTimelineByBuckets(
 
 func trafficBucketExpr(bucket string) (string, error) {
 	switch bucket {
-	case "5m", "1h", "6h", "1d":
+	case "1h", "6h", "1d":
 		return bucket, nil
 	default:
 		return "", fmt.Errorf("unsupported bucket: %s", bucket)
 	}
 }
 
-// RecordSamples inserts raw traffic deltas and atomically updates monthly aggregates.
-// Samples with both counters at zero are skipped.
-func (r *TrafficRepo) RecordSamples(ctx context.Context, samples []TrafficSample) error {
-	tx, err := r.db.Pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck
-	q := r.db.Queries.WithTx(tx)
-	var allowDelete bool
-	if err := tx.QueryRow(ctx, `SELECT allow_delete FROM traffic_compaction_state WHERE singleton`).Scan(&allowDelete); err != nil {
-		return err
-	}
-	for _, s := range samples {
-		if s.UplinkBytes == 0 && s.DownlinkBytes == 0 {
-			continue
-		}
-		userUUID, err := toPGUUID(s.UserUUID)
-		if err != nil {
-			return err
-		}
-
-		exitID := strings.TrimPrefix(s.ExitTag, "to-exit-")
-		_, err = tx.Exec(
-			ctx,
-			`INSERT INTO account_exit_usage(account_id,exit_id,period,uplink_bytes,downlink_bytes) SELECT account_id,$2,$3,$4,$5 FROM users WHERE uuid=$1 ON CONFLICT(account_id,exit_id,period) DO UPDATE SET uplink_bytes=account_exit_usage.uplink_bytes+EXCLUDED.uplink_bytes,downlink_bytes=account_exit_usage.downlink_bytes+EXCLUDED.downlink_bytes`,
-			s.UserUUID,
-			exitID,
-			s.CollectedAt.UTC().Format("2006-01"),
-			s.UplinkBytes,
-			s.DownlinkBytes,
-		)
-		if err != nil {
-			return err
-		}
-		if allowDelete {
-			bucket := s.CollectedAt.UTC().Truncate(time.Hour)
-			if _, err := tx.Exec(ctx, `INSERT INTO traffic_hourly(user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes) VALUES($1,$2,$3,$4,$5) ON CONFLICT(user_uuid,bucket_start,exit_tag) DO UPDATE SET uplink_bytes=traffic_hourly.uplink_bytes+EXCLUDED.uplink_bytes,downlink_bytes=traffic_hourly.downlink_bytes+EXCLUDED.downlink_bytes`, userUUID, toPGTime(bucket), s.ExitTag, s.UplinkBytes, s.DownlinkBytes); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO traffic_last_seen(user_uuid,last_seen_at) VALUES($1,$2) ON CONFLICT(user_uuid) DO UPDATE SET last_seen_at=GREATEST(traffic_last_seen.last_seen_at,EXCLUDED.last_seen_at)`, userUUID, toPGTime(s.CollectedAt)); err != nil {
-				return err
-			}
-		} else if err := q.InsertTrafficSample(ctx, sqlc.InsertTrafficSampleParams{
-			UserUuid:      userUUID,
-			ExitTag:       s.ExitTag,
-			CollectedAt:   toPGTime(s.CollectedAt),
-			UplinkBytes:   s.UplinkBytes,
-			DownlinkBytes: s.DownlinkBytes,
-		}); err != nil {
-			return err
-		}
-		if s.ExitTag != "" {
-			day := time.Date(s.CollectedAt.UTC().Year(), s.CollectedAt.UTC().Month(), s.CollectedAt.UTC().Day(), 0, 0, 0, 0, time.UTC)
-			if err := q.UpsertDailyRouteTraffic(ctx, sqlc.UpsertDailyRouteTrafficParams{UserUuid: userUUID, Day: pgtype.Date{Time: day, Valid: true}, ExitTag: s.ExitTag, UplinkBytes: s.UplinkBytes, DownlinkBytes: s.DownlinkBytes}); err != nil {
-				return err
-			}
-		}
-		year, month, _ := s.CollectedAt.UTC().Date()
-		if err := q.UpsertMonthlyTraffic(ctx, sqlc.UpsertMonthlyTrafficParams{
-			UserUuid:      userUUID,
-			Year:          int32(year),
-			Month:         int32(month),
-			UplinkBytes:   s.UplinkBytes,
-			DownlinkBytes: s.DownlinkBytes,
-		}); err != nil {
-			return err
-		}
-	}
-	return tx.Commit(ctx)
-}
-
 // GetMonthlyAll returns monthly totals for every user in the given year/month.
 func (r *TrafficRepo) GetMonthlyAll(ctx context.Context, year, month int) ([]MonthlyTotal, error) {
-	out := []MonthlyTotal{}
-	err := r.db.orm.WithContext(ctx).
-		Table("monthly_traffic").
-		Where("year = ? AND month = ?", int32(year), int32(month)).
-		Order("user_uuid").
-		Find(&out).
-		Error
+	rows, err := r.db.Queries.GetMonthlyAll(ctx, sqlc.GetMonthlyAllParams{Year: int32(year), Month: int32(month)})
 	if err != nil {
 		return nil, err
 	}
-	for i := range out {
-		out[i].TotalBytes = out[i].UplinkBytes + out[i].DownlinkBytes
+	out := make([]MonthlyTotal, 0, len(rows))
+	for _, row := range rows {
+		total := MonthlyTotal{
+			UserUUID:      fromPGUUID(row.UserUuid),
+			Year:          int(row.Year),
+			Month:         int(row.Month),
+			UplinkBytes:   row.UplinkBytes,
+			DownlinkBytes: row.DownlinkBytes,
+		}
+		total.TotalBytes = total.UplinkBytes + total.DownlinkBytes
+		out = append(out, total)
 	}
 	return out, nil
 }
@@ -181,18 +102,17 @@ func (r *TrafficRepo) GetMonthlyUser(ctx context.Context, userUUID string, year,
 		return MonthlyTotal{UserUUID: userUUID, Year: year, Month: month}, err
 	}
 	t := MonthlyTotal{UserUUID: userUUID, Year: year, Month: month}
-	err = cloudLookupError(
-		r.db.orm.WithContext(ctx).
-			Table("monthly_traffic").
-			Where("user_uuid = ? AND year = ? AND month = ?", fromPGUUID(pgUUID), int32(year), int32(month)).
-			Take(&t).
-			Error,
-	)
+	row, err := r.db.Queries.GetMonthlyUser(ctx, sqlc.GetMonthlyUserParams{UserUuid: pgUUID, Year: int32(year), Month: int32(month)})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return MonthlyTotal{UserUUID: userUUID, Year: year, Month: month}, nil
 	}
+	if err != nil {
+		return t, err
+	}
+	t.UplinkBytes = row.UplinkBytes
+	t.DownlinkBytes = row.DownlinkBytes
 	t.TotalBytes = t.UplinkBytes + t.DownlinkBytes
-	return t, err
+	return t, nil
 }
 
 // GetMonthlyHistory returns total traffic across all users for the last N calendar months,
@@ -220,8 +140,8 @@ func (r *TrafficRepo) GetMonthlyHistory(ctx context.Context, months int) ([]Mont
 	return out, nil
 }
 
-// TrafficTimelineByBuckets returns per-user raw traffic deltas aggregated into
-// buckets over the requested window.
+// TrafficTimelineByBuckets returns hourly traffic grouped into buckets. The
+// first hour may begin before the requested window; partial hours cannot be split.
 func (r *TrafficRepo) TrafficTimelineByBuckets(
 	ctx context.Context,
 	userUUID string,
@@ -373,8 +293,7 @@ func trafficTimelineByBuckets(
 		return nil, err
 	}
 	group := map[string]string{
-		"5m": "(date_trunc('hour', bucket_start) + ((extract(minute from bucket_start)::int / 5) * interval '5 minutes'))",
-		"1h": "date_trunc('hour', bucket_start)",
+		"1h": "(date_trunc('hour', bucket_start AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')",
 		"6h": "((date_trunc('day', bucket_start AT TIME ZONE 'UTC') + ((extract(hour from bucket_start AT TIME ZONE 'UTC')::int / 6) * interval '6 hours')) AT TIME ZONE 'UTC')",
 		"1d": "(date_trunc('day', bucket_start AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')",
 	}[bucket]
@@ -384,10 +303,10 @@ func trafficTimelineByBuckets(
 	query := `WITH compaction AS (SELECT phase,cursor_id,high_id FROM traffic_compaction_state WHERE singleton), history AS (
  SELECT user_uuid,bucket_start,exit_tag,uplink_bytes,downlink_bytes FROM traffic_hourly
  UNION ALL
- SELECT t.user_uuid,date_trunc('hour',t.collected_at),t.exit_tag,t.uplink_bytes,t.downlink_bytes FROM traffic_stats t CROSS JOIN compaction c
+ SELECT t.user_uuid,(date_trunc('hour',t.collected_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'),t.exit_tag,t.uplink_bytes,t.downlink_bytes FROM traffic_stats t CROSS JOIN compaction c
  WHERE c.phase='backfill' AND t.id>c.cursor_id AND NOT t.compacted
-) SELECT ` + group + ` AS bucket_start,SUM(h.uplink_bytes)::bigint,SUM(h.downlink_bytes)::bigint FROM history h
-WHERE h.user_uuid=$1 AND h.bucket_start+INTERVAL '1 hour'>NOW()-$2::interval GROUP BY 1 ORDER BY 1`
+ ) SELECT ` + group + ` AS bucket_start,SUM(h.uplink_bytes)::bigint,SUM(h.downlink_bytes)::bigint FROM history h
+ WHERE h.user_uuid=$1 AND h.bucket_start+INTERVAL '1 hour'>NOW()-$2::interval AND h.bucket_start<=NOW() GROUP BY 1 ORDER BY 1`
 	rows, err := pool.Query(ctx, query, pgUUID, toPGInterval(window))
 	if err != nil {
 		return nil, err

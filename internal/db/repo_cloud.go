@@ -9,8 +9,7 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/cloud"
 	"github.com/NikitaDmitryuk/ultra/internal/db/sqlc"
 	"github.com/jackc/pgx/v5"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type CloudRepo struct{ db *DB }
@@ -26,7 +25,14 @@ func (r *CloudRepo) SaveOffer(ctx context.Context, o cloud.Offer) error {
 	if e != nil {
 		return e
 	}
-	return r.db.orm.WithContext(ctx).Create(&cloudOfferRow{ID: o.ID, Actor: o.Actor, ExpiresAt: o.ExpiresAt, Body: body}).Error
+	id, err := toPGUUID(o.ID)
+	if err != nil {
+		return err
+	}
+	return r.db.Queries.SaveCloudOffer(
+		ctx,
+		sqlc.SaveCloudOfferParams{ID: id, Actor: o.Actor, ExpiresAt: pgtype.Timestamptz{Time: o.ExpiresAt, Valid: true}, Body: body},
+	)
 }
 
 // PostgreSQL identifiers are UUID values. Persist the same canonical identity in
@@ -42,42 +48,44 @@ func canonicalCloudOffer(o cloud.Offer) (cloud.Offer, error) {
 	return o, nil
 }
 
-func cloudID(id string) clause.Eq {
-	return clause.Eq{Column: clause.Column{Name: "id"}, Value: id}
-}
 func cloudLookupError(err error) error {
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return pgx.ErrNoRows
-	}
 	return err
 }
 func (r *CloudRepo) Offer(ctx context.Context, id string) (cloud.Offer, error) {
 	var o cloud.Offer
-	var row cloudOfferRow
-	if e := r.db.orm.WithContext(ctx).Select("body").Where(cloudID(id)).Take(&row).Error; e != nil {
-		return o, cloudLookupError(e)
+	key, err := toPGUUID(id)
+	if err != nil {
+		return o, err
 	}
-	err := json.Unmarshal(row.Body, &o)
+	body, err := r.db.Queries.GetCloudOfferBody(ctx, key)
+	if err != nil {
+		return o, cloudLookupError(err)
+	}
+	err = json.Unmarshal(body, &o)
 	return o, err
 }
 func (r *CloudRepo) Get(ctx context.Context, id string) (cloud.Operation, error) {
 	var o cloud.Operation
-	var row cloudOperationRow
-	if e := r.db.orm.WithContext(ctx).Select("body").Where(cloudID(id)).Take(&row).Error; e != nil {
-		return o, cloudLookupError(e)
+	key, err := toPGUUID(id)
+	if err != nil {
+		return o, err
 	}
-	err := json.Unmarshal(row.Body, &o)
+	body, err := r.db.Queries.CloudOperationBody(ctx, key)
+	if err != nil {
+		return o, cloudLookupError(err)
+	}
+	err = json.Unmarshal(body, &o)
 	return o, err
 }
 func (r *CloudRepo) List(ctx context.Context) ([]cloud.Operation, error) {
-	rows := []cloudOperationRow{}
-	if e := r.db.orm.WithContext(ctx).Select("body").Order(clause.OrderByColumn{Column: clause.Column{Name: "created_at"}}).Find(&rows).Error; e != nil {
+	rows, e := r.db.Queries.ListCloudOperationBodies(ctx)
+	if e != nil {
 		return nil, e
 	}
 	out := make([]cloud.Operation, 0, len(rows))
-	for _, row := range rows {
+	for _, body := range rows {
 		var o cloud.Operation
-		if e := json.Unmarshal(row.Body, &o); e != nil {
+		if e := json.Unmarshal(body, &o); e != nil {
 			return nil, e
 		}
 		out = append(out, o)
@@ -160,14 +168,25 @@ func (r *CloudRepo) Save(ctx context.Context, op cloud.Operation) error {
 	if e != nil {
 		return e
 	}
-	row := cloudOperationRow{State: op.State, Body: body, OccupiesSlot: op.State != "cancelled" && op.State != "deleted"}
-	result := r.db.orm.WithContext(ctx).Where(cloudID(op.ID)).
-		Where("COALESCE(body->>'reinstall_job_id','') = ? AND COALESCE(body->>'reinstall_target','') = ?", op.ReinstallJobID, op.ReinstallTarget).
-		Select("state", "body", "occupies_slot").Updates(&row)
-	if result.Error != nil {
-		return result.Error
+	id, err := toPGUUID(op.ID)
+	if err != nil {
+		return err
 	}
-	if result.RowsAffected != 1 {
+	updated, err := r.db.Queries.SaveCloudOperation(
+		ctx,
+		sqlc.SaveCloudOperationParams{
+			ID:           id,
+			State:        op.State,
+			Body:         body,
+			OccupiesSlot: op.State != "cancelled" && op.State != "deleted",
+			Column5:      op.ReinstallJobID,
+			Column6:      op.ReinstallTarget,
+		},
+	)
+	if err != nil {
+		return err
+	}
+	if updated != 1 {
 		return cloud.ErrConflict
 	}
 	return nil
@@ -219,29 +238,54 @@ func (r *CloudRepo) LockCapacity(ctx context.Context) (func(), error) {
 }
 
 func (r *CloudRepo) Audit(ctx context.Context, actor int64, id, action string) error {
-	return r.db.orm.WithContext(ctx).Create(&cloudAuditRow{Actor: actor, OperationID: id, Action: action}).Error
+	operationID, err := toPGUUID(id)
+	if err != nil {
+		return err
+	}
+	return r.db.Queries.InsertCloudAudit(ctx, sqlc.InsertCloudAuditParams{Actor: actor, OperationID: operationID, Action: action})
 }
 
 func (r *CloudRepo) RecordEvent(ctx context.Context, e cloud.Event) error {
-	return r.db.orm.WithContext(ctx).
-		Create(&cloudEventRow{OperationID: e.OperationID, Phase: e.Phase, Outcome: e.Outcome, Code: e.Code, HTTPStatus: e.HTTPStatus, DurationMS: e.DurationMS, CreatedAt: e.At}).
-		Error
+	operationID, err := toPGUUID(e.OperationID)
+	if err != nil {
+		return err
+	}
+	at := e.At
+	if at.IsZero() {
+		at = time.Now()
+	}
+	return r.db.Queries.InsertCloudEvent(
+		ctx,
+		sqlc.InsertCloudEventParams{
+			OperationID: operationID,
+			Phase:       e.Phase,
+			Outcome:     e.Outcome,
+			Code:        e.Code,
+			HttpStatus:  int32(e.HTTPStatus),
+			DurationMs:  e.DurationMS,
+			CreatedAt:   pgtype.Timestamptz{Time: at, Valid: true},
+		},
+	)
 }
 func (r *CloudRepo) Events(ctx context.Context, id string) ([]cloud.Event, error) {
-	rows := []cloudEventRow{}
-	if e := r.db.orm.WithContext(ctx).Where(clause.Eq{Column: clause.Column{Name: "operation_id"}, Value: id}).Order(clause.OrderByColumn{Column: clause.Column{Name: "id"}, Desc: true}).Limit(100).Find(&rows).Error; e != nil {
+	operationID, err := toPGUUID(id)
+	if err != nil {
+		return nil, err
+	}
+	rows, e := r.db.Queries.ListCloudEvents(ctx, operationID)
+	if e != nil {
 		return nil, e
 	}
 	out := make([]cloud.Event, 0, len(rows))
 	for _, row := range rows {
 		v := cloud.Event{
-			OperationID: row.OperationID,
+			OperationID: fromPGUUID(row.OperationID),
 			Phase:       row.Phase,
 			Outcome:     row.Outcome,
 			Code:        row.Code,
-			HTTPStatus:  row.HTTPStatus,
-			DurationMS:  row.DurationMS,
-			At:          row.CreatedAt,
+			HTTPStatus:  int(row.HttpStatus),
+			DurationMS:  row.DurationMs,
+			At:          row.CreatedAt.Time,
 		}
 		if v.Code != "" {
 			v.Message = cloud.ErrorMessage(v.Code)

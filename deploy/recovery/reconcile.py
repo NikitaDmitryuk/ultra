@@ -5,6 +5,9 @@ import importlib.util
 import contextlib
 import fcntl
 import hashlib
+import gzip
+import io
+import tarfile
 import ipaddress
 import json
 import os
@@ -568,11 +571,82 @@ def ansible_apply(config, node, variables):
     return True
 
 
+DEPLOYMENT_FILE = Path('/etc/ultra-recovery/deployment.json')
+CONTROLLER_RELEASE_ROOT = Path('/opt/ultra-ansible/releases')
+AGE_ARCHIVE_SHA256 = {
+    'amd64': '63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd',
+    'arm64': '2d6f8a8c3eb30f365103993601a71fce71e57eeccf6a4c43c42192f899eab436',
+}
+
+
+def retained_age_bundle(config):
+    """Authenticate the exact retained payload before submitting receiver work."""
+    deployment = read_config(private(DEPLOYMENT_FILE))
+    value = deployment.get('controller_directory')
+    if not isinstance(value, str):
+        raise ValueError('authenticated_reconcile_age_missing_or_changed')
+    controller = Path(value)
+    if (str(controller) != value or controller.parent != CONTROLLER_RELEASE_ROOT or
+            not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,95}', controller.name) or
+            controller.resolve(strict=True) != controller or not controller.is_dir()):
+        raise ValueError('authenticated_reconcile_age_missing_or_changed')
+    payloads = {}
+    for architecture, expected in AGE_ARCHIVE_SHA256.items():
+        name = 'age-v1.4.0-linux-' + architecture + '.tar.gz'
+        source = controller/'age'/name
+        if source.parent.is_symlink():
+            raise ValueError('authenticated_reconcile_age_missing_or_changed')
+        try:
+            with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > 32*1024*1024:
+                    raise ValueError('authenticated_reconcile_age_missing_or_changed')
+                payload = stream.read(32*1024*1024+1)
+        except OSError:
+            raise ValueError('authenticated_reconcile_age_missing_or_changed') from None
+        if len(payload) > 32*1024*1024 or hashlib.sha256(payload).hexdigest() != expected:
+            raise ValueError('authenticated_reconcile_age_missing_or_changed')
+        payloads['roles/age/files/' + name] = payload
+    raw = io.BytesIO()
+    with gzip.GzipFile(fileobj=raw, mode='wb', filename='', mtime=0) as zipped, tarfile.open(fileobj=zipped, mode='w') as archive:
+        for name, payload in sorted(payloads.items()):
+            member = tarfile.TarInfo(name);member.size=len(payload);member.mode=0o600
+            archive.addfile(member, io.BytesIO(payload))
+    data = raw.getvalue()
+    checksum = hashlib.sha256(data).hexdigest()
+    directory = Path(config['state_dir'])/'ansible-files'
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    source = directory/('age-' + checksum + '.tar.gz')
+    if not source.exists() and not source.is_symlink():
+        descriptor, pending = tempfile.mkstemp(prefix='.age-', dir=directory)
+        try:
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                # link publishes atomically without overwriting an existing final.
+                os.link(pending, source)
+            except FileExistsError:
+                pass
+        finally:
+            Path(pending).unlink(missing_ok=True)
+    if hashlib.sha256(private(source).read_bytes()).hexdigest() != checksum:
+        raise ValueError('authenticated_reconcile_age_missing_or_changed')
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return {'ultra_ansible_bundle_source': str(source), 'ultra_ansible_bundle_sha256': checksum}
+
+
 def install(config, node, monitor=None, extra=None):
     base = Path(config['bundle_dir'])
     if config['bundle_dir'] == '/opt/ultra-recovery':
         import live_tools
         live_tools.verify()
+    age_variables = retained_age_bundle(config)
     directory = Path(config['state_dir']) / 'ansible-files'
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     files = []
@@ -604,8 +678,8 @@ def install(config, node, monitor=None, extra=None):
             project('/etc/ultra-recovery/probe.json', source=private(config['probe_profile_file']))
     for path, data, mode in extra or []:
         project(path, data=data, mode=mode)
-    ansible_apply(config, node, {'ultra_recovery_files': files,
-                               'ultra_monitor_mode': monitor['mode'] if monitor else 'none'})
+    ansible_apply(config, node, dict(age_variables, ultra_recovery_files=files,
+                               ultra_monitor_mode=monitor['mode'] if monitor else 'none'))
 
 
 def validate_delivery(config, node, receipt):

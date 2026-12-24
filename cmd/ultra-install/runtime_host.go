@@ -150,12 +150,16 @@ func runtimeHostInstalledIdentityMatches(expected string, raw []byte) bool {
 }
 
 func runtimeHostInstalledIdentityFor(raw []byte, omitPrimaryHost bool) (string, error) {
+	var current config.Spec
+	if json.Unmarshal(raw, &current) != nil {
+		return "", runtimeHostError("migration_required")
+	}
 	var doc map[string]json.RawMessage
 	if json.Unmarshal(raw, &doc) != nil || doc == nil {
 		return "", runtimeHostError("identity_uncertain")
 	}
 	identity := map[string]json.RawMessage{}
-	for _, key := range []string{"role", "reality", "database"} {
+	for _, key := range []string{"role", "database"} {
 		identity[key] = doc[key]
 	}
 	if omitPrimaryHost && len(doc["database"]) > 0 && string(doc["database"]) != "null" {
@@ -165,15 +169,6 @@ func runtimeHostInstalledIdentityFor(raw []byte, omitPrimaryHost bool) (string, 
 		}
 		delete(database, "primary_host")
 		identity["database"], _ = json.Marshal(database)
-	}
-	var reality map[string]json.RawMessage
-	if len(doc["reality"]) > 0 {
-		if json.Unmarshal(doc["reality"], &reality) != nil {
-			return "", runtimeHostError("identity_uncertain")
-		}
-		delete(reality, "dest")
-		delete(reality, "server_names")
-		identity["reality"], _ = json.Marshal(reality)
 	}
 	var exit map[string]json.RawMessage
 	if json.Unmarshal(doc["exit"], &exit) != nil || exit == nil {
@@ -186,7 +181,7 @@ func runtimeHostInstalledIdentityFor(raw []byte, omitPrimaryHost bool) (string, 
 		// Bind the complete raw TLS object so future policy fields cannot drift
 		// behind a previously accepted attestation. Certificate bytes and renewal
 		// state require a separate host-local frozen preservation checkpoint.
-		for _, key := range []string{"tunnel_tls_provision", "mimic_preset", "tunnel_transport", "splithttp_host", "splithttp_path", "splithttp_tls", "exit_cert"} {
+		for _, key := range []string{"tunnel_tls_provision", "splithttp_host", "splithttp_path", "splithttp_tls", "exit_cert"} {
 			identity[key] = doc[key]
 		}
 	}
@@ -632,7 +627,7 @@ func (s runtimeHostStore) liveBridgeAttestation(r runtimeHostRequest) (runtimeHo
 	if err != nil {
 		return fail()
 	}
-	return runtimeHostAttestation{desired, installed}, nil
+	return runtimeHostAttestation{DesiredIdentity: desired, RuntimeIdentity: installed}, nil
 }
 
 func runtimeHostValidDigest(value string) bool {
@@ -718,5 +713,5 @@ func (s runtimeHostStore) liveExitAttestation(r runtimeHostRequest) (runtimeHost
 	if err != nil {
 		return fail()
 	}
-	return runtimeHostAttestation{desired, installed}, nil
+	return runtimeHostAttestation{DesiredIdentity: desired, RuntimeIdentity: installed}, nil
 }

@@ -1,4 +1,13 @@
 ---
+- name: Check legacy automatic release units before automation preparation
+  hosts: bridge
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Check legacy automatic release units
+      ansible.builtin.include_role:
+        name: controller
+        tasks_from: retire-auto-upgrade
 - name: Prepare internal runtime fleet identity independently of operator keys
   hosts: bridge
   gather_facts: false

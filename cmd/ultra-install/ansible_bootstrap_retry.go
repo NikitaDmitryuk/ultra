@@ -27,7 +27,6 @@ type frozenBootstrapRetryDependencies struct {
 	nativeMachine   func(string) bool
 	operator        func(context.Context, string) (context.Context, func(), error)
 	attach          func(context.Context, string, string) (context.Context, func(), error)
-	replay          func(context.Context, string, string, string) (deployansible.Receipt, error)
 	remoteLock      func(context.Context, string) (context.Context, func(), error)
 }
 
@@ -56,12 +55,6 @@ func withFrozenBootstrapStageLease(
 	return withFrozenBootstrapStageLeaseWith(ctx, directory, frozenBootstrapStageLeaseDependencies(), action)
 }
 
-func retryFrozenBootstrapOperator(ctx context.Context, directory, python, executable string) (deployansible.Receipt, error) {
-	return withFrozenBootstrapStageLease(ctx, directory, func(locked context.Context) (deployansible.Receipt, error) {
-		return deployansible.RetryFrozenBootstrap(locked, directory, python, executable)
-	})
-}
-
 func readRootPrivateBootstrapRetry(path string) ([]byte, error) {
 	if os.Geteuid() != 0 {
 		return nil, errors.New("root_private_bootstrap_retry_required")
@@ -77,16 +70,6 @@ func readRootPrivateBootstrapRetry(path string) ([]byte, error) {
 		}
 	}
 	return readBootstrapGenerationInput(path)
-}
-
-func retryFrozenBootstrapOperatorWith(
-	ctx context.Context,
-	directory, python, executable string,
-	deps frozenBootstrapRetryDependencies,
-) (deployansible.Receipt, error) {
-	return withFrozenBootstrapStageLeaseWith(ctx, directory, deps, func(locked context.Context) (deployansible.Receipt, error) {
-		return deps.replay(locked, directory, python, executable)
-	})
 }
 
 func withFrozenBootstrapStageLeaseWith(

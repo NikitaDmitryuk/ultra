@@ -182,12 +182,13 @@ async function diagnostics() {
   clearTimeout(refreshTimer);
   currentTab = "service";
   const version = ++viewVersion;
-  app.innerHTML = `<p class="eyebrow">ИНФРАСТРУКТУРА</p><h1>Сервис</h1><div class="section-tabs"><button id="servers-view">Серверы</button><button class="active" id="diagnostics-view">Диагностика</button></div><div class="page-heading"><p class="muted">Проверки с сервера. Подключение устройства проверяйте в Happ.</p><button class="btn secondary compact" id="refresh-diagnostics">Обновить</button></div><section id="network-health"></section><section id="network-replication" aria-live="polite"></section><section id="network-alerts"></section>`;
+  app.innerHTML = `<p class="eyebrow">ИНФРАСТРУКТУРА</p><h1>Сервис</h1><div class="section-tabs"><button id="servers-view">Серверы</button><button class="active" id="diagnostics-view">Диагностика</button></div><div class="page-heading"><p class="muted">Проверки с сервера. Подключение устройства проверяйте в Happ.</p><button class="btn secondary compact" id="refresh-diagnostics">Обновить</button></div><section id="network-health"></section><section id="network-replication" aria-live="polite"></section><section id="relay-profiler" class="card"></section><section id="network-alerts"></section>`;
   button("servers-view", () => {
     viewVersion++;
     return service();
   });
   button("refresh-diagnostics", diagnostics);
+  setupRelayProfiler(version);
   const [health, alerts, replicas, database] = await Promise.allSettled([
     api("/api/health"),
     api("/api/alerts/recent?limit=10"),
@@ -251,7 +252,9 @@ async function settings() {
   app.innerHTML = `<p class="eyebrow">УПРАВЛЕНИЕ</p><h1>Настройки</h1><div class="card"><h2>Подписки Happ</h2><button class="btn secondary" id="happ-provider-portal">Открыть кабинет провайдера Happ ↗</button></div><div class="card"><h2>Администраторы</h2>${admins.map((a) => `<div class="route-row"><span>${esc(a.TelegramName)}<small>ID ${a.TelegramID}${a.TelegramID === me.telegram_id ? " · это вы" : ""}</small></span>${admins.length > 1 && a.TelegramID !== me.telegram_id ? `<button class="text-button bad" data-remove-admin="${a.TelegramID}">Удалить</button>` : ""}</div>`).join("")}<button class="btn" id="invite-admin">Пригласить администратора</button><small>Административное приглашение даёт управление всем сервисом.</small></div><div class="card"><h2>Уведомления</h2><p class="muted">Проверьте доставку служебных сообщений в Telegram.</p><button class="btn secondary" id="test-alert">Отправить тестовое уведомление</button></div>`;
   button("happ-provider-portal", () => openExternal("https://happ-proxy.com/"));
   button("invite-admin", async () => {
+    const hideVersion = pageHideVersion, dialogVersion = modalVersion;
     const r = await api("/api/admin/invite", "POST");
+    if (version !== viewVersion || hideVersion !== pageHideVersion || dialogVersion !== modalVersion) return;
     modal(
       `<h2>Приглашение администратора</h2><p>Один раз. Передайте лично нужному человеку.</p><p class="secret">/start ${esc(r.token)}</p><button class="btn" id="copy-admin">Скопировать команду</button>`,
     );
@@ -314,7 +317,7 @@ async function configDetail(user, showNewSubscription = false) {
   selectTab("people");
   clearTimeout(refreshTimer);
   const version = ++viewVersion;
-  app.innerHTML = `<button class="back-link" id="back-configs">← Все конфиги</button><p class="eyebrow">СТАТИСТИКА КОНФИГА</p><h1>${esc(user.name || "Без имени")}</h1><p class="muted">Последний трафик: ${esc(dateLabel(user.last_seen_at))}</p><div class="metrics">${metric("Всего за месяц", bytes(user.total_bytes))}${metric("Получено", bytes(user.downlink_bytes))}${metric("Отправлено", bytes(user.uplink_bytes))}</div><div class="card"><div class="row wrap"><h2>История использования</h2><label>Период<select id="config-window"><option value="1h">1 час</option><option value="24h" selected>24 часа</option><option value="7d">7 дней</option><option value="30d">30 дней</option></select></label></div><section id="config-history"></section><p class="muted">Сумма отправленного и полученного трафика. Время — локальное.</p></div><div class="card"><h2>Трафик за выбранный месяц</h2><label for="config-month">Месяц</label><input type="month" id="config-month" value="${new Date().toISOString().slice(0, 7)}"><section id="config-monthly"></section></div><section id="config-signals"></section>${configControls(user)}`;
+  app.innerHTML = `<button class="back-link" id="back-configs">← Все конфиги</button><p class="eyebrow">СТАТИСТИКА КОНФИГА</p><h1>${esc(user.name || "Без имени")}</h1><p class="muted">Последний трафик: ${esc(dateLabel(user.last_seen_at))}</p><div class="metrics">${metric("Всего за месяц", bytes(user.total_bytes))}${metric("Получено", bytes(user.downlink_bytes))}${metric("Отправлено", bytes(user.uplink_bytes))}</div><div class="card"><div class="row wrap"><h2>История использования</h2><label>Период<select id="config-window"><option value="1h">1 час</option><option value="24h" selected>24 часа</option><option value="7d">7 дней</option><option value="30d">30 дней</option></select></label></div><section id="config-history"></section><p class="muted">Сумма отправленного и полученного трафика. Данные учитываются по часам: первый час может начинаться раньше выбранного периода. Время — локальное.</p></div><div class="card"><h2>Трафик за выбранный месяц</h2><label for="config-month">Месяц</label><input type="month" id="config-month" value="${new Date().toISOString().slice(0, 7)}"><section id="config-monthly"></section></div><section id="config-signals"></section>${configControls(user)}`;
   button("back-configs", manualUsers);
   bindConfigControls(user);
   if (!user.enrolled && user.is_active && (user.kind || "vless") === "vless")
@@ -391,4 +394,271 @@ function ingressHealthHTML(ingresses) {
         `<div class="route-row"><span>Основной вход<small>${esc(phases[i.phase] || i.phase)}${i.certificate_not_after ? " · сертификат до " + esc(dateLabel(i.certificate_not_after)) : ""}</small></span><span class="badge ${i.ready ? "good" : "wait"}">${i.ready ? "Готов" : "Недоступен"}</span></div>`,
     )
     .join("");
+}
+
+const relayProfilerPath = "/api/diagnostics";
+const relayProfileKinds = {
+  cpu: ["CPU", "Горячие функции и стеки CPU."],
+  trace: ["Трассировка Go", "Планировщик, goroutine и ожидание сетевого ввода-вывода."],
+  block: ["Блокировки", "Ожидание на каналах и других примитивах синхронизации Go."],
+  mutex: ["Mutex", "Конкуренция за блокировки Go."],
+  network: ["Сетевой интерфейс", "Суммарные RX/TX-счётчики всего интерфейса bridge с интервалом 1 с."],
+};
+const relayProfileStates = {
+  running: "Запись",
+  completed: "Готово",
+  cancelled: "Отменено",
+  failed: "Ошибка записи",
+  expired: "Файл удалён или истёк срок хранения",
+};
+const relayProfilerErrors = {
+  capture_active: "На bridge уже идёт запись.",
+  capture_not_found: relayProfileStates.expired,
+  invalid_request: "Выберите доступный режим, длительность и интерфейс.",
+  interface_unavailable: "Интерфейс недоступен. Обновите список и выберите другой.",
+  artifact_limit: "Файл превысил лимит хранилища.",
+  storage_unavailable: "Не удалось записать файл. Проверьте свободное место или удалите готовую запись.",
+  rate_limited: "Подождите несколько секунд и повторите действие.",
+  diagnostics_unavailable: "Профилировщик временно недоступен.",
+  delivery_failed: "Не удалось подтвердить отправку. Проверьте личный чат с ботом перед повтором: доставка могла состояться.",
+  send_in_progress: "Отправка уже выполняется. Подождите.",
+};
+
+async function relayProfilerRequest(path, { method = "GET", body, send = false } = {}) {
+  const headers = { "X-Telegram-Init-Data": tg?.initData || "" };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (method !== "GET") {
+    const id = globalThis.crypto?.randomUUID?.();
+    if (id) headers["X-Ultra-Action-ID"] = id;
+  }
+  const response = await fetch(relayProfilerPath + path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    cache: "no-store",
+    signal: globalThis.AbortSignal?.timeout?.(send ? 95000 : 15000),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw Object.assign(new Error(
+      response.status === 401
+        ? "Откройте кабинет заново из личного чата с ботом."
+        : response.status === 403
+          ? "Для записи профиля нужен доступ администратора."
+          : send && response.status >= 500
+            ? relayProfilerErrors.delivery_failed
+            : relayProfilerErrors[data.reason || data.error] || relayProfilerErrors.diagnostics_unavailable,
+    ), { status: response.status });
+  }
+  return response.status === 204 ? null : response.json();
+}
+
+function setupRelayProfiler(version) {
+  const panel = document.querySelector("#relay-profiler");
+  if (!panel) return;
+  panel.innerHTML = `<h2>Профилировщик bridge</h2>
+    <p class="muted">Запись профиля может временно замедлить relay. Файлы хранятся 10 минут.</p>
+    <form class="relay-profiler-form" hidden>
+      <label>Режим<select name="kind"></select></label>
+      <label>Длительность<select name="duration"></select></label>
+      <label hidden>Интерфейс<select name="interface"></select></label>
+      <button class="btn primary compact" type="submit">Начать запись</button>
+    </form>
+    <p class="muted relay-profiler-description" hidden></p>
+    <div class="relay-profiler-capture" hidden>
+      <label>Записи<select name="capture"></select></label>
+      <div class="relay-profiler-status" aria-live="polite"></div>
+      <div class="row wrap relay-profiler-actions">
+        <button class="btn secondary compact" data-profile-download hidden>Отправить в личный чат</button>
+        <button class="btn secondary compact" data-profile-cancel hidden>Отменить запись</button>
+        <button class="btn secondary compact" data-profile-delete hidden>Удалить файл</button>
+      </div>
+    </div>
+    <p class="relay-profiler-message" role="status">Загружаем настройки…</p>
+    <button class="btn secondary compact" data-profile-refresh hidden>Повторить загрузку</button>`;
+
+  const form = panel.querySelector("form"),
+    kinds = form.elements.kind,
+    durations = form.elements.duration,
+    interfaces = form.elements.interface,
+    start = form.querySelector("button"),
+    description = panel.querySelector(".relay-profiler-description"),
+    list = panel.querySelector(".relay-profiler-capture"),
+    captureSelect = panel.querySelector('[name="capture"]'),
+    status = panel.querySelector(".relay-profiler-status"),
+    message = panel.querySelector(".relay-profiler-message"),
+    download = panel.querySelector("[data-profile-download]"),
+    cancel = panel.querySelector("[data-profile-cancel]"),
+    remove = panel.querySelector("[data-profile-delete]"),
+    refresh = panel.querySelector("[data-profile-refresh]");
+  const visible = () => version === viewVersion && panel.isConnected;
+  let capabilities, captures = [], selectedID, timer, busy = false;
+  const label = (kind) => relayProfileKinds[kind]?.[0] || kind;
+  const selected = () => captures.find(({ id }) => id === selectedID);
+
+  function formState() {
+    const option = capabilities.kinds.find(({ kind }) => kind === kinds.value);
+    const previous = durations.value;
+    durations.innerHTML = (option?.duration_seconds || [])
+      .map((seconds) => `<option value="${esc(seconds)}">${esc(seconds)} с</option>`).join("");
+    if (option?.duration_seconds.includes(Number(previous))) durations.value = previous;
+    const network = kinds.value === "network";
+    interfaces.closest("label").hidden = !network;
+    interfaces.required = network;
+    description.textContent = relayProfileKinds[kinds.value]?.[1] || "";
+    start.disabled = busy || !option || captures.some(({ state }) => state === "running") ||
+      (network && !interfaces.value);
+  }
+
+  function renderCapture() {
+    clearTimeout(timer);
+    list.hidden = captures.length === 0;
+    captureSelect.innerHTML = captures.map((capture) =>
+      `<option value="${esc(capture.id)}">${esc(label(capture.kind))} · ${esc(dateLabel(capture.started_at))}</option>`,
+    ).join("");
+    if (!selected()) selectedID = captures[0]?.id;
+    captureSelect.value = selectedID || "";
+    const capture = selected();
+    const available = capture?.state === "completed";
+    const text = relayProfileStates[capture?.state] || "";
+    const expiry = available && capture.expires_at ? ` · до ${dateLabel(capture.expires_at)}` : "";
+    const expectedEnd = capture?.state === "running" ? ` · до ${dateLabel(capture.expected_end_at)}` : "";
+    const detail = relayProfilerErrors[capture?.error_code];
+    let fullStatus = text + (detail ? ` · ${detail}` : "") + expiry + expectedEnd;
+    if (available && ["block", "mutex"].includes(capture.kind)) {
+      fullStatus += " · ZIP содержит before.pprof и after.pprof. Вычтите исходный снимок через pprof -base.";
+    }
+    if (status.textContent !== fullStatus) status.textContent = fullStatus;
+    download.hidden = !available;
+    remove.hidden = !available;
+    cancel.hidden = capture?.state !== "running";
+    cancel.parentElement.hidden = download.hidden && remove.hidden && cancel.hidden;
+    formState();
+    const active = captures.find(({ state }) => state === "running");
+    if (active) {
+      timer = setTimeout(() => poll(active), 2000);
+    } else if (available && capture.expires_at) {
+      timer = setTimeout(() => poll(capture), Math.max(1000, Date.parse(capture.expires_at) - Date.now() + 100));
+    }
+  }
+
+  function updateCapture(capture) {
+    captures = [capture, ...captures.filter(({ id }) => id !== capture.id)];
+  }
+
+  async function poll(capture) {
+    if (!visible()) return;
+    if (busy) {
+      timer = setTimeout(() => poll(capture), 2000);
+      return;
+    }
+    try {
+      const updated = await relayProfilerRequest(`/captures/${capture.id}`);
+      if (!visible() || busy || !captures.some(({ id }) => id === capture.id)) return;
+      if (updated.state !== "running" && message.textContent === "Останавливаем запись…") {
+        message.textContent = "";
+      }
+      updateCapture(updated);
+      renderCapture();
+    } catch (error) {
+      if (!visible() || busy) return;
+      if (error.status === 404) {
+        updateCapture({ ...capture, state: "expired" });
+        renderCapture();
+      } else {
+        message.textContent = error.message;
+        refresh.hidden = false;
+      }
+    }
+  }
+
+  async function load() {
+    try {
+      const result = await relayProfilerRequest("/capabilities");
+      if (!visible()) return;
+      capabilities = result;
+      captures = result.captures || [];
+      kinds.innerHTML = result.kinds.map(({ kind }) =>
+        `<option value="${esc(kind)}">${esc(label(kind))}</option>`,
+      ).join("");
+      interfaces.innerHTML = result.interfaces.map(({ name, state }) =>
+        `<option value="${esc(name)}">${esc(name)}${state === "down" ? " · выключен" : ""}</option>`,
+      ).join("") || '<option value="">Нет доступных интерфейсов</option>';
+      form.hidden = false;
+      description.hidden = false;
+      message.textContent = "";
+      refresh.hidden = true;
+      renderCapture();
+    } catch (error) {
+      if (!visible()) return;
+      message.textContent = error.message;
+      refresh.hidden = false;
+    }
+  }
+
+  async function perform(action, captureID) {
+    if (busy) return;
+    busy = true;
+    formState();
+    for (const button of [download, cancel, remove]) button.disabled = true;
+    message.textContent = "";
+    try {
+      await action();
+    } catch (error) {
+      if (!visible()) return;
+      if (error.status === 409) await load();
+      const failedCapture = captures.find(({ id }) => id === captureID);
+      if (error.status === 404 && failedCapture) {
+        updateCapture({ ...failedCapture, state: "expired" });
+      }
+      if (visible()) message.textContent = error.message;
+    } finally {
+      busy = false;
+      if (visible()) {
+        for (const button of [download, cancel, remove]) button.disabled = false;
+        renderCapture();
+      }
+    }
+  }
+
+  async function deleteCapture() {
+    const capture = selected();
+    const result = await relayProfilerRequest(`/captures/${capture.id}`, { method: "DELETE" });
+    if (result === null) {
+      captures = captures.filter(({ id }) => id !== capture.id);
+    } else if (visible()) {
+      message.textContent = "Останавливаем запись…";
+    }
+  }
+
+  kinds.addEventListener("change", formState);
+  interfaces.addEventListener("change", formState);
+  captureSelect.addEventListener("change", () => {
+    selectedID = captureSelect.value;
+    renderCapture();
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void perform(async () => {
+      const body = { kind: kinds.value, duration_seconds: Number(durations.value) };
+      if (body.kind === "network") body.interface_name = interfaces.value;
+      const capture = await relayProfilerRequest("/captures", { method: "POST", body });
+      selectedID = capture.id;
+      updateCapture(capture);
+    });
+  });
+  cancel.addEventListener("click", () => void perform(deleteCapture, selectedID));
+  remove.addEventListener("click", () => void perform(deleteCapture, selectedID));
+  download.addEventListener("click", () => void perform(async () => {
+    message.textContent = "Отправляем файл в личный чат…";
+    try {
+      await relayProfilerRequest(`/captures/${selectedID}/send`, { method: "POST", send: true });
+    } catch (error) {
+      if (!error.status) throw new Error(relayProfilerErrors.delivery_failed);
+      throw error;
+    }
+    if (visible()) message.textContent = "Файл отправлен в личный чат с ботом.";
+  }, selectedID));
+  refresh.addEventListener("click", () => void load());
+  void load();
 }

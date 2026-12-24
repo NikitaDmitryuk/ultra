@@ -10,6 +10,11 @@ permissions:
   checks: read
   actions: read
 
+concurrency:
+  group: ultra-release-publication
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   build-release:
     name: Build release assets
@@ -18,6 +23,16 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Validate event commit checkout
+        run: python3 scripts/check-release-identity.py --commit "$GITHUB_SHA"
+
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid stable release tag" >&2; exit 1; }'
 
       - name: Set up Go
         uses: actions/setup-go@v7.0.0
@@ -31,13 +46,17 @@ jobs:
           python-version: '3.12'
 
       - name: Install wheel download tooling
-        run: python3 -m pip install 'pip==25.3'
+        run: python3 -m pip install 'pip==26.3.1'
 
       - name: Build release dist
+        env:
+          ULTRA_RELEASE_VERSION: ${{ github.ref_name }}
         run: make release-dist
 
       - name: Validate complete release bundle
-        run: python3 scripts/test-release-assets.py --dist dist
+        run: |
+          python3 scripts/test-release-assets.py --dist dist
+          python3 scripts/check-release-identity.py --commit "$GITHUB_SHA" --manifest dist/release-manifest.json
 
       - name: Verify checksums
         run: cd dist && sha256sum -c checksums.txt
@@ -57,32 +76,26 @@ jobs:
           fi
           sudo apt-get update -q
           sudo apt-get install -y -q minisign
+          flock .release-publish.lock sh -ec 'rm -rf release-upload; cp -a dist release-upload; rm -f release-upload/*.minisig; python3 scripts/test-release-assets.py --dist release-upload; python3 scripts/check-release-identity.py --commit "$GITHUB_SHA" --manifest release-upload/release-manifest.json; python3 -c '\''import json, os, sys; m = json.load(open("release-upload/release-manifest.json")); sys.exit(0 if m["version"] == os.environ["GITHUB_REF_NAME"] else "release version mismatch")'\'''
           umask 077
           trap 'rm -f minisign.key' EXIT
           printf '%s' "$MINISIGN_SECRET_KEY" > minisign.key
           chmod 600 minisign.key
-          minisign -S -s minisign.key -m dist/checksums.txt -x dist/checksums.txt.minisig -W
-          minisign -S -s minisign.key -m dist/release-manifest.json -x dist/release-manifest.json.minisig -W
+          minisign -S -s minisign.key -m release-upload/checksums.txt -x release-upload/checksums.txt.minisig -W
+          minisign -S -s minisign.key -m release-upload/release-manifest.json -x release-upload/release-manifest.json.minisig -W
+
+      - name: Block unsafe release publication
+        run: |
+          echo "Release publication disabled until immutable tags and exclusive release writers are verified" >&2
+          exit 1
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3.0.3
-        with:
-          fail_on_unmatched_files: true
-          files: |
-            dist/ultra-install-linux-amd64
-            dist/ultra-install-linux-arm64
-            dist/ultra-relay-linux-amd64
-            dist/ultra-relay-linux-arm64
-            dist/ultra-bot-linux-amd64
-            dist/ultra-bot-linux-arm64
-            dist/ultra-client-linux-amd64
-            dist/ultra-client-linux-arm64
-            dist/ultra-recovery.tar.gz
-            dist/ultra-ansible.tar.gz
-            dist/ultra-ansible-runtime-linux-amd64.tar.gz
-            dist/ultra-ansible-runtime-linux-arm64.tar.gz
-            dist/mobile-bootstrap.sh
-            dist/checksums.txt
-            dist/checksums.txt.minisig
-            dist/release-manifest.json
-            dist/release-manifest.json.minisig
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          [ -n "$MINISIGN_SECRET_KEY" ] || exit 1
+          umask 077
+          trap 'rm -f minisign.key' EXIT
+          printf '%s' "$MINISIGN_SECRET_KEY" > minisign.key
+          python3 scripts/publish-release.py --repository "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --directory release-upload --workflow .github/workflows/release.yml --secret-key minisign.key

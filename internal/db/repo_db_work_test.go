@@ -38,18 +38,14 @@ func countedDB(t *testing.T, d *DB) (*DB, *statementCounter) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	orm, adapter, err := newORM(pool)
-	if err != nil {
-		pool.Close()
-		t.Fatal(err)
-	}
-	shared := &DB{Pool: pool, Queries: sqlc.New(pool), orm: orm, ormSQL: adapter}
+	shared := &DB{Pool: pool, Queries: sqlc.New(pool)}
 	t.Cleanup(shared.Close)
 	return shared, counter
 }
 
 func TestBatchSetWritesPreserveDestinationsAndBoundStatements(t *testing.T) {
 	d := openTestDB(t)
+	seedTrafficMembership(t, d, "exit")
 	ctx := context.Background()
 	at := time.Date(2026, 2, 1, 1, 2, 3, 0, time.FixedZone("east", 3*3600))
 	user := uuid.NewString()
@@ -90,8 +86,8 @@ func TestBatchSetWritesPreserveDestinationsAndBoundStatements(t *testing.T) {
 	if err := repo.RecordBatch(ctx, batch); err != nil {
 		t.Fatal(err)
 	}
-	if got := counter.count.Load(); got != 11 {
-		t.Fatalf("31 samples used %d statements; want 11", got)
+	if got := counter.count.Load(); got != 12 {
+		t.Fatalf("31 samples used %d statements; want 12", got)
 	}
 	var up, down, charge int64
 	if err := d.Pool.QueryRow(ctx, `SELECT uplink_bytes,downlink_bytes,charged_bytes FROM account_exit_usage WHERE account_id=$1 AND exit_id='exit' AND period='2026-01'`, u.AccountID).Scan(&up, &down, &charge); err != nil ||

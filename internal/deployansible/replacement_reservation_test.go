@@ -41,6 +41,9 @@ func TestReplacementReservationBlocksRealDispatchAndAllowsAuthenticatedChild(t *
 			t.Fatal(err)
 		}
 		defer closeLease()
+		if err = RequireReplacementHandoff(ctx); err != nil {
+			t.Fatalf("authenticated staging handoff rejected: %v", err)
+		}
 		probe := exec.CommandContext(ctx, "/bin/true")
 		if err = RetainReplacementSSH(ctx, probe); err != nil {
 			t.Fatal(err)
@@ -54,6 +57,9 @@ func TestReplacementReservationBlocksRealDispatchAndAllowsAuthenticatedChild(t *
 		return
 	}
 	root, job, binding := reservationFixture(t)
+	if err := RequireReplacementHandoff(context.Background()); !errors.Is(err, ErrReplacementReserved) {
+		t.Fatalf("direct staging accepted: %v", err)
+	}
 	ctx, lease, err := ReserveReplacement(context.Background(), binding, nil)
 	if err != nil {
 		t.Fatal(err)

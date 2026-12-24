@@ -1,6 +1,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -20,6 +21,13 @@ class SubscriptionTests(unittest.TestCase):
         self.assertIn('access_log off;', text)
         self.assertNotIn('grpc_pass', text)
         self.assertNotIn('edge.example.com', text)
+
+    def test_read_timeout_exceeds_diagnostic_send_deadline(self):
+        text = m.nginx(self.p).decode()
+        timeout = int(re.search(r'proxy_read_timeout (\d+)s;', text).group(1))
+        source = (m.ROOT / 'internal/adminapi/diagnostics.go').read_text()
+        deadline = int(re.search(r'DiagnosticsDownloadTimeout\s*=\s*(\d+)\s*\*\s*time.Second', source).group(1))
+        self.assertGreaterEqual(timeout, deadline + 10)
 
     # Ownership transactions, drift guards and published endpoint regression
     # cases now run against native modules in test-ansible-owned-file.py and

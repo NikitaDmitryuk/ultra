@@ -25,8 +25,12 @@ func executionFixture(t *testing.T) (string, string) {
 }
 func prepareExecutionFixture(t *testing.T, directory string) {
 	t.Helper()
+	prepareExecutionOperationFixture(t, directory, "bootstrap")
+}
+func prepareExecutionOperationFixture(t *testing.T, directory, operation string) {
+	t.Helper()
 	raw := []byte(`{"execution_timeout_seconds":1200,"inventory":{"all":{}},"variables":{}}`)
-	if err := prepareLocalOperation(directory, "bootstrap", raw, executionHash(raw), func(bundle string) error {
+	if err := prepareLocalOperation(directory, operation, raw, executionHash(raw), func(bundle string) error {
 		if err := os.Mkdir(bundle, 0700); err != nil {
 			return err
 		}

@@ -9,8 +9,6 @@
     "address": "192.0.2.10",
     "ssh_host": "192.0.2.10",
     "public_host": "192.0.2.10",
-    "reality_dest": "origin.example.net:443",
-    "reality_sni": "origin.example.net",
     "vless_port": 24443,
     "ssh_identity": "/secure/bridge_ed25519"
   },

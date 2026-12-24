@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db"
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
 type memberPicker struct {
@@ -122,7 +121,7 @@ func (b *Bot) pickerHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	jsonOK(w, map[string]bool{"sent": true})
 }
-func (b *Bot) inviteVPNCommand(ctx context.Context, msg *tgbotapi.Message) {
+func (b *Bot) inviteVPNCommand(ctx context.Context, msg *telegramMessage) {
 	allowed, e := b.adminRepo.IsAdmin(ctx, msg.From.ID)
 	if e != nil {
 		_ = b.telegramJSON(
@@ -134,19 +133,19 @@ func (b *Bot) inviteVPNCommand(ctx context.Context, msg *tgbotapi.Message) {
 		return
 	}
 	if !allowed {
-		b.reply(msg.Chat.ID, "Только администратор может выдавать приглашения.")
+		b.reply(ctx, msg.Chat.ID, "Только администратор может выдавать приглашения.")
 		return
 	}
 	target := strings.TrimSpace(msg.CommandArguments())
 	if target == "" {
 		if e = b.startPicker(ctx, msg.From.ID); e != nil {
-			b.reply(msg.Chat.ID, "Не удалось открыть выбор. Попробуйте ещё раз.")
+			b.reply(ctx, msg.Chat.ID, "Не удалось открыть выбор. Попробуйте ещё раз.")
 		}
 		return
 	}
 	id, e := strconv.ParseInt(target, 10, 64)
 	if e != nil || id <= 0 {
-		b.reply(msg.Chat.ID, "Укажите положительный числовой Telegram ID.")
+		b.reply(ctx, msg.Chat.ID, "Укажите положительный числовой Telegram ID.")
 		return
 	}
 	var random [4]byte
@@ -186,7 +185,7 @@ func (b *Bot) confirmPicker(ctx context.Context, actor int64, p pickerRequest) {
 		nil,
 	)
 }
-func (b *Bot) handleMemberCallback(ctx context.Context, cb *tgbotapi.CallbackQuery) {
+func (b *Bot) handleMemberCallback(ctx context.Context, cb *telegramCallbackQuery) {
 	if cb.From == nil || cb.Message == nil || cb.Message.Chat == nil || cb.Message.Chat.Type != "private" {
 		return
 	}
@@ -218,11 +217,11 @@ func (b *Bot) handleMemberCallback(ctx context.Context, cb *tgbotapi.CallbackQue
 			&m,
 		)
 		if e != nil {
-			b.reply(cb.From.ID, "Не удалось отключить доступ. Повторите действие.")
+			b.reply(ctx, cb.From.ID, "Не удалось отключить доступ. Повторите действие.")
 		} else if m.Pending {
-			b.reply(cb.From.ID, "Отключение сохранено, ожидаем применения на сервере.")
+			b.reply(ctx, cb.From.ID, "Отключение сохранено, ожидаем применения на сервере.")
 		} else {
-			b.reply(cb.From.ID, "VPN-доступ отключён.")
+			b.reply(ctx, cb.From.ID, "VPN-доступ отключён.")
 		}
 		return
 	}
@@ -246,7 +245,7 @@ func (b *Bot) handleMemberCallback(ctx context.Context, cb *tgbotapi.CallbackQue
 	}
 	b.picker.mu.Unlock()
 	if !ok {
-		b.reply(cb.From.ID, "Подтверждение истекло или уже использовано. Выберите получателя заново.")
+		b.reply(ctx, cb.From.ID, "Подтверждение истекло или уже использовано. Выберите получателя заново.")
 		return
 	}
 	var result struct {
@@ -260,10 +259,10 @@ func (b *Bot) handleMemberCallback(ctx context.Context, cb *tgbotapi.CallbackQue
 		&result,
 	)
 	if e != nil {
-		b.reply(cb.From.ID, "Не удалось выдать приглашение. Повторите выбор получателя.")
+		b.reply(ctx, cb.From.ID, "Не удалось выдать приглашение. Повторите выбор получателя.")
 		return
 	}
-	b.reply(
+	b.reply(ctx,
 		cb.From.ID,
 		fmt.Sprintf(
 			"Приглашение для Telegram ID %d, действует 7 дней:\nhttps://t.me/%s?start=vpn_i_%s",
@@ -274,11 +273,12 @@ func (b *Bot) handleMemberCallback(ctx context.Context, cb *tgbotapi.CallbackQue
 	)
 }
 
-// Decode new Telegram fields not yet supported by the pinned bot library.
+// Retain raw messages so malformed or unrelated payloads can be skipped
+// individually without dropping the remaining updates in a poll.
 type memberUpdate struct {
-	ID       int                     `json:"update_id"`
-	Message  json.RawMessage         `json:"message"`
-	Callback *tgbotapi.CallbackQuery `json:"callback_query"`
+	ID       int                    `json:"update_id"`
+	Message  json.RawMessage        `json:"message"`
+	Callback *telegramCallbackQuery `json:"callback_query"`
 }
 
 func (b *Bot) runMemberPolling(ctx context.Context) error {
@@ -319,7 +319,7 @@ func (b *Bot) runMemberPolling(ctx context.Context) error {
 			if len(update.Message) == 0 {
 				continue
 			}
-			var msg tgbotapi.Message
+			var msg telegramMessage
 			if json.Unmarshal(update.Message, &msg) != nil || msg.Chat == nil || msg.Chat.Type != "private" || msg.From == nil {
 				continue
 			}
@@ -361,7 +361,7 @@ func (b *Bot) runMemberPolling(ctx context.Context) error {
 				}
 				continue
 			}
-			b.handleUpdate(ctx, tgbotapi.Update{UpdateID: update.ID, Message: &msg})
+			b.handleUpdate(ctx, telegramUpdate{UpdateID: update.ID, Message: &msg})
 		}
 	}
 	return ctx.Err()

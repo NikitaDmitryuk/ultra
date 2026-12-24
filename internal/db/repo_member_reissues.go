@@ -41,13 +41,6 @@ func (r *MemberRepo) LatestReissue(ctx context.Context, id int64) (*MemberReissu
 	)
 }
 
-// A single statement reads the member and operation from the same MVCC snapshot.
-// This prevents a read racing commit from pairing the old UUID with success.
-const memberReissueProjection = `(SELECT row_to_json(reissue_status) FROM
- (SELECT id AS operation_id,member_id,status,error_code,created_at,finished_at
- FROM member_subscription_reissues WHERE member_id=users.telegram_id
- ORDER BY created_at DESC,id DESC LIMIT 1) reissue_status)`
-
 // EnqueueReissue is quick even while a worker holds the request row: duplicate
 // requests use MVCC reads, and never wait for the history migration to finish.
 func (r *MemberRepo) EnqueueReissue(ctx context.Context, id, actor int64, expected string) (*MemberReissue, error) {

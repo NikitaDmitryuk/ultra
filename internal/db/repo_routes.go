@@ -7,76 +7,70 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
+	"github.com/NikitaDmitryuk/ultra/internal/db/sqlc"
 	"github.com/google/uuid"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 type RouteRepo struct{ db *DB }
 
 func NewRouteRepo(d *DB) *RouteRepo { return &RouteRepo{db: d} }
-func (r *RouteRepo) Attach(ctx context.Context, users []auth.User) ([]auth.User, error) {
-	var rows []struct {
-		UserUUID   string `gorm:"column:user_uuid"`
-		UUID       string
-		LocationID string
-		Name       string
-		ExitID     *string
-		Published  bool
-	}
-	e := r.db.orm.WithContext(ctx).
-		Table("vpn_route_credentials AS c").
-		Select("c.user_uuid, c.uuid, l.id AS location_id, l.name, l.exit_id, (l.published AND l.applied) AS published").
-		Joins("JOIN vpn_locations l ON l.id = c.location_id").
-		Order("l.name, c.uuid").
-		Find(&rows).
-		Error
+func (r *RouteRepo) AttachCredentials(ctx context.Context, users []auth.User) error {
+	rows, e := r.db.Queries.AttachRouteCredentials(ctx)
 	if e != nil {
-		return nil, e
+		return e
 	}
 	byOwner := map[string][]auth.RouteCredential{}
 	for _, row := range rows {
-		byOwner[row.UserUUID] = append(
-			byOwner[row.UserUUID],
-			auth.RouteCredential{UUID: row.UUID, LocationID: row.LocationID, Name: row.Name, ExitID: row.ExitID, Published: row.Published},
+		var exitID *string
+		if row.ExitID.Valid {
+			value := fromPGUUID(row.ExitID)
+			exitID = &value
+		}
+		userUUID := fromPGUUID(row.UserUuid)
+		byOwner[userUUID] = append(
+			byOwner[userUUID],
+			auth.RouteCredential{
+				Purpose:    row.Purpose,
+				UUID:       fromPGUUID(row.Uuid),
+				LocationID: fromPGUUID(row.LocationID),
+				Name:       row.Name,
+				ExitID:     exitID,
+				Published:  row.Published.Bool,
+			},
 		)
 	}
 
 	for i := range users {
 		users[i].Routes = byOwner[users[i].UUID]
 	}
-	var quotaRows []struct {
-		UUID   string
-		ExitID string
-		Reason string
+	return nil
+}
+
+func (r *RouteRepo) Attach(ctx context.Context, users []auth.User) ([]auth.User, error) {
+	if err := r.AttachCredentials(ctx, users); err != nil {
+		return nil, err
 	}
-	e = r.db.orm.WithContext(ctx).
-		Table("users AS u").
-		Select("u.uuid, b.exit_id, COALESCE(NULLIF(q.reason, ''), 'quota_pending') AS reason").
-		Joins("CROSS JOIN exit_traffic_budgets b").
-		Joins("LEFT JOIN user_exit_quotas q ON q.user_uuid = u.uuid AND q.exit_id = b.exit_id").
-		Where("COALESCE(q.blocked, true)").
-		Find(&quotaRows).
-		Error
+	quotaRows, e := r.db.Queries.AttachBlockedExits(ctx)
 	if e != nil {
 		return nil, e
 	}
 	blocked := map[string][]string{}
 	reasons := map[string]map[string]string{}
 	for _, row := range quotaRows {
-		blocked[row.UUID] = append(blocked[row.UUID], row.ExitID)
-		if reasons[row.UUID] == nil {
-			reasons[row.UUID] = map[string]string{}
+		userUUID, exitID := fromPGUUID(row.Uuid), fromPGUUID(row.ExitID)
+		blocked[userUUID] = append(blocked[userUUID], exitID)
+		if reasons[userUUID] == nil {
+			reasons[userUUID] = map[string]string{}
 		}
-		reasons[row.UUID][row.ExitID] = row.Reason
+		reasons[userUUID][exitID] = row.Reason
 	}
-	var fallbackRows []struct{ ExitID string }
-	if e = r.db.orm.WithContext(ctx).Table("exit_traffic_budgets").Select("exit_id").Where("is_fallback").Find(&fallbackRows).Error; e != nil {
+	fallbackRows, e := r.db.Queries.AttachFallbackExit(ctx)
+	if e != nil {
 		return nil, e
 	}
 	fallback := ""
 	if len(fallbackRows) > 0 {
-		fallback = fallbackRows[0].ExitID
+		fallback = fromPGUUID(fallbackRows[0])
 	}
 
 	for i := range users {
@@ -87,6 +81,12 @@ func (r *RouteRepo) Attach(ctx context.Context, users []auth.User) ([]auth.User,
 	return users, nil
 }
 func (r *RouteRepo) Publish(ctx context.Context, region, name, exitID string) error {
+	return r.PublishWithGaming(ctx, region, name, exitID, false)
+}
+
+// PublishWithGaming prepares a new cloud route after exit verification.
+// Once bound, the location's Gaming capability follows its own operation state.
+func (r *RouteRepo) PublishWithGaming(ctx context.Context, region, name, exitID string, gaming bool) error {
 	tx, e := r.db.Pool.Begin(ctx)
 	if e != nil {
 		return e
@@ -96,8 +96,9 @@ func (r *RouteRepo) Publish(ctx context.Context, region, name, exitID string) er
 		return e
 	}
 	var location, oldExit *string
-	e = tx.QueryRow(ctx, `SELECT id::text,exit_id::text FROM vpn_locations WHERE provider_region=$1 FOR UPDATE`, region).
-		Scan(&location, &oldExit)
+	var wasPublished bool
+	e = tx.QueryRow(ctx, `SELECT id::text,exit_id::text,published FROM vpn_locations WHERE provider_region=$1 FOR UPDATE`, region).
+		Scan(&location, &oldExit, &wasPublished)
 	if e != nil && !errors.Is(e, pgx.ErrNoRows) {
 		return e
 	}
@@ -105,11 +106,26 @@ func (r *RouteRepo) Publish(ctx context.Context, region, name, exitID string) er
 	if location != nil {
 		id = *location
 	}
-	_, e = tx.Exec(ctx, `INSERT INTO vpn_locations(id,provider_region,name,exit_id,published) VALUES($1,$2,$3,$4,true)
- ON CONFLICT(provider_region) DO UPDATE SET name=EXCLUDED.name,exit_id=EXCLUDED.exit_id,published=true,
- applied=CASE WHEN vpn_locations.exit_id IS NOT DISTINCT FROM EXCLUDED.exit_id AND vpn_locations.published THEN vpn_locations.applied ELSE false END`, id, region, name, exitID)
-	if e != nil {
-		return e
+	sameBinding := wasPublished && oldExit != nil && *oldExit == exitID
+	if sameBinding {
+		if _, e = tx.Exec(ctx, `UPDATE vpn_locations SET name=$2 WHERE id=$1 AND name IS DISTINCT FROM $2`, id, name); e != nil {
+			return e
+		}
+	} else {
+		_, e = tx.Exec(ctx, `INSERT INTO vpn_locations(id,provider_region,name,exit_id,published,gaming_enabled,gaming_generation,gaming_state,gaming_phase)
+ VALUES($1,$2,$3,$4,true,$5,CASE WHEN $5 THEN 1 ELSE 0 END,
+  CASE WHEN $5 THEN 'enabling' ELSE 'disabled' END,CASE WHEN $5 THEN 'provisioning' ELSE 'idle' END)
+ ON CONFLICT(provider_region) DO UPDATE SET name=EXCLUDED.name,exit_id=EXCLUDED.exit_id,published=true,applied=false,
+  gaming_enabled=EXCLUDED.gaming_enabled,gaming_state=EXCLUDED.gaming_state,gaming_phase=EXCLUDED.gaming_phase,gaming_error_code='',
+  gaming_generation=vpn_locations.gaming_generation+CASE WHEN vpn_locations.gaming_generation>0 OR $5 THEN 1 ELSE 0 END,
+  gaming_applied_generation=CASE WHEN $5 THEN vpn_locations.gaming_applied_generation
+   ELSE vpn_locations.gaming_generation+CASE WHEN vpn_locations.gaming_generation>0 THEN 1 ELSE 0 END END`, id, region, name, exitID, gaming)
+		if e != nil {
+			return e
+		}
+		if _, e = tx.Exec(ctx, `DELETE FROM vpn_route_credentials WHERE location_id=$1 AND purpose='gaming'`, id); e != nil {
+			return e
+		}
 	}
 	if oldExit != nil && *oldExit != exitID {
 		if _, e = tx.Exec(ctx, `UPDATE users SET preferred_exit_id=$2 WHERE preferred_exit_id=$1`, *oldExit, exitID); e != nil {
@@ -118,8 +134,12 @@ func (r *RouteRepo) Publish(ctx context.Context, region, name, exitID string) er
 	}
 	_, e = tx.Exec(
 		ctx,
-		`INSERT INTO vpn_route_credentials(uuid,user_uuid,location_id) SELECT gen_random_uuid(),uuid,$1 FROM users WHERE kind='vless' AND NOT EXISTS(SELECT 1 FROM service_access s WHERE s.account_id=users.account_id) ON CONFLICT DO NOTHING`,
-		id,
+		`INSERT INTO vpn_route_credentials(uuid,user_uuid,location_id,purpose)
+ SELECT gen_random_uuid(),u.uuid,$1,p.purpose FROM users u
+ CROSS JOIN (VALUES ('ordinary'),('gaming')) p(purpose)
+ WHERE u.kind='vless' AND (p.purpose='ordinary' OR $2)
+ AND NOT EXISTS(SELECT 1 FROM service_access s WHERE s.account_id=u.account_id) ON CONFLICT DO NOTHING`,
+		id, gaming && !sameBinding,
 	)
 	if e != nil {
 		return e
@@ -137,18 +157,37 @@ func (r *RouteRepo) IsPublished(ctx context.Context, region, exitID string) (boo
 }
 
 func (r *RouteRepo) Unpublish(ctx context.Context, exitID string) error {
-	return r.db.orm.WithContext(ctx).
-		Table("vpn_locations").
-		Where("exit_id = ?", exitID).
-		Updates(map[string]any{"published": false, "exit_id": nil}).
-		Error
+	id, err := toPGUUID(exitID)
+	if err != nil {
+		return err
+	}
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(817365007)`); err != nil {
+		return err
+	}
+	if err = r.db.Queries.WithTx(tx).UnpublishExitRoutes(ctx, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 func (r *RouteRepo) SetPin(ctx context.Context, exitID, pin string) error {
-	return r.db.orm.WithContext(ctx).Table("exit_nodes").Where("id = ?", exitID).Update("pinned_peer_cert_sha256", pin).Error
+	id, err := toPGUUID(exitID)
+	if err != nil {
+		return err
+	}
+	return r.db.Queries.SetExitPin(ctx, sqlc.SetExitPinParams{ID: id, PinnedPeerCertSha256: pin})
 }
 
 func (r *RouteRepo) Applied(ctx context.Context, exitID string) error {
-	return r.db.orm.WithContext(ctx).Table("vpn_locations").Where("exit_id = ?", exitID).Update("applied", true).Error
+	id, err := toPGUUID(exitID)
+	if err != nil {
+		return err
+	}
+	return r.db.Queries.MarkExitRoutesApplied(ctx, id)
 }
 
 func (r *RouteRepo) IsApplied(ctx context.Context, exitID string) (bool, error) {
@@ -160,19 +199,14 @@ func (r *RouteRepo) IsApplied(ctx context.Context, exitID string) (bool, error) 
 }
 
 func (r *RouteRepo) ReplicationState(ctx context.Context, id, state string, free, required int64, detail string) error {
-	row := map[string]any{"node_id": id, "state": state, "free_bytes": free, "required_bytes": required, "detail": detail}
-	updates := map[string]any{"state": state, "detail": detail, "checked_at": gorm.Expr("NOW()")}
-	if free > 0 {
-		updates["free_bytes"] = free
+	nodeID, err := toPGUUID(id)
+	if err != nil {
+		return err
 	}
-	if required > 0 {
-		updates["required_bytes"] = required
-	}
-	return r.db.orm.WithContext(ctx).
-		Table("node_replication").
-		Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "node_id"}}, DoUpdates: clause.Assignments(updates)}).
-		Create(row).
-		Error
+	return r.db.Queries.UpsertNodeReplicationState(
+		ctx,
+		sqlc.UpsertNodeReplicationStateParams{NodeID: nodeID, State: state, FreeBytes: free, RequiredBytes: required, Detail: detail},
+	)
 }
 
 // PrepareManual preserves the local installer path without exposing a manual cloud UI.
@@ -211,9 +245,5 @@ func (r *RouteRepo) PrepareManual(ctx context.Context) error {
 	return tx.Commit(ctx)
 }
 func (r *RouteRepo) AppliedManual(ctx context.Context) error {
-	return r.db.orm.WithContext(ctx).
-		Table("vpn_locations").
-		Where("provider_region IS NULL AND published AND NOT applied").
-		Update("applied", true).
-		Error
+	return r.db.Queries.MarkManualRoutesApplied(ctx)
 }

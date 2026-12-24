@@ -42,7 +42,7 @@ func TestManagedTLSInstalledIdentityBindsPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"tunnel_tls_provision", "mimic_preset", "tunnel_transport", "splithttp_host", "splithttp_path", "splithttp_tls", "exit_cert"} {
+	for _, key := range []string{"tunnel_tls_provision", "splithttp_host", "splithttp_path", "splithttp_tls", "exit_cert"} {
 		t.Run(key, func(t *testing.T) {
 			var changed map[string]json.RawMessage
 			_ = json.Unmarshal(baselineRaw, &changed)

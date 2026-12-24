@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -17,12 +18,13 @@ import (
 // maintenance but keeps new topology changes closed. Only an explicit release
 // by the same operation reopens the gate; there is deliberately no unsafe TTL.
 type lifecycleGate struct {
-	mu        sync.Mutex
-	directory string
-	current   lifecycleState
-	lock      *os.File
-	retired   map[string]bool
-	handoff   *lifecycleHandoff
+	mu              sync.Mutex
+	directory       string
+	current         lifecycleState
+	lock            *os.File
+	retired         map[string]bool
+	handoff         *lifecycleHandoff
+	livePingDrained bool
 }
 type lifecycleState struct {
 	ID    string `json:"id"`
@@ -90,6 +92,7 @@ func (g *lifecycleGate) close() {
 		_ = g.lock.Close()
 		g.lock = nil
 	}
+	g.livePingDrained = false
 }
 func (g *lifecycleGate) blocked() bool {
 	g.mu.Lock()
@@ -216,6 +219,9 @@ func (g *lifecycleGate) retire(id string) Response {
 	if !jobID.MatchString(id) {
 		return Response{Code: "invalid_operation_id"}
 	}
+	if g.current.ID == id && g.current.Phase != "released" && g.livePingReleasePending(id) {
+		return Response{Code: "lifecycle_release_pending"}
+	}
 	if g.retired[id] && (g.current.ID != id || g.current.Phase == "released") {
 		return Response{State: "released"}
 	}
@@ -252,6 +258,145 @@ func (g *lifecycleGate) retire(id string) Response {
 func (g *lifecycleGate) transition(id, phase string) Response {
 	return g.transitionWithLock(id, phase, nil)
 }
+
+// A release intent is written while the exact reservation is still owned.
+// Together with the applying lifecycle journal it is a durable pending state;
+// it proves completed release only once lifecycle.json leaves that reservation.
+// Unlike lifecycle.json, the intent is never overwritten by a later owner.
+func (g *lifecycleGate) livePingReceipt(id string) string {
+	return "lifecycle-live-ping-release-" + id + ".json"
+}
+
+func (g *lifecycleGate) livePingReleasePending(id string) bool {
+	_, err := os.Lstat(filepath.Join(g.directory, g.livePingReceipt(id)))
+	return !os.IsNotExist(err)
+}
+
+// Called only while holding infrastructure.lock (including an existing lease).
+// The successful check is the admission point: a later release intent must
+// drain this OFD before completing. Existing shared OFDs may drain, but must
+// not admit another stage once the intent is visible. Keep ordinary
+// applying/checking recovery semantics intact.
+func localLifecycleAdmission(directory string) error {
+	raw, err := readRetryPrivate(filepath.Join(directory, "lifecycle.json"))
+	if os.IsNotExist(err) {
+		entries, readErr := os.ReadDir(directory)
+		if readErr != nil {
+			return readErr
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "lifecycle-live-ping-release-") {
+				return errors.New("lifecycle_journal_invalid")
+			}
+		}
+		return nil
+	}
+	var state lifecycleState
+	if err != nil || json.Unmarshal(raw, &state) != nil || !jobID.MatchString(state.ID) ||
+		(state.Phase != "applying" && state.Phase != "checking" && state.Phase != "released") {
+		return errors.New("lifecycle_journal_invalid")
+	}
+	if state.Phase != "released" && (&lifecycleGate{directory: directory}).livePingReleasePending(state.ID) {
+		return errors.New("lifecycle_release_pending")
+	}
+	// A released rename may have survived a broker crash before directory fsync.
+	// Make the observed state durable before admitting work under a fresh OFD.
+	return syncDirectory(directory)
+}
+
+func localInfrastructureLock(directory string) (*os.File, error) {
+	lock, err := controllerLock(filepath.Join(directory, "infrastructure.lock"))
+	if err != nil {
+		return nil, err
+	}
+	if err = localLifecycleAdmission(directory); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
+func (g *lifecycleGate) livePingRelease(id string, release bool) Response {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	admission, err := recoveryAdmission(g.directory)
+	if err != nil {
+		return Response{Code: "recovery_fenced"}
+	}
+	defer admission()
+	if !jobID.MatchString(id) {
+		return Response{Code: "invalid_operation_id"}
+	}
+	const notOwned = "lifecycle_not_owned"
+	const persistFailed = "lifecycle_persistence_failed"
+	name := g.livePingReceipt(id)
+	want := lifecycleState{ID: id, Phase: "released"}
+	raw, err := readRetryPrivate(filepath.Join(g.directory, name))
+	switch {
+	case err == nil:
+		var receipt lifecycleState
+		if json.Unmarshal(raw, &receipt) != nil || receipt != want {
+			return Response{Code: persistFailed}
+		}
+		if g.current.ID != id || g.current.Phase == "released" {
+			if syncDirectory(g.directory) != nil {
+				return Response{Code: persistFailed}
+			}
+			return Response{State: "released"}
+		}
+	case os.IsNotExist(err):
+		if g.current.ID != id || g.current.Phase != "applying" || g.retired[id] {
+			if !release && (g.current.ID != id || g.current.Phase == "released") {
+				return Response{State: "unowned"}
+			}
+			return Response{Code: notOwned}
+		}
+		if !release {
+			return Response{State: "owned"}
+		}
+	default:
+		return Response{Code: persistFailed}
+	}
+	if g.current.ID != id || g.current.Phase != "applying" || g.retired[id] {
+		return Response{Code: notOwned}
+	}
+	if !release {
+		return Response{State: "pending"}
+	}
+	// Re-persist even on retry: a prior rename may have failed its directory sync.
+	raw, _ = json.Marshal(want)
+	if _, err = g.savePrivateJSON(name, raw); err != nil {
+		return Response{Code: persistFailed}
+	}
+	// The durable intent fences attachment, observation and alternate lifecycle
+	// transitions before we drop our OFD. Closing only the broker's descriptor
+	// does not unlock duplicates already transferred to external holders. Prove
+	// their quiescence by acquiring a fresh, independent OFD, as in retire.
+	if !g.livePingDrained || g.lock == nil {
+		if g.lock != nil {
+			_ = g.lock.Close()
+			g.lock = nil
+		}
+		g.lock, err = controllerLock(filepath.Join(g.directory, "infrastructure.lock"))
+		if err != nil {
+			// lifecycle.json remains applying; even after restart, only the
+			// exact release retry can reopen admission.
+			return Response{Code: "infrastructure_busy"}
+		}
+		g.livePingDrained = true
+	}
+	if err = g.save(want); err != nil {
+		// Keep admission closed if the rename happened but was not synced.
+		g.current = lifecycleState{ID: id, Phase: "applying"}
+		// The independent OFD is still held. A retry must not drop it while
+		// an unsynced released journal is visible to local admission.
+		return Response{Code: persistFailed}
+	}
+	_ = g.lock.Close()
+	g.lock = nil
+	g.livePingDrained = false
+	return Response{State: "released"}
+}
 func (g *lifecycleGate) transitionWithLock(id, phase string, existing *os.File, resume ...bool) Response {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -262,6 +407,9 @@ func (g *lifecycleGate) transitionWithLock(id, phase string, existing *os.File, 
 	defer admission()
 	if !jobID.MatchString(id) {
 		return Response{Code: "invalid_operation_id"}
+	}
+	if g.livePingReleasePending(id) {
+		return Response{Code: "lifecycle_release_fenced"}
 	}
 	if g.retired[id] {
 		return Response{Code: "lifecycle_retired"}
@@ -343,6 +491,9 @@ func (g *lifecycleGate) attach(id string) Response {
 	if !jobID.MatchString(id) || g.current.ID != id || (g.current.Phase != "applying" && g.current.Phase != "checking") {
 		return Response{Code: "lifecycle_not_owned"}
 	}
+	if g.livePingReleasePending(id) {
+		return Response{Code: "lifecycle_release_pending"}
+	}
 	if g.lock == nil {
 		lock, err := controllerLock(filepath.Join(g.directory, "infrastructure.lock"))
 		if err != nil {
@@ -380,6 +531,9 @@ func (g *lifecycleGate) observe(id string) Response {
 	}
 	if g.lock == nil {
 		return Response{Code: "lifecycle_lock_unavailable"}
+	}
+	if g.livePingReleasePending(id) {
+		return Response{Code: "lifecycle_release_pending"}
 	}
 	duplicate, err := retainInfrastructureLock(g.lock, filepath.Join(g.directory, "infrastructure.lock"))
 	if err != nil {
@@ -552,6 +706,9 @@ func (g *lifecycleGate) supersede(oldID, newID string, existing *os.File) Respon
 	defer admission()
 	if !jobID.MatchString(oldID) || !jobID.MatchString(newID) || oldID == newID {
 		return Response{Code: "invalid_operation_id"}
+	}
+	if g.livePingReleasePending(oldID) || g.livePingReleasePending(newID) {
+		return Response{Code: "lifecycle_release_fenced"}
 	}
 	same := g.handoff != nil && g.handoff.OldID == oldID && g.handoff.NewID == newID
 	if g.current.Phase != "applying" || (g.current.ID != oldID && (!same || g.current.ID != newID)) {

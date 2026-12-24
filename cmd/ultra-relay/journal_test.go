@@ -19,6 +19,10 @@ type drainReceiver struct {
 	batches []runtimestate.TrafficBatch
 }
 
+func (r *drainReceiver) PreflightBatches(context.Context, []runtimestate.TrafficBatch) error {
+	return nil
+}
+
 func (r *drainReceiver) RecordBatch(_ context.Context, b runtimestate.TrafficBatch) error {
 	r.batches = append(r.batches, b)
 	if r.fail {

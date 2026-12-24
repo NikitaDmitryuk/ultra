@@ -25,13 +25,11 @@ func managedTLSRuntimeFixture(t *testing.T) (runtimeHostStore, runtimeHostReques
 	r.Features.MainExitDomain = "tunnel.example.com"
 	r.Features.SplitHTTPHost = r.Features.MainExitDomain
 	r.Features.SplitHTTPPath = "/ultra-xhttp"
-	r.Features.Preset, r.Features.Transport = "standard", "splithttp"
+
 	spec := config.Spec{
 		SchemaVersion:      config.CurrentSpecSchemaVersion,
 		Role:               config.RoleExit,
 		VLESSPort:          9443,
-		MimicPreset:        "standard",
-		TunnelTransport:    config.TunnelTransportSplitHTTP,
 		TunnelTLSProvision: config.TunnelTLSACME,
 		SplithttpHost:      r.Features.MainExitDomain,
 		SplithttpPath:      r.Features.SplitHTTPPath,
@@ -39,7 +37,6 @@ func managedTLSRuntimeFixture(t *testing.T) (runtimeHostStore, runtimeHostReques
 		ExitCertPaths:      config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
 	}
 	spec.SplitHTTPTLS.ServerName = r.Features.MainExitDomain
-	spec.SplitHTTPTLS.SNIMode = "send"
 	raw, _ := json.Marshal(spec)
 	if err := os.WriteFile(s.path(runtimeHostFiles[0]), raw, 0640); err != nil {
 		t.Fatal(err)
@@ -53,7 +50,7 @@ func managedTLSRuntimeFixture(t *testing.T) (runtimeHostStore, runtimeHostReques
 		TunnelIdentityDigest: fmt.Sprintf("%x", sum),
 	}
 	installed, _ := runtimeHostInstalledIdentity(raw)
-	baseline, _ := json.Marshal(runtimeHostAttestation{desired, installed})
+	baseline, _ := json.Marshal(runtimeHostAttestation{DesiredIdentity: desired, RuntimeIdentity: installed})
 	if err := os.WriteFile(s.path(runtimeHostIdentityFile), baseline, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +122,7 @@ func TestManagedTLSNativePrepareApplyRollbackRetryPreservesPair(t *testing.T) {
 }
 
 func TestManagedTLSNativeRejectsDriftBeforeMutation(t *testing.T) {
-	for _, change := range []string{"generation", "domain", "request", "pair", "marker", "mask", "checkpoint", "lock"} {
+	for _, change := range []string{"generation", "domain", "request", "pair", "marker", "mask", "checkpoint", "lock", "pending", "recovery-unit", "candidate-orphan"} {
 		t.Run(change, func(t *testing.T) {
 			s, r := managedTLSRuntimeFixture(t)
 			before, _ := os.ReadFile(s.path(runtimeHostFiles[0]))
@@ -140,6 +137,18 @@ func TestManagedTLSNativeRejectsDriftBeforeMutation(t *testing.T) {
 				_ = os.WriteFile(s.path("etc/ultra-relay/privkey.pem"), []byte("foreign"), 0600)
 			case "marker":
 				_ = os.WriteFile(s.path(managedTunnelState+"/blocked"), []byte("foreign"), 0600)
+			case "pending":
+				if err := os.Mkdir(s.path(managedTunnelState+"/pending"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "candidate-orphan":
+				if err := os.Symlink("/missing", s.path(managedTunnelState+"/.candidate-orphan")); err != nil {
+					t.Fatal(err)
+				}
+			case "recovery-unit":
+				if err := os.Symlink("/missing", s.path("etc/systemd/system/ultra-tunnel-tls-reconcile.timer")); err != nil {
+					t.Fatal(err)
+				}
 			case "mask":
 				_ = os.Remove(s.path("etc/systemd/system/certbot.timer"))
 			case "checkpoint":

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -12,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/xtls/xray-core/infra/conf"
 )
 
 // CurrentSpecSchemaVersion is bumped when JSON fields or semantics change incompatibly.
@@ -25,15 +26,6 @@ const (
 	TunnelTLSACME       TunnelTLSProvision = "acme_letsencrypt"
 	TunnelTLSUserProv   TunnelTLSProvision = "user_provided"
 	TunnelTLSSelfSigned TunnelTLSProvision = "self_signed"
-)
-
-// TunnelTransport selects the transport protocol for the bridge→exit internal tunnel.
-// Empty/omitted defaults to splithttp (backward compatible).
-type TunnelTransport string
-
-const (
-	TunnelTransportSplitHTTP TunnelTransport = "splithttp"
-	TunnelTransportGRPC      TunnelTransport = "grpc"
 )
 
 // Role selects bridge (outer) or exit (upstream-facing) node profile.
@@ -50,64 +42,15 @@ const (
 	RoutingModeRUDirect  = "ru_direct"
 )
 
-const (
-	AntiCensorProfileFast     = "fast"
-	AntiCensorProfileBalanced = "balanced"
-	AntiCensorProfileStealth  = "stealth"
-)
-
-// FragmentSpec controls the opt-in freedom fragment outbound for bridge→exit.
-// Splitting the TLS ClientHello across multiple TCP packets obfuscates the SNI field.
-type FragmentSpec struct {
-	// Packets selects which packets to fragment. "tlshello" targets only the TLS ClientHello.
-	// Defaults to "tlshello".
-	Packets string `json:"packets,omitempty"`
-	// Length is the byte-range of each fragment, e.g. "100-200". Defaults to "100-200".
-	Length string `json:"length,omitempty"`
-	// Interval is the delay range between fragments in milliseconds, e.g. "10-20". Defaults to "10-20".
-	Interval string `json:"interval,omitempty"`
-}
-
-// AntiCensorSpec groups optional connection tuning settings. All fields have safe defaults;
-// the block may be omitted entirely and sensible values apply automatically.
+// AntiCensorSpec contains non-transport anti-censorship policy settings.
 type AntiCensorSpec struct {
-	// Profile selects a coarse anti-censorship tuning profile. Empty defaults to "balanced".
-	// The legacy public TCP REALITY client profile remains unchanged by this setting.
-	Profile string `json:"profile,omitempty"`
-
-	// PublicXHTTPPort enables an additional public VLESS+REALITY+XHTTP inbound on the bridge
-	// for the fallback_xhttp_reality client profile. 0 disables this optional profile.
-	PublicXHTTPPort int `json:"public_xhttp_port,omitempty"`
-
-	// Fragment enables TLS ClientHello fragmentation on the bridge→exit outbound.
-	// Nil disables fragmentation; an explicit packets value enables it.
-	// Set to &FragmentSpec{Packets:""} (empty packets) to disable fragmentation.
-	Fragment *FragmentSpec `json:"fragment,omitempty"`
-
-	// RealityFingerprints supplies the first fingerprint if reality.fingerprint is absent.
-	// The default client fingerprint is chrome; server reload does not rotate ClientHello.
-	RealityFingerprints []string `json:"reality_fingerprints,omitempty"`
-
-	// SplitHTTPMaxChunkKB limits each splithttp POST body in kilobytes (e.g. 64).
-	// 0 = Xray default (≈1 MB). Smaller values disguise traffic patterns better.
-	SplitHTTPMaxChunkKB int `json:"splithttp_max_chunk_kb,omitempty"`
-
-	// SplitHTTPPadding adds random padding to each splithttp chunk.
-	// Positive min-max range. Empty and legacy zero ranges use the core default 100-1000.
-	SplitHTTPPadding string `json:"splithttp_padding,omitempty"`
-
 	// ExitFallbackHost is the host:port the exit node forwards unrecognized TCP connections to
-	// (active-probe defence). Defaults to the bridge REALITY dest (e.g. "www.yandex.ru:443").
+	// (active-probe defence). Defaults to a neutral HTTPS endpoint.
 	ExitFallbackHost string `json:"exit_fallback_host,omitempty"`
 
 	// DisableDOH disables the built-in DNS over HTTPS resolver in Xray (default: DoH is enabled).
 	// When false (default), Xray uses DoH servers to hide DNS queries from the local ISP.
 	DisableDOH bool `json:"disable_doh,omitempty"`
-
-	// GRPCInitialWindowSize is the HTTP/2 per-stream flow-control window size in bytes for the
-	// gRPC bridge→exit tunnel (default 4 MiB). Increase if upload latency under load is high;
-	// decrease only to reduce memory usage per connection.
-	GRPCInitialWindowSize int `json:"grpc_initial_window_size,omitempty"`
 
 	// WARPProxy routes all exit outbound traffic through a local Cloudflare WARP SOCKS5 proxy
 	// on WARPProxyPort (default 40000). This changes the exit IP seen by destination servers
@@ -142,6 +85,8 @@ type StatsSpec struct {
 
 // Spec is relay deployment configuration (JSON file: -spec flag).
 type Spec struct {
+	// GamingEnabled adds the private bridge-to-exit Hysteria2 transport on a managed gaming exit.
+	GamingEnabled bool `json:"gaming_enabled,omitempty"`
 	// ExitPing enables the synthetic HTTP probe through the user's effective exit.
 	ExitPing bool `json:"exit_ping,omitempty"`
 	// HappProviderID is a stable public provider identifier for Happ metadata.
@@ -153,7 +98,6 @@ type Spec struct {
 	ProbeURLs                  []string             `json:"probe_urls,omitempty"`
 	PublicXHTTPTLS             *PublicXHTTPTLSSpec  `json:"public_xhttp_tls,omitempty"`
 	PrimaryXHTTP               *PrimaryXHTTPIngress `json:"primary_xhttp,omitempty"`
-	LegacyPublicEnabled        *bool                `json:"legacy_public_enabled,omitempty"`
 	ExperimentalProfileFile    string               `json:"experimental_profile_file,omitempty"`
 	GatewayVLESSPort           int                  `json:"gateway_vless_port,omitempty"`
 	PublicEntries              []PublicEntry        `json:"public_entries,omitempty"`
@@ -161,11 +105,12 @@ type Spec struct {
 	HappDefaultJSON            bool                 `json:"happ_default_json,omitempty"`
 	SubscriptionPreviewBridges []SubscriptionBridge `json:"subscription_preview_bridges,omitempty"`
 
-	Role        Role   `json:"role"`
-	MimicPreset string `json:"mimic_preset"`
+	Role Role `json:"role"`
 
 	// TunnelTLSProvision documents exit TLS provisioning for operators (optional).
 	TunnelTLSProvision TunnelTLSProvision `json:"tunnel_tls_provision,omitempty"`
+	// tunnelXMux is an internal test seam; production always uses the fixed policy.
+	tunnelXMux *conf.XmuxConfig
 
 	ListenAddress string `json:"listen_address"`
 	VLESSPort     int    `json:"vless_port"`
@@ -178,28 +123,17 @@ type Spec struct {
 	// DevMode uses cleartext TCP for the public inbound (local testing only).
 	DevMode bool `json:"dev_mode"`
 
-	// VLESSFlow sets flow on the public REALITY inbound and client exports (default xtls-rprx-vision).
-	// Use "none" to disable flow (legacy clients; Xray 26 deprecation warnings remain).
-	VLESSFlow string `json:"vless_flow,omitempty"`
-
-	Reality RealitySpec `json:"reality"`
-
 	Exit ExitTunnelSpec `json:"exit"`
 
 	// TLS for splithttp between bridge and exit (server cert on exit).
 	SplitHTTPTLS SplitHTTPTLSSpec `json:"splithttp_tls"`
 
 	// SplithttpPath must be identical on bridge and exit (set explicitly in production).
-	// If empty, a path is taken from the mimic preset once per config build (fine for single-process tests only).
+	// If empty, config rendering uses the stable /xhttp fallback.
 	SplithttpPath string `json:"splithttp_path"`
 
-	// SplithttpHost is the HTTP Host header for splithttp (bridge→exit). When set, it overrides mimic.Strategy.Host()
-	// so bridge and exit agree even if each process would otherwise instantiate the strategy differently.
+	// SplithttpHost is the explicit HTTP Host header for splithttp (bridge→exit).
 	SplithttpHost string `json:"splithttp_host,omitempty"`
-
-	// TunnelTransport selects bridge→exit tunnel transport: "splithttp" (default) or "grpc".
-	// Must be identical on bridge and exit. Empty defaults to splithttp.
-	TunnelTransport TunnelTransport `json:"tunnel_transport,omitempty"`
 
 	// ExitCertPaths are required on the exit node when using TLS on splithttp inbound.
 	ExitCertPaths CertPaths `json:"exit_cert"`
@@ -249,9 +183,6 @@ type Spec struct {
 	// DomainDirect are Xray domain matchers forced to direct, evaluated before other rules (blocklist and ru_direct).
 	DomainDirect []string `json:"domain_direct,omitempty"`
 
-	// XrayWire overrides tags and literals in generated Xray JSON (optional; see resolveXrayWire defaults).
-	XrayWire *XrayWireSpec `json:"xray_wire,omitempty"`
-
 	// BotTelegramProxy is a local SOCKS5 inbound for ultra-bot Telegram API traffic (routed to active exit).
 	BotTelegramProxy *BotTelegramProxySpec `json:"bot_telegram_proxy,omitempty"`
 
@@ -266,14 +197,98 @@ type Spec struct {
 	AntiCensor *AntiCensorSpec `json:"anti_censor,omitempty"`
 }
 
-type RealitySpec struct {
-	Dest        string   `json:"dest"`
-	ServerNames []string `json:"server_names"`
-	PrivateKey  string   `json:"private_key"`
-	ShortIDs    []string `json:"short_ids"`
-	PublicKey   string   `json:"public_key"`  // public key material for client export
-	Fingerprint string   `json:"fingerprint"` // e.g. chrome
-	SpiderX     string   `json:"spider_x"`    // optional path obfuscation, default "/"
+// UnmarshalJSON rejects explicitly retired protocol fields while preserving
+// forward-compatible extension fields owned by other components.
+func (s *Spec) UnmarshalJSON(data []byte) error {
+	type specAlias Spec
+	if err := rejectRetiredSpecFields(data); err != nil {
+		return err
+	}
+	var decoded specAlias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return fmt.Errorf("config: decode spec: %w", err)
+	}
+	*s = Spec(decoded)
+	return nil
+}
+
+func rejectRetiredSpecFields(data []byte) error {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil {
+		return fmt.Errorf("config: decode spec: %w", err)
+	}
+	for _, key := range []string{"reality", "mimic_preset", "legacy_public_enabled", "vless_flow", "xray_wire", "tunnel_transport", "tunnel_xmux"} {
+		if _, present := rawJSONField(root, key); present {
+			return fmt.Errorf("config: unsupported retired spec field %q", key)
+		}
+	}
+	for _, objectName := range []string{"primary_xhttp", "public_xhttp_tls", "splithttp_tls"} {
+		raw, present := rawJSONField(root, objectName)
+		if !present {
+			continue
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &object); err != nil {
+			return fmt.Errorf("config: decode %s: %w", objectName, err)
+		}
+		for _, key := range []string{"mode", "alpn", "fingerprint", "xmux", "download", "sni_mode", "omit_sni"} {
+			if _, present := rawJSONField(object, key); present {
+				return fmt.Errorf("config: %s.%s is fixed by the application and cannot be configured", objectName, key)
+			}
+		}
+	}
+	if raw, present := rawJSONField(root, "anti_censor"); present {
+		var anti map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &anti); err != nil {
+			return fmt.Errorf("config: decode anti_censor: %w", err)
+		}
+		for _, key := range []string{"public_xhttp_port", "reality_fingerprints", "grpc_initial_window_size", "profile", "fragment", "splithttp_padding", "splithttp_max_chunk_kb"} {
+			if _, exists := rawJSONField(anti, key); exists {
+				return fmt.Errorf("config: unsupported retired anti_censor field %q", key)
+			}
+		}
+	}
+	var entries []map[string]json.RawMessage
+	if raw, present := rawJSONField(root, "public_entries"); present {
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return fmt.Errorf("config: decode public_entries: %w", err)
+		}
+		for _, entry := range entries {
+			if _, exists := rawJSONField(entry, "xhttp_reality_port"); exists {
+				return errors.New("config: unsupported retired public entry field \"xhttp_reality_port\"")
+			}
+		}
+	}
+	for _, key := range []string{"subscription_bridges", "subscription_preview_bridges"} {
+		var bridges []map[string]json.RawMessage
+		if raw, present := rawJSONField(root, key); present {
+			if err := json.Unmarshal(raw, &bridges); err != nil {
+				return fmt.Errorf("config: decode %s: %w", key, err)
+			}
+		}
+		for _, bridge := range bridges {
+			for _, retired := range []string{"public_key", "short_id"} {
+				if _, present := rawJSONField(bridge, retired); present {
+					return fmt.Errorf("config: unsupported retired subscription field %q", retired)
+				}
+			}
+			for _, fixed := range []string{"transport", "security", "fingerprint"} {
+				if _, present := rawJSONField(bridge, fixed); present {
+					return fmt.Errorf("config: subscription bridge %s is fixed by the application and cannot be configured", fixed)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func rawJSONField(object map[string]json.RawMessage, field string) (json.RawMessage, bool) {
+	for key, value := range object {
+		if strings.EqualFold(key, field) {
+			return value, true
+		}
+	}
+	return nil, false
 }
 
 type ExitTunnelSpec struct {
@@ -285,13 +300,8 @@ type ExitTunnelSpec struct {
 }
 
 type SplitHTTPTLSSpec struct {
-	// OmitSNI is permitted only for IP-addressed tunnels with pinned leaf certificates.
-	// Legacy explicit omission; SNIMode selects auto (default), omit or send.
-	OmitSNI     bool     `json:"omit_sni,omitempty"`
-	SNIMode     string   `json:"sni_mode,omitempty"`
-	ServerName  string   `json:"server_name"`
-	Alpn        []string `json:"alpn"`
-	Fingerprint string   `json:"fingerprint"`
+	OmitSNI    bool   `json:"-"` // Derived from pinned IP/self-signed endpoint identity.
+	ServerName string `json:"server_name"`
 }
 
 type CertPaths struct {
@@ -332,9 +342,6 @@ func (s *Spec) requireGeoAssetFilesIfNeeded() error {
 	}
 	return nil
 }
-
-// UsesGRPC reports whether the bridge→exit tunnel is configured to use gRPC transport.
-func (s *Spec) UsesGRPC() bool { return s.TunnelTransport == TunnelTransportGRPC }
 
 // SplitRoutingEnabled returns the effective split-routing flag for the bridge.
 // Omitted split_routing in JSON means true.
@@ -377,19 +384,25 @@ func (s *Spec) Validate() error {
 	if s.Role != RoleBridge && s.Role != RoleExit {
 		return errors.New("config: role must be bridge or exit")
 	}
+	if s.GamingEnabled && s.Role != RoleExit {
+		return errors.New("config: gaming_enabled is only valid on exit role")
+	}
 	if s.TunnelTLSProvision != "" {
 		allowed := []TunnelTLSProvision{TunnelTLSACME, TunnelTLSUserProv, TunnelTLSSelfSigned}
 		if !slices.Contains(allowed, s.TunnelTLSProvision) {
 			return errors.New("config: invalid tunnel_tls_provision")
 		}
 	}
-	if s.TunnelTLSProvision == TunnelTLSACME && s.MimicPreset == "standard" {
-		if s.SplithttpHost == "" || s.SplitHTTPTLS.ServerName != s.SplithttpHost || s.SplitHTTPTLS.OmitSNI ||
-			s.SplitHTTPTLS.SNIMode == "omit" {
+	if s.TunnelTLSProvision == TunnelTLSACME {
+		if s.SplithttpHost == "" || s.SplitHTTPTLS.ServerName != s.SplithttpHost {
 			return errors.New("config: managed tunnel TLS requires aligned HTTP host and TLS server name")
 		}
 	}
-	if s.VLESSPort <= 0 || s.VLESSPort > 65535 {
+	maxVLESSPort := 65533
+	if s.Role == RoleExit && !s.DevMode {
+		maxVLESSPort = 65532
+	}
+	if s.VLESSPort <= 0 || s.VLESSPort > maxVLESSPort {
 		return errors.New("config: invalid vless_port")
 	}
 	if s.ListenAddress == "" {
@@ -403,13 +416,8 @@ func (s *Spec) Validate() error {
 		if s.PublicHost == "" {
 			return errors.New("config: bridge requires public_host for client export")
 		}
-		if !s.DevMode && s.LegacyPublicIsEnabled() {
-			if s.Reality.PrivateKey == "" || s.Reality.PublicKey == "" {
-				return errors.New("config: bridge requires reality.private_key and reality.public_key unless dev_mode")
-			}
-			if len(s.Reality.ServerNames) == 0 || s.Reality.Dest == "" {
-				return errors.New("config: bridge requires reality.dest and reality.server_names unless dev_mode")
-			}
+		if !s.DevMode && !s.PrimaryXHTTPIsPublished() && s.PublicXHTTPTLS == nil {
+			return errors.New("config: bridge requires a published XHTTP/TLS ingress")
 		}
 		if s.Exit.Address == "" || s.Exit.Port <= 0 || s.Exit.TunnelUUID == "" {
 			return errors.New("config: bridge requires exit.address, exit.port, exit.tunnel_uuid")
@@ -442,32 +450,6 @@ func (s *Spec) Validate() error {
 			}
 
 		}
-		if s.AntiCensor != nil {
-			profile := strings.TrimSpace(s.AntiCensor.Profile)
-			if profile != "" && profile != AntiCensorProfileFast && profile != AntiCensorProfileBalanced &&
-				profile != AntiCensorProfileStealth {
-				return errors.New("config: anti_censor.profile must be fast, balanced, or stealth")
-			}
-			if p := s.AntiCensor.PublicXHTTPPort; p < 0 || p > 65535 {
-				return errors.New("config: anti_censor.public_xhttp_port must be 0..65535")
-			} else if p > 0 {
-				if p == s.VLESSPort {
-					return errors.New("config: anti_censor.public_xhttp_port must differ from vless_port")
-				}
-				if _, adminPort, err := net.SplitHostPort(s.AdminListen); err == nil && adminPort != "" {
-					if adminPort == fmt.Sprint(p) {
-						return errors.New("config: anti_censor.public_xhttp_port must differ from admin_listen port")
-					}
-				}
-				if p == HealthProbePort {
-					return errors.New("config: anti_censor.public_xhttp_port conflicts with health probe port")
-				}
-
-				if s.BotTelegramProxy != nil && s.BotTelegramProxy.Enabled && p == botTelegramProxyPort(s.BotTelegramProxy) {
-					return errors.New("config: anti_censor.public_xhttp_port must differ from bot_telegram_proxy.port")
-				}
-			}
-		}
 	case RoleExit:
 
 		if s.BotTelegramProxy != nil && s.BotTelegramProxy.Enabled {
@@ -491,17 +473,6 @@ func (s *Spec) HealthTargets() []string {
 	return []string{"https://speed.cloudflare.com/__down?bytes=65536", "https://httpbingo.org/bytes/65536"}
 }
 
-func effectivePadding(s *Spec) string {
-	if s.AntiCensor == nil {
-		return "100-1000"
-	}
-	p := s.AntiCensor.SplitHTTPPadding
-	switch p {
-	case "", "0", "0-100", "0-64", "0-128":
-		return "100-1000"
-	}
-	return p
-}
 func (s *Spec) validateTransportExtensions() error {
 	if err := s.validatePrimaryIngress(); err != nil {
 		return err
@@ -527,44 +498,15 @@ func (s *Spec) validateTransportExtensions() error {
 			return errors.New("invalid or duplicate public entry")
 		}
 		ids[entry.ID] = true
-		if entry.XHTTPRealityPort < 0 || entry.XHTTPRealityPort > 65535 || entry.XHTTPTLSPort < 0 || entry.XHTTPTLSPort > 65535 {
+		if entry.XHTTPTLSPort < 0 || entry.XHTTPTLSPort > 65535 {
 			return errors.New("invalid entry port")
-		}
-		if entry.XHTTPRealityPort > 0 && (s.AntiCensor == nil || s.AntiCensor.PublicXHTTPPort == 0) {
-			return errors.New("entry requires existing XHTTP REALITY listener")
 		}
 		if entry.XHTTPTLSPort > 0 && s.PublicXHTTPTLS == nil && !s.PrimaryXHTTPIsPublished() {
 			return errors.New("entry requires existing XHTTP TLS listener")
 		}
 	}
-	p := effectivePadding(s)
-	parts := strings.Split(p, "-")
-	if len(parts) > 2 {
-		return errors.New("invalid splithttp_padding")
-	}
-	lo, e := strconv.Atoi(parts[0])
-	hi := lo
-	if len(parts) == 2 {
-		var err error
-		hi, err = strconv.Atoi(parts[1])
-		if err != nil {
-			return errors.New("invalid splithttp_padding")
-		}
-	}
-	if e != nil || lo <= 0 || hi < lo || hi > 65536 {
-		return errors.New("splithttp_padding must be a positive range up to 65536 bytes")
-	}
-	if lo > 100 || hi < 1000 {
-		return errors.New("splithttp_padding must include 100-1000 for compatibility with issued Xray profiles")
-	}
-	if s.AntiCensor != nil && s.AntiCensor.SplitHTTPPadding != "" && s.AntiCensor.SplitHTTPPadding != p {
-		slog.Warn("legacy padding normalized to Xray default; issued profiles remain compatible")
-	}
 	if t := s.PublicXHTTPTLS; t != nil {
-		if err := t.validateFingerprint(); err != nil {
-			return err
-		}
-		if t.Port <= 0 || t.Port > 65535 || t.Port == s.VLESSPort || (s.AntiCensor != nil && t.Port == s.AntiCensor.PublicXHTTPPort) {
+		if t.Port <= 0 || t.Port > 65535 || t.Port == s.VLESSPort {
 			return errors.New("public_xhttp_tls requires a distinct port")
 		}
 		if _, p, err := net.SplitHostPort(s.AdminListen); err == nil && p == strconv.Itoa(t.Port) {
@@ -578,16 +520,8 @@ func (s *Spec) validateTransportExtensions() error {
 			t.KeyFile == "" {
 			return errors.New("public_xhttp_tls requires server_name, certificate_file and key_file")
 		}
-		if t.Mode != "" && t.Mode != "stream-up" && t.Mode != "packet-up" {
-			return errors.New("public_xhttp_tls mode must be stream-up or packet-up")
-		}
 		if t.Path == "" || !strings.HasPrefix(t.Path, "/") {
 			return errors.New("public_xhttp_tls requires absolute HTTP path")
-		}
-		if d := t.Download; d != nil {
-			if d.Address == "" || d.ServerName == "" || d.Port <= 0 || d.Port > 65535 {
-				return errors.New("invalid XHTTP download endpoint")
-			}
 		}
 	}
 	return nil

@@ -14,8 +14,9 @@ import (
 )
 
 type replacementExecutionScope struct {
-	primary replacementPrimary
-	files   map[string]string
+	primary      replacementPrimary
+	files        map[string]string
+	releaseFiles map[string]string
 }
 
 func (scope *replacementExecutionScope) verifyPrimary(primary replacementPrimary) error {
@@ -30,6 +31,12 @@ func (scope *replacementExecutionScope) verifyPrimary(primary replacementPrimary
 func (scope *replacementExecutionScope) unchanged() error {
 	for path, hash := range scope.files {
 		raw, err := readRebuildInput(path, true)
+		if err != nil || digestSHA256(raw) != hash {
+			return errors.New("replacement_failed_execution_scope_changed")
+		}
+	}
+	for path, hash := range scope.releaseFiles {
+		raw, err := readRebuildInput(path, false)
 		if err != nil || digestSHA256(raw) != hash {
 			return errors.New("replacement_failed_execution_scope_changed")
 		}
@@ -73,7 +80,7 @@ func validateReplacementExecutionScope(
 	if err != nil {
 		return nil, err
 	}
-	scope := &replacementExecutionScope{files: map[string]string{}}
+	scope := &replacementExecutionScope{files: map[string]string{}, releaseFiles: map[string]string{}}
 	read := func(path string, target any) error {
 		raw, err := readRebuildInput(path, true)
 		if err != nil || retainedReconcileUniqueJSON(raw) != nil || json.Unmarshal(raw, target) != nil {
@@ -112,6 +119,7 @@ func validateReplacementExecutionScope(
 	authorized := map[string]map[string]bool{}
 	primaryKeys := map[string]bool{}
 	pinnedArgs := map[string]bool{}
+	directArgs := map[string]map[string]bool{}
 	for _, plan := range plans {
 		if plan.Database.PrimaryHost != current.Database.PrimaryHost || plan.Database.Name != current.Database.Name ||
 			plan.Automation == nil {
@@ -133,6 +141,47 @@ func validateReplacementExecutionScope(
 		}
 		primaryKeys[key] = true
 		pinnedArgs["-F /dev/null -o ControlMaster=no -o ControlPath=none -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="+shellQuote(plan.Automation.KnownHostsFile)] = true
+		pinnedArgs["-F /dev/null -o ControlMaster=no -o ControlPath=none -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="+shellQuote(plan.Automation.KnownHostsFile)] = true
+		if plan.SSH.ManualUpdateDirectInterface != "" || plan.SSH.ManualUpdateDirectSource != "" {
+			manifest, err := verifyAutomationRelease(plan.Automation.ReleaseDir, plan.Automation.Version)
+			if err != nil {
+				return nil, errors.New("replacement_failed_execution_direct_release_invalid")
+			}
+			// Validate a copy: historical transport admission must not change the
+			// currently selected plan or import an unauthenticated helper path.
+			directPlan := *plan
+			if err = admitProductionDirectSSH(&directPlan, manifest); err != nil {
+				return nil, errors.New("replacement_failed_execution_direct_transport_invalid")
+			}
+			manifestPath := filepath.Join(plan.Automation.ReleaseDir, "release-manifest.json")
+			manifestRaw, err := readRebuildInput(manifestPath, false)
+			var recordedManifest automationRelease
+			if err != nil || retainedReconcileUniqueJSON(manifestRaw) != nil || json.Unmarshal(manifestRaw, &recordedManifest) != nil ||
+				!reflect.DeepEqual(manifest, &recordedManifest) {
+				return nil, errors.New("replacement_failed_execution_direct_release_changed")
+			}
+			scope.releaseFiles[manifestPath] = digestSHA256(manifestRaw)
+			helper := directPlan.SSH.ManualUpdateDirectHelper
+			helperRaw, err := readRebuildInput(helper, false)
+			asset, assetErr := upgradeAsset(manifest, "ssh-direct-socket.py")
+			if err != nil || assetErr != nil || digestSHA256(helperRaw) != asset.SHA {
+				return nil, errors.New("replacement_failed_execution_direct_helper_changed")
+			}
+			scope.releaseFiles[helper] = asset.SHA
+			commonArgs := "-F /dev/null -o ControlMaster=no -o ControlPath=none -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + shellQuote(
+				plan.Automation.KnownHostsFile,
+			)
+			addresses := []string{plan.Bridge.SSHHost, plan.Database.PrimaryHost}
+			for _, exit := range plan.Exits {
+				addresses = append(addresses, exit.SSHHost)
+			}
+			for _, address := range addresses {
+				if directArgs[address] == nil {
+					directArgs[address] = map[string]bool{}
+				}
+				directArgs[address][bootstrapDirectSSHArgs(&directPlan, address, commonArgs)] = true
+			}
+		}
 	}
 	oldTargets := map[string]map[string]bool{}
 	for _, target := range originalTargets {
@@ -174,7 +223,8 @@ func validateReplacementExecutionScope(
 			if !ok {
 				args = common["ansible_ssh_common_args"]
 			}
-			if address == "" || seen[address] || user != "root" || !pinnedArgs[stringValue(args)] {
+			if address == "" || seen[address] || user != "root" ||
+				(!pinnedArgs[stringValue(args)] && !directArgs[address][stringValue(args)]) {
 				return nil, errors.New("replacement_failed_execution_host_scope_invalid")
 			}
 			if value, ok := host["ansible_connection"]; ok && value != "ssh" {

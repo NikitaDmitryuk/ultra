@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/installplan"
@@ -44,7 +45,8 @@ func TestPrepareAdoptionInstalledBaseline(t *testing.T) {
 				t.Fatalf("error=%v wantErr=%v", err, tc.wantErr)
 			}
 			if !tc.wantErr &&
-				(vars["ultra_previous_relay_unit_sha256"] != legacyRelayUnitSHA || vars["ultra_adoption_installed_manifest"] == nil) {
+				(vars["ultra_previous_relay_unit_sha256"] != legacyRelayUnitSHA || vars["ultra_adoption_installed_manifest"] == nil ||
+					!reflect.DeepEqual(vars["ultra_compatible_relay_unit_sha256s"], []string{previousManagedRelayUnitSHA})) {
 				t.Fatal("trusted installed baseline missing")
 			}
 		})

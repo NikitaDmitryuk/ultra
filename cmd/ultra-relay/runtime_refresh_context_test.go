@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -13,6 +15,40 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/stats"
 	xraystats "github.com/xtls/xray-core/features/stats"
 )
+
+func TestCommitCandidateCanceledWaitingForApply(t *testing.T) {
+	r, _, _ := runtimeFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	r.applyMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- r.commitCandidateContext(ctx, runtimeSnapshotV1{}, time.Now(), nil) }()
+	cancel()
+	r.applyMu.Unlock()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want cancellation", err)
+	}
+}
+
+func TestRuntimeHTTPStopWaitsForHandler(t *testing.T) {
+	h := &runtimeHTTP{}
+	entered, release, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	h.install(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { close(entered); <-release }))
+	go h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
+	<-entered
+	go func() { h.stop(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("stop returned during handler")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d", w.Code)
+	}
+}
 
 type refreshContextMeter struct{}
 
@@ -78,7 +114,7 @@ func TestRuntimeRefreshAcknowledgementContext(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			r.collector = stats.NewDurable(refreshContextMeter{}, db.NewTrafficRepo(database), users, r.state, r.log)
+			r.collector = stats.NewDurable(refreshContextMeter{}, db.NewTrafficRepo(database), r.state, r.log)
 			r.dbPhaseTimeout = 300 * time.Millisecond
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()

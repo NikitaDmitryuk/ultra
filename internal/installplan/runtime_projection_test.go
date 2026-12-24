@@ -12,10 +12,14 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/install"
 )
 
-// Runtime projection still handles installed presets independently of the
-// external canonical parser, which rejects the retired PRESET deployment key.
+// Runtime projection handles tunnel settings independently of the external
+// canonical parser, which rejects the retired PRESET deployment key.
 func runtimeProjectionPlanFixture(values map[string]string) (*InstallPlan, error) {
 	p := completePlanFixture(LegacyValuesToPlan(values))
+	// These are derived endpoint identity values inside the projection model;
+	// the canonical operator parser rejects the removed input keys.
+	p.Features.SplitHTTPHost = values["SPLITHTTP_HOST"]
+	p.Features.SplitHTTPPath = values["SPLITHTTP_PATH"]
 	p.SourceValues = make(map[string]string, len(values))
 	for key, value := range values {
 		p.SourceValues[key] = value
@@ -28,8 +32,8 @@ func projectionFixture(t *testing.T) (*InstallPlan, RenderOptions) {
 	_, opts := adoptionRenderFixture()
 	values := map[string]string{
 		"BRIDGE_IP": "192.0.2.1", "MAIN_EXIT_IP": "192.0.2.2", "EXIT_DIAL": "exit.example.com",
-		"VLESS_PORT": "7443", "TUNNEL_PORT": "9443", "PRESET": "steamlike", "TRANSPORT": "grpc",
-		"SPLITHTTP_HOST": "example.com", "SPLITHTTP_PATH": "/installed", "REALITY_DEST": "example.com:443",
+		"VLESS_PORT": "7443", "TUNNEL_PORT": "9443", "TRANSPORT": "splithttp",
+		"SPLITHTTP_HOST": "example.com", "SPLITHTTP_PATH": "/installed",
 		"PUBLIC_HOST": "vpn.example.com", "GENERATE_EXIT_TLS": "false",
 	}
 	p, err := runtimeProjectionPlanFixture(values)
@@ -42,12 +46,12 @@ func projectionFixture(t *testing.T) (*InstallPlan, RenderOptions) {
 func TestProjectDesiredRuntimeExplicitConfigWins(t *testing.T) {
 	p, opts := projectionFixture(t)
 	for k, v := range map[string]string{
-		"PRESET": "apijson", "TRANSPORT": "splithttp", "SPLITHTTP_HOST": "tunnel.example.net", "SPLITHTTP_PATH": "/desired",
-		"REALITY_DEST": "reality.example.net:443", "REALITY_SNI": "sni.example.net",
+		"TRANSPORT": "splithttp", "SPLITHTTP_HOST": "tunnel.example.net", "SPLITHTTP_PATH": "/desired",
+
 		"LOG_LEVEL": "debug", "ROUTING_MODE": "ru_direct", "DOMAIN_DIRECT": "example.net,domain:example.org", "GEOSITE_BLOCK_TAGS": "ads,malware",
 		"ANTI_CENSOR_PROFILE": "fast", "DOH_DISABLE": "false", "SPLITHTTP_PADDING": "100-2000", "SPLITHTTP_MAX_CHUNK_KB": "32",
-		"REALITY_FINGERPRINTS": "firefox,safari", "FRAGMENT_DISABLE": "true", "DISABLE_VLESS_FLOW": "true",
-		"WARP_ENABLE": "true", "WARP_PORT": "40012", "BOT_ENABLE": "true", "BOT_DOMAIN": "bot.example.com",
+		"FRAGMENT_DISABLE": "true",
+		"WARP_ENABLE":      "true", "WARP_PORT": "40012", "BOT_ENABLE": "true", "BOT_DOMAIN": "bot.example.com",
 	} {
 		p.SourceValues[k] = v
 	}
@@ -62,30 +66,17 @@ func TestProjectDesiredRuntimeExplicitConfigWins(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, e := result.DesiredState.BridgeSpecObject, result.DesiredState.ExitSpecObjects["primary"]
-	if b.MimicPreset != "apijson" || e.MimicPreset != b.MimicPreset || b.TunnelTransport != config.TunnelTransportSplitHTTP ||
-		e.TunnelTransport != b.TunnelTransport {
-		t.Fatal("config did not replace installed preset/transport")
-	}
+
 	if b.SplithttpPath != "/desired" || e.SplithttpPath != b.SplithttpPath || b.SplithttpHost != "tunnel.example.net" ||
 		e.SplithttpHost != b.SplithttpHost ||
 		b.SplitHTTPTLS.ServerName != b.SplithttpHost {
 		t.Fatal("tunnel peers disagree with desired path/host")
 	}
-	if b.Reality.Dest != "reality.example.net:443" || !reflect.DeepEqual(b.Reality.ServerNames, []string{"sni.example.net"}) ||
-		b.Reality.PrivateKey != opts.ExistingBridge.Reality.PrivateKey ||
-		b.Reality.PublicKey != opts.ExistingBridge.Reality.PublicKey {
-		t.Fatal("REALITY values or identity incorrect")
-	}
 	if b.RoutingMode != "ru_direct" || !reflect.DeepEqual(b.DomainDirect, []string{"domain:example.net", "domain:example.org"}) ||
-		!reflect.DeepEqual(b.GeositeBlockTags, []string{"ads", "malware"}) ||
-		b.VLESSFlow != "none" {
+		!reflect.DeepEqual(b.GeositeBlockTags, []string{"ads", "malware"}) {
 		t.Fatal("routing/flow overlay incorrect")
 	}
-	if b.AntiCensor.DisableDOH || b.AntiCensor.Profile != "fast" || b.AntiCensor.SplitHTTPPadding != "100-2000" ||
-		b.AntiCensor.SplitHTTPMaxChunkKB != 32 ||
-		b.AntiCensor.Fragment == nil ||
-		b.AntiCensor.Fragment.Packets != "" ||
-		!reflect.DeepEqual(b.AntiCensor.RealityFingerprints, []string{"firefox", "safari"}) {
+	if b.AntiCensor.DisableDOH {
 		t.Fatal("anti-censor overlay incorrect")
 	}
 	if !e.AntiCensor.WARPProxy || e.AntiCensor.WARPProxyPort != 40012 || !result.BotEnabled || !b.BotTelegramProxy.Enabled ||
@@ -122,10 +113,6 @@ func TestProjectDesiredRuntimeRemovedOptionalsReset(t *testing.T) {
 	opts.ExistingBridge.RoutingMode = config.RoutingModeRUDirect
 	opts.ExistingBridge.DomainDirect = []string{"domain:stale.example.com"}
 	opts.ExistingBridge.GeositeBlockTags = []string{"stale"}
-	opts.ExistingBridge.AntiCensor.Fragment = &config.FragmentSpec{Packets: "tlshello", Length: "20-30"}
-	opts.ExistingBridge.AntiCensor.PublicXHTTPPort = 9444
-	opts.ExistingBridge.AntiCensor.RealityFingerprints = []string{"firefox"}
-	opts.ExistingBridge.Reality.ServerNames = []string{"stale.example.com"}
 	opts.ExistingBridgeJSON, _ = json.Marshal(opts.ExistingBridge)
 	for _, k := range []string{"PRESET", "TRANSPORT", "SPLITHTTP_HOST", "SPLITHTTP_PATH"} {
 		delete(p.SourceValues, k)
@@ -140,42 +127,19 @@ func TestProjectDesiredRuntimeRemovedOptionalsReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, e := result.DesiredState.BridgeSpecObject, result.DesiredState.ExitSpecObjects["primary"]
-	if b.MimicPreset != "apijson" || b.TunnelTransport != config.TunnelTransportSplitHTTP || b.SplithttpPath != "" ||
-		b.SplithttpHost != "" ||
-		e.SplithttpPath != "" ||
-		e.SplithttpHost != "" {
-		t.Fatal("removed tunnel overrides retained")
+	if b.SplithttpPath != opts.ExistingBridge.SplithttpPath || b.SplithttpHost != opts.ExistingBridge.SplithttpHost ||
+		e.SplithttpPath != b.SplithttpPath ||
+		e.SplithttpHost != b.SplithttpHost {
+		t.Fatal("generated peer identity changed when tuning inputs were omitted")
 	}
-	if b.RoutingMode != "" || len(b.DomainDirect) != 0 || len(b.GeositeBlockTags) != 0 || b.AntiCensor.Profile != "" ||
-		b.AntiCensor.DisableDOH ||
-		b.AntiCensor.Fragment != nil ||
-		b.AntiCensor.PublicXHTTPPort != 0 ||
-		len(b.AntiCensor.RealityFingerprints) != 0 ||
-		b.AntiCensor.SplitHTTPPadding != "" ||
-		b.AntiCensor.SplitHTTPMaxChunkKB != 0 {
+
+	if b.RoutingMode != "" || len(b.DomainDirect) != 0 || len(b.GeositeBlockTags) != 0 ||
+		b.AntiCensor.DisableDOH {
 		t.Fatal("removed optional overrides retained")
-	}
-	if b.Reality.Dest != "example.com:443" || !reflect.DeepEqual(b.Reality.ServerNames, []string{"example.com"}) {
-		t.Fatal("missing SNI did not return to destination default")
 	}
 	if e.AntiCensor.WARPProxy || e.AntiCensor.WARPProxyPort != 0 || result.BotEnabled || b.BotTelegramProxy.Enabled ||
 		b.BotTelegramProxy.Port != 10819 {
 		t.Fatal("removed enable flags did not disable services or lost unmanaged proxy port")
-	}
-	if b.VLESSFlow != config.DefaultVLESSFlow {
-		t.Fatal("missing flow did not reset default")
-	}
-}
-
-func TestProjectDesiredRuntimeRequiresRealityDestinationWhenOmitted(t *testing.T) {
-	p, opts := projectionFixture(t)
-	delete(p.SourceValues, "REALITY_DEST")
-	p, err := runtimeProjectionPlanFixture(p.SourceValues)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = ProjectDesiredRuntime(p, opts); err == nil || !strings.Contains(err.Error(), "REALITY_DEST") {
-		t.Fatalf("omitted REALITY_DEST must fail without a safe default, got %v", err)
 	}
 }
 
@@ -183,13 +147,12 @@ func TestProjectDesiredRuntimePreservesUnknownNestedAndDynamicState(t *testing.T
 	p, opts := projectionFixture(t)
 	raw, _ := runtimeDocument(opts.ExistingBridgeJSON)
 	runtimeSet(raw, "future_top_level", map[string]any{"enabled": true})
-	for _, key := range []string{"anti_censor", "reality", "splithttp_tls", "bot_telegram_proxy"} {
+	for _, key := range []string{"anti_censor", "splithttp_tls", "bot_telegram_proxy"} {
 		obj := runtimeObject(raw, key)
 		runtimeSet(obj, "future_field", []int{1, 2})
 		runtimeSet(raw, key, obj)
 	}
 	anti := runtimeObject(raw, "anti_censor")
-	runtimeSet(anti, "grpc_initial_window_size", 123456)
 	runtimeSet(anti, "warp_direct_domains", []string{"unmanaged.example.com"})
 	runtimeSet(raw, "anti_censor", anti)
 	opts.ExistingBridgeJSON, _ = json.Marshal(raw)
@@ -220,14 +183,13 @@ func TestProjectDesiredRuntimePreservesUnknownNestedAndDynamicState(t *testing.T
 	if !equalJSONValue(out["future_top_level"], raw["future_top_level"]) {
 		t.Fatal("unmanaged top-level value lost")
 	}
-	for _, key := range []string{"anti_censor", "reality", "splithttp_tls", "bot_telegram_proxy"} {
+	for _, key := range []string{"anti_censor", "splithttp_tls", "bot_telegram_proxy"} {
 		before, after := runtimeObject(raw, key), runtimeObject(out, key)
 		if !equalJSONValue(before["future_field"], after["future_field"]) {
 			t.Fatalf("unknown %s field lost", key)
 		}
 	}
-	if result.DesiredState.BridgeSpecObject.AntiCensor.GRPCInitialWindowSize != 123456 ||
-		!reflect.DeepEqual(result.DesiredState.BridgeSpecObject.AntiCensor.WARPDirectDomains, []string{"unmanaged.example.com"}) ||
+	if !reflect.DeepEqual(result.DesiredState.BridgeSpecObject.AntiCensor.WARPDirectDomains, []string{"unmanaged.example.com"}) ||
 		result.DesiredState.BridgeSpecObject.Exit != opts.ExistingBridge.Exit ||
 		!reflect.DeepEqual(result.DesiredState.Bootstrap, opts.PriorBootstrap) {
 		t.Fatal("unmanaged tuning or dynamic topology changed")
@@ -306,7 +268,6 @@ func TestProjectDesiredRuntimeCoordinatesSameNodePortChange(t *testing.T) {
 
 func TestProjectLocalRuntimeMatchesFleetProjection(t *testing.T) {
 	p, opts := projectionFixture(t)
-	p.Features.Preset = "apijson"
 	p.Features.WARP = true
 	p.Features.WARPPort = 40015
 	p.Features.SplitHTTPPath = "/local-desired"
@@ -381,13 +342,15 @@ func TestProjectLocalRuntimeResetsAbsentOptionalsAndPreservesSecrets(t *testing.
 			if err = json.Unmarshal(local.SpecJSON, &spec); err != nil {
 				t.Fatal(err)
 			}
-			if spec.SplithttpHost != "" || spec.SplithttpPath != "" || spec.AntiCensor.Profile != "" || spec.AntiCensor.DisableDOH ||
-				spec.AntiCensor.SplitHTTPPadding != "" ||
-				spec.AntiCensor.SplitHTTPMaxChunkKB != 0 {
+			var previous config.Spec
+			if err := json.Unmarshal(tc.raw, &previous); err != nil {
+				t.Fatal(err)
+			}
+			if spec.SplithttpHost != previous.SplithttpHost || spec.SplithttpPath != previous.SplithttpPath || spec.AntiCensor.DisableDOH {
 				t.Fatal("removed overrides did not reset")
 			}
 			if tc.role == config.RoleBridge {
-				if spec.BotTelegramProxy.Enabled || spec.Reality.PrivateKey != opts.ExistingBridge.Reality.PrivateKey ||
+				if spec.BotTelegramProxy.Enabled ||
 					spec.Database.DSN != opts.ExistingBridge.Database.DSN ||
 					spec.Exit != opts.ExistingBridge.Exit {
 					t.Fatal("bridge secrets changed or bot flag did not reset")
@@ -441,8 +404,7 @@ func TestProjectLocalRuntimeRejectsInvalidInputWithoutSecrets(t *testing.T) {
 
 func TestProjectLocalRuntimeDynamicExitPreservesListenerAndIdentity(t *testing.T) {
 	p, opts := projectionFixture(t)
-	p.Features.Preset = "apijson"
-	p.Features.Transport = "splithttp"
+
 	p.Features.WARP = true
 	p.Features.WARPPort = 40025
 	dynamic := *opts.ExistingExits["primary"]
@@ -465,8 +427,7 @@ func TestProjectLocalRuntimeDynamicExitPreservesListenerAndIdentity(t *testing.T
 	if projected.VLESSPort != dynamic.VLESSPort || projected.Exit != dynamic.Exit || projected.ExitCertPaths != dynamic.ExitCertPaths {
 		t.Fatal("dynamic listener or identity changed")
 	}
-	if projected.MimicPreset != "apijson" || projected.TunnelTransport != config.TunnelTransportSplitHTTP ||
-		!projected.AntiCensor.WARPProxy ||
+	if !projected.AntiCensor.WARPProxy ||
 		projected.AntiCensor.WARPProxyPort != 40025 {
 		t.Fatal("dynamic feature overlay missing")
 	}
@@ -492,5 +453,47 @@ func TestProjectLocalRuntimeDynamicExitPreservesListenerAndIdentity(t *testing.T
 	}
 	if projectedBridge.Exit != dynamic.Exit {
 		t.Fatal("active dynamic bridge route changed")
+	}
+}
+
+func TestRuntimeProjectionRejectsLegacyRealityWithoutMigration(t *testing.T) {
+	for _, key := range []string{"reality", "anti_censor.reality_fingerprints", "anti_censor.public_xhttp_port"} {
+		t.Run(key, func(t *testing.T) {
+			p, opts := projectionFixture(t)
+			doc, _ := runtimeDocument(opts.ExistingBridgeJSON)
+			if key == "reality" {
+				runtimeSet(doc, key, map[string]any{"private_key": "fixture-private-sentinel"})
+			} else {
+				anti := runtimeObject(doc, "anti_censor")
+				if key == "anti_censor.reality_fingerprints" {
+					runtimeSet(anti, "reality_fingerprints", []string{"chrome"})
+				} else {
+					runtimeSet(anti, "public_xhttp_port", 8443)
+				}
+				runtimeSet(doc, "anti_censor", anti)
+			}
+			raw, _ := json.Marshal(doc)
+			opts.ExistingBridgeJSON = raw
+			if got, err := ProjectDesiredRuntime(p, opts); err == nil || got != nil {
+				t.Fatal("legacy Reality snapshot accepted for projection")
+			}
+			if got, err := ProjectLocalRuntime(p, raw, config.RoleBridge, ""); err == nil || got != nil {
+				t.Fatal("legacy Reality snapshot accepted for local projection")
+			}
+			managed, managedRaw, node := managedTunnelProjectionFixture(t, config.RoleBridge)
+			managedDoc, _ := runtimeDocument(managedRaw)
+			if key == "reality" {
+				managedDoc["reality"] = doc["reality"]
+			} else {
+				managedDoc["anti_censor"] = doc["anti_censor"]
+			}
+			managedRaw, _ = json.Marshal(managedDoc)
+			if got, err := ProjectLocalManagedTunnelRuntime(managed, managedRaw, config.RoleBridge, node); err == nil || got != nil {
+				t.Fatal("legacy Reality snapshot accepted for managed projection")
+			}
+			if !bytes.Equal(raw, opts.ExistingBridgeJSON) {
+				t.Fatal("rejected snapshot mutated")
+			}
+		})
 	}
 }

@@ -27,7 +27,7 @@ real_run=subprocess.run
 def run(args,**kwargs):
  args=list(args);args[0]=str(root/args[0].lstrip('/'))
  return real_run(args,**kwargs)
-ns={'subprocess':types.SimpleNamespace(run=run),'binding':'a'*64,'r':{'installer':expected,'installer_sha256':hashlib.sha256(executable.read_bytes()).hexdigest()},'request':root/'probe.json','installer':expected,'remaining':35,'sys':types.SimpleNamespace(argv=['release','a'*64])}
+ns={'dispatchlock':0,'subprocess':types.SimpleNamespace(run=run),'binding':'a'*64,'r':{'installer':expected,'installer_sha256':hashlib.sha256(executable.read_bytes()).hexdigest()},'request':root/'probe.json','installer':expected,'remaining':35,'sys':types.SimpleNamespace(argv=['release','a'*64])}
 ns['verified_installer']=lambda path,sha:path
 ns['scoped_installer']=lambda binding:expected
 for action,source in programs.items():
@@ -88,7 +88,7 @@ func TestReplacementPingInstallerMatchesControllerRole(t *testing.T) {
 
 func TestReplacementPingPreflightAttestsActiveControllerLayout(t *testing.T) {
 	definitions, _ := json.Marshal(replacementPingInstallerDefinitions)
-	fixture := `import json,sys,os,types
+	fixture := `import json,sys,os,types,hashlib
 from pathlib import Path
 root=Path(sys.argv[2]);prefix=root/'opt/ultra-ansible/releases';proc=root/'proc'/'4242';proc.mkdir(parents=True,mode=0o700)
 p=prefix/'managed-v0.0.123'/'ultra-install';p.parent.mkdir(parents=True,mode=0o700);p.write_bytes(b'\x7fELF'+bytes([2,1,1])+bytes(11)+(62).to_bytes(2,'little'));p.chmod(0o755)
@@ -108,6 +108,15 @@ for system,machine,elf_machine,valid in [('Linux','x86_64',62,True),('Linux','am
  except ValueError as e:failed=True;assert str(e)=='exit_ping_controller_architecture_unsupported'
  assert failed!=valid
  if valid:assert result=='linux-amd64'
+ns['os'].uname=lambda:types.SimpleNamespace(sysname='Linux',machine='x86_64')
+p.write_bytes(b'\x7fELF'+bytes([2,1,1])+bytes(11)+(62).to_bytes(2,'little'))
+sha=hashlib.sha256(p.read_bytes()).hexdigest()
+assert ns['verify_current_installer'](str(p),sha)=='linux-amd64'
+for expected,digest in [(str(p),'0'*64),(str(p.parent/'other'),sha)]:
+ failed=False
+ try:ns['verify_current_installer'](expected,digest)
+ except ValueError:failed=True
+ assert failed
 (proc/'cmdline').write_bytes(str(p).encode()+b'\0other-command\0')
 failed=False
 try:ns['verify_current_installer']()
@@ -123,18 +132,17 @@ assert failed
 func TestReplacementPingArchitectureAttestationFailsClosedBeforeFencing(t *testing.T) {
 	for _, tc := range []struct {
 		name, architecture string
-		layout, valid      bool
+		valid              bool
 	}{
-		{"amd64", "linux-amd64", true, true},
-		{"arm64", "linux-arm64", true, false},
-		{"missing", "", true, false},
-		{"unknown", "unknown", true, false},
-		{"ambiguous", "linux-amd64,linux-arm64", true, false},
-		{"unverified layout", "linux-amd64", false, false},
+		{"amd64", "linux-amd64", true},
+		{"arm64", "linux-arm64", false},
+		{"missing", "", false},
+		{"unknown", "unknown", false},
+		{"ambiguous", "linux-amd64,linux-arm64", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateReplacementPingControllerAttestation(
-				replacementPingRollout{ControllerLayoutVerified: tc.layout, ControllerArchitecture: tc.architecture},
+			err := validateReplacementPingBridgeArchitecture(
+				replacementPingRollout{BridgeArchitecture: tc.architecture},
 			)
 			if (err == nil) != tc.valid {
 				t.Fatalf("attestation=%v", err)
@@ -162,8 +170,7 @@ func TestReplacementPingArchitectureAttestationFailsClosedBeforeFencing(t *testi
 source=json.loads(sys.argv[1]);prefix=source.split("for n in r['nodes']:")[0]
 ns={'__name__':'fixture'};exec(prefix.split("need(os.geteuid()==0,'exit_ping_root_required')")[0],ns)
 ns['os'].geteuid=lambda:0;ns['sys'].argv=['capture',json.dumps({'binding':'a'*64,'nodes':[]})]
-def reject():raise ValueError('exit_ping_controller_architecture_unsupported')
-ns['verify_current_installer']=reject
+ns['os'].uname=lambda:types.SimpleNamespace(sysname='Linux',machine='aarch64')
 ns['subprocess'].run=lambda *args,**kwargs:(_ for _ in ()).throw(AssertionError('SSH/worker dispatched before architecture rejection'))
 failed=False
 try:exec("need(os.geteuid()==0,'exit_ping_root_required')"+prefix.split("need(os.geteuid()==0,'exit_ping_root_required')")[1],ns)
@@ -173,5 +180,24 @@ assert failed
 	command := exec.Command("python3", "-c", fixture, string(program))
 	if out, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("architecture pre-fence fixture: %v: %s", err, out)
+	}
+}
+
+func TestReplacementPingCaptureDoesNotRequireController(t *testing.T) {
+	program, _ := json.Marshal(replacementPingCaptureProgram)
+	fixture := `import json,sys,types
+source=json.loads(sys.argv[1]);prefix=source.split("need(os.geteuid()==0,'exit_ping_root_required')")
+ns={'__name__':'fixture'};exec(prefix[0],ns)
+ns['os'].geteuid=lambda:0
+ns['os'].uname=lambda:types.SimpleNamespace(sysname='Linux',machine='x86_64')
+ns['sys'].argv=['capture',json.dumps({'binding':'a'*64,'nodes':[]})]
+ns['subprocess'].run=lambda *args,**kwargs:(_ for _ in ()).throw(AssertionError('controller or SSH unexpectedly consulted'))
+exec("need(os.geteuid()==0,'exit_ping_root_required')"+prefix[1],ns)
+assert ns['r']['bridge_architecture']=='linux-amd64'
+assert 'controller_layout_verified' not in ns['r']
+`
+	command := exec.Command("python3", "-c", fixture, string(program))
+	if out, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("controller-independent capture: %v: %s", err, out)
 	}
 }

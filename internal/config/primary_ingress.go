@@ -37,14 +37,7 @@ func (s *Spec) PrimaryXHTTPIsPublished() bool {
 	return s.PrimaryXHTTP != nil && (s.PrimaryXHTTP.Published == nil || *s.PrimaryXHTTP.Published)
 }
 
-func (s *Spec) LegacyPublicIsEnabled() bool {
-	return s.LegacyPublicEnabled == nil || *s.LegacyPublicEnabled
-}
-
 func validatePublicEndpoint(host string, t *PublicXHTTPTLSSpec) error {
-	if err := t.validateFingerprint(); err != nil {
-		return err
-	}
 	if host == "" || strings.ContainsAny(host, "/@?# \t\r\n") || t.Port < 1 || t.Port > 65535 || t.ServerName == "" ||
 		net.ParseIP(t.ServerName) != nil ||
 		strings.ContainsAny(t.ServerName, "/: \t\r\n") {
@@ -53,21 +46,18 @@ func validatePublicEndpoint(host string, t *PublicXHTTPTLSSpec) error {
 	if t.Path == "" || !strings.HasPrefix(t.Path, "/") || strings.ContainsAny(t.Path, "?# \t\r\n") {
 		return fmt.Errorf("invalid XHTTP path")
 	}
-	if t.Mode != "" && t.Mode != "stream-up" && t.Mode != "packet-up" {
-		return fmt.Errorf("invalid XHTTP mode")
-	}
 	return nil
 }
 
 func (s *Spec) validatePrimaryIngress() error {
-	if s.PrimaryXHTTP == nil && s.ExperimentalProfileFile == "" && s.GatewayVLESSPort == 0 && s.LegacyPublicEnabled == nil {
+	if s.PrimaryXHTTP == nil && s.ExperimentalProfileFile == "" && s.GatewayVLESSPort == 0 {
 		return nil
 	}
 	if s.Role != RoleBridge || s.DevMode {
 		return fmt.Errorf("managed public ingress requires production bridge")
 	}
-	if !s.LegacyPublicIsEnabled() && !s.PrimaryXHTTPIsPublished() {
-		return fmt.Errorf("disabling legacy listeners requires primary XHTTP")
+	if !s.PrimaryXHTTPIsPublished() && s.PublicXHTTPTLS == nil {
+		return fmt.Errorf("current ingress requires a published XHTTP/TLS endpoint")
 	}
 	if s.ExperimentalProfileFile != "" && (!filepath.IsAbs(s.ExperimentalProfileFile) || s.GatewayVLESSPort == 0) {
 		return fmt.Errorf("experimental profile requires absolute path and gateway listener")
@@ -87,7 +77,6 @@ func (s *Spec) validatePrimaryIngress() error {
 	check := func(p int) error {
 		if p < 1 || p > 65535 || ports[p] || strings.Contains(","+ap+",", fmt.Sprintf(",%d,", p)) || p == s.VLESSPort ||
 			(s.PublicXHTTPTLS != nil && p == s.PublicXHTTPTLS.Port) ||
-			(s.AntiCensor != nil && p == s.AntiCensor.PublicXHTTPPort) ||
 			(s.BotTelegramProxy != nil && p == botTelegramProxyPort(s.BotTelegramProxy)) {
 			return fmt.Errorf("ingress backend port conflict")
 		}
@@ -98,10 +87,19 @@ func (s *Spec) validatePrimaryIngress() error {
 		if err := validatePublicEndpoint(p.Host, &p.PublicXHTTPTLSSpec); err != nil {
 			return err
 		}
-		if p.CertificateFile != "" || p.KeyFile != "" || p.Download != nil || p.BackendPort == p.Port {
+		if p.CertificateFile != "" || p.KeyFile != "" || p.BackendPort == p.Port {
 			return fmt.Errorf("primary ingress TLS belongs to reverse proxy")
 		}
 		if err := check(p.BackendPort); err != nil {
+			return err
+		}
+		if p.BackendPort > 65533 {
+			return fmt.Errorf("primary ingress internal port is out of range")
+		}
+		if err := check(p.BackendPort + 1); err != nil {
+			return err
+		}
+		if err := check(p.BackendPort + 2); err != nil {
 			return err
 		}
 	}
@@ -133,7 +131,7 @@ func LoadExperimentalProfile(path string) (*ExperimentalProfile, error) {
 	if err = validatePublicEndpoint(p.Host, &p.Endpoint); err != nil {
 		return nil, err
 	}
-	if p.Endpoint.CertificateFile != "" || p.Endpoint.KeyFile != "" || p.Endpoint.Download != nil || p.StatusPort < 1 ||
+	if p.Endpoint.CertificateFile != "" || p.Endpoint.KeyFile != "" || p.StatusPort < 1 ||
 		p.StatusPort > 65535 {
 		return nil, fmt.Errorf("experimental descriptor contains private or invalid fields")
 	}
@@ -154,8 +152,7 @@ func (s *ExperimentalTransportSpec) Validate() error {
 		s.Profile.StatusPort > 65535 ||
 		s.BackendPort == t.Port ||
 		s.Profile.StatusPort == t.Port ||
-		s.Profile.StatusPort == s.BackendPort ||
-		t.Download != nil {
+		s.Profile.StatusPort == s.BackendPort {
 		return fmt.Errorf("invalid experimental gateway configuration")
 	}
 	return nil

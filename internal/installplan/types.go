@@ -1,6 +1,12 @@
 package installplan
 
-import "time"
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
 
 const CurrentSchemaVersion = 2
 
@@ -30,11 +36,84 @@ type InstallPlan struct {
 	Execution       ExecutionConfig   `json:"execution,omitempty"`
 }
 
+// UnmarshalJSON rejects retired relay settings at the serialized plan boundary.
+// encoding/json otherwise silently ignores removed fields, allowing an old plan
+// to appear accepted while applying different defaults.
+func (p *InstallPlan) UnmarshalJSON(data []byte) error {
+	var raw any
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(&raw); err != nil {
+		return err
+	}
+	if err := rejectRetiredPlanFields(raw, ""); err != nil {
+		return err
+	}
+	type planAlias InstallPlan
+	var decoded planAlias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*p = InstallPlan(decoded)
+	return nil
+}
+
+func rejectRetiredPlanFields(value any, parent string) error {
+	retired := map[string]bool{
+		"reality": true, "reality_dest": true, "reality_sni": true,
+		"reality_fingerprints": true, "mimic_preset": true,
+		"apijson": true, "plusgaming": true, "steamlike": true,
+		"preset": true, "legacy_public_enabled": true, "vless_flow": true,
+		"disable_vless_flow": true, "public_xhttp_port": true,
+		"xhttp_reality_port": true, "grpc_initial_window_size": true,
+		"xray_wire": true, "tunnel_transport": true, "tunnel_xmux": true,
+		"anti_censor_profile": true, "disable_fragment": true, "fragment_disable": true,
+		"splithttp_padding": true, "splithttp_max_chunk_kb": true,
+	}
+	switch item := value.(type) {
+	case map[string]any:
+		for key, child := range item {
+			normalized := strings.ToLower(strings.ReplaceAll(key, "-", "_"))
+			path := normalized
+			if parent != "" {
+				path = parent + "." + normalized
+			}
+			if path == "features.transport" || path == "features.splithttp_host" || path == "features.splithttp_path" {
+				return fmt.Errorf("install plan Xray connection settings are no longer configurable")
+			}
+			if retired[normalized] {
+				return fmt.Errorf("install plan contains retired field %q", key)
+			}
+			if text, ok := child.(string); ok {
+				switch {
+				case normalized == "security" && strings.EqualFold(text, "reality"),
+					normalized == "network" && (strings.EqualFold(text, "grpc") || strings.EqualFold(text, "gun")),
+					normalized == "transport" && (strings.EqualFold(text, "grpc") || strings.EqualFold(text, "gun") || strings.EqualFold(text, "reality")):
+					return fmt.Errorf("install plan contains retired %s %q", normalized, text)
+				}
+			}
+			if err := rejectRetiredPlanFields(child, path); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, child := range item {
+			if err := rejectRetiredPlanFields(child, parent); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 type SSHConfig struct {
-	User              string `json:"user,omitempty"`
-	Identity          string `json:"identity,omitempty"`
-	StrictHostKey     bool   `json:"strict_host_key,omitempty"`
-	ConnectTimeoutSec int    `json:"connect_timeout_sec,omitempty"`
+	ManualUpdateDirectInterface string `json:"manual_update_direct_interface,omitempty"`
+	ManualUpdateDirectSource    string `json:"manual_update_direct_source,omitempty"`
+	// ManualUpdateDirectHelper is admitted by the manual-update command, never configuration.
+	ManualUpdateDirectHelper string `json:"-"`
+	User                     string `json:"user,omitempty"`
+	Identity                 string `json:"identity,omitempty"`
+	StrictHostKey            bool   `json:"strict_host_key,omitempty"`
+	ConnectTimeoutSec        int    `json:"connect_timeout_sec,omitempty"`
 }
 
 type BridgeConfig struct {
@@ -44,8 +123,6 @@ type BridgeConfig struct {
 	PublicHost  string `json:"public_host,omitempty"`
 	VLESSPort   int    `json:"vless_port,omitempty"`
 	TunnelPort  int    `json:"tunnel_port,omitempty"`
-	RealityDest string `json:"reality_dest,omitempty"`
-	RealitySNI  string `json:"reality_sni,omitempty"`
 	ReuseSpec   bool   `json:"reuse_spec,omitempty"`
 	RemoteDir   string `json:"remote_dir,omitempty"`
 	BotDomain   string `json:"bot_domain,omitempty"`
@@ -94,33 +171,23 @@ type SecretsConfig struct {
 }
 
 type FeatureConfig struct {
-	ExitPing               *bool   `json:"exit_ping,omitempty"`
-	HappExitPing           *bool   `json:"happ_exit_ping,omitempty"`
-	HappProviderID         *string `json:"happ_provider_id,omitempty"`
-	MainExitDomain         string  `json:"main_exit_domain,omitempty"`
-	BotTelegramProxy       bool    `json:"bot_telegram_proxy,omitempty"`
-	Preset                 string  `json:"preset,omitempty"`
-	Transport              string  `json:"transport,omitempty"`
-	RoutingMode            string  `json:"routing_mode,omitempty"`
-	LogLevel               string  `json:"log_level,omitempty"`
-	GenerateExitTLS        bool    `json:"generate_exit_tls,omitempty"`
-	SkipGeoDownload        bool    `json:"skip_geo_download,omitempty"`
-	GeoReleaseTag          string  `json:"geo_release_tag,omitempty"`
-	WARP                   bool    `json:"warp,omitempty"`
-	WARPPort               int     `json:"warp_port,omitempty"`
-	DisableDOH             bool    `json:"disable_doh,omitempty"`
-	DisableVLESSFlow       bool    `json:"disable_vless_flow,omitempty"`
-	VLESSFlow              string  `json:"vless_flow,omitempty"`
-	AntiCensorProfile      string  `json:"anti_censor_profile,omitempty"`
-	PublicXHTTPPort        int     `json:"public_xhttp_port,omitempty"`
-	DisableFragment        bool    `json:"disable_fragment,omitempty"`
-	SplitHTTPPadding       string  `json:"splithttp_padding,omitempty"`
-	SplitHTTPMaxChunkKB    int     `json:"splithttp_max_chunk_kb,omitempty"`
-	RealityFingerprintsCSV string  `json:"reality_fingerprints,omitempty"`
-	GeositeBlockTags       string  `json:"geosite_block_tags,omitempty"`
-	DomainDirect           string  `json:"domain_direct,omitempty"`
-	SplitHTTPHost          string  `json:"splithttp_host,omitempty"`
-	SplitHTTPPath          string  `json:"splithttp_path,omitempty"`
+	ExitPing         *bool   `json:"exit_ping,omitempty"`
+	HappExitPing     *bool   `json:"happ_exit_ping,omitempty"`
+	HappProviderID   *string `json:"happ_provider_id,omitempty"`
+	MainExitDomain   string  `json:"main_exit_domain,omitempty"`
+	BotTelegramProxy bool    `json:"bot_telegram_proxy,omitempty"`
+	RoutingMode      string  `json:"routing_mode,omitempty"`
+	LogLevel         string  `json:"log_level,omitempty"`
+	GenerateExitTLS  bool    `json:"generate_exit_tls,omitempty"`
+	SkipGeoDownload  bool    `json:"skip_geo_download,omitempty"`
+	GeoReleaseTag    string  `json:"geo_release_tag,omitempty"`
+	WARP             bool    `json:"warp,omitempty"`
+	WARPPort         int     `json:"warp_port,omitempty"`
+	DisableDOH       bool    `json:"disable_doh,omitempty"`
+	GeositeBlockTags string  `json:"geosite_block_tags,omitempty"`
+	DomainDirect     string  `json:"domain_direct,omitempty"`
+	SplitHTTPHost    string  `json:"-"`
+	SplitHTTPPath    string  `json:"-"`
 }
 
 type Verification struct {
@@ -191,6 +258,7 @@ const (
 	CodeSSHUnreachable             = "SSH_UNREACHABLE"
 	CodeDNSMismatch                = "DNS_MISMATCH"
 	CodePortBlocked                = "PORT_BLOCKED"
+	CodeBridgeIngressUnknown       = "BRIDGE_INGRESS_UNKNOWN"
 	CodeMissingBotToken            = "MISSING_BOT_TOKEN"
 	CodeRemotePackageInstallFailed = "REMOTE_PACKAGE_INSTALL_FAILED"
 	CodeNoExitDeployed             = "NO_EXIT_DEPLOYED"

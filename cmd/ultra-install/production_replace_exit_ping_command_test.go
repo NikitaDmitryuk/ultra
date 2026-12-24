@@ -15,7 +15,6 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/xtls/xray-core/core"
 	"golang.org/x/sys/unix"
 )
@@ -52,20 +51,16 @@ func TestReplacementPingCommandReceiptProcess(t *testing.T) {
 		// applied. No prior core instance may warm up its process-global logger.
 		spec := &config.Spec{
 			Role: config.RoleBridge, ExitPing: true, SplitRouting: config.BoolPtr(false),
-			TunnelTransport: config.TunnelTransportSplitHTTP, TunnelTLSProvision: config.TunnelTLSSelfSigned,
-			SplithttpPath: "/fixture", SplithttpHost: "example.com",
+			TunnelTLSProvision: config.TunnelTLSSelfSigned,
+			SplithttpPath:      "/fixture", SplithttpHost: "example.com",
 			SplitHTTPTLS: config.SplitHTTPTLSSpec{ServerName: "example.com"},
-		}
-		strategy, err := mimic.New("apijson")
-		if err != nil {
-			return err
 		}
 		node := exits.Node{
 			ID: "a6844f19-48ce-445a-bfda-3e8bfa108c18", Address: "192.0.2.10", Port: 443,
 			TunnelUUID: "de9cb0f8-6a24-4e4c-9b9c-a3bc75edc3ac", Enabled: true,
 			PinnedPeerCertSHA256: strings.Repeat("ab", 32),
 		}
-		data, err := config.BuildBridgeXRayJSON(spec, nil, []exits.Node{node}, node.ID, strategy, "none")
+		data, err := config.BuildBridgeXRayJSON(spec, nil, []exits.Node{node}, node.ID, "none")
 		if err != nil {
 			return err
 		}

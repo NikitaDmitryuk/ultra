@@ -32,6 +32,7 @@ DIAGNOSTIC_CODES = {
     'ssh_banner_timeout', 'ssh_connection_refused', 'ssh_connect_timeout',
     'ssh_connection_reset', 'ssh_control_path_too_long', 'ssh_temporary_directory_failed',
     'execution_runtime_limit', 'execution_failed', 'ansible_failed', 'job_validation_failed',
+    'experimental_retirement_full_refresh_proof_unavailable',
     'ingress_tls_hostname_mismatch', 'ingress_tls_certificate_verification_failed',
     'ingress_tls_listener_unavailable', 'ingress_tls_timeout', 'ingress_tls_handshake_failed',
     'ingress_tls_probe_failed', 'ingress_probe_failed', 'invalid_dump_exit_identity_input',
@@ -44,6 +45,43 @@ DIAGNOSTIC_CODES = {
 }
 MANAGED_UNIT_FILES = tuple(Path(root) / 'ultra-ansible-controller.service' for root in (
     '/etc/systemd/system', '/run/systemd/system', '/usr/lib/systemd/system'))
+
+# Only the listener contract is modeled; no tunnel protocol is implemented.
+RELAY_FIXTURE = '''#!/usr/bin/python3
+import json
+from pathlib import Path
+import selectors
+import signal
+import socket
+
+selector = selectors.DefaultSelector()
+port = json.loads(Path('/etc/ultra-relay/spec.json').read_text())['vless_port']
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, stop)
+try:
+    for offset in (1, 2, 3):
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(('127.0.0.1', port + offset))
+        listener.listen()
+        selector.register(listener, selectors.EVENT_READ)
+    while running:
+        for key, _ in selector.select(timeout=0.1):
+            connection, _ = key.fileobj.accept()
+            with connection:
+                try:
+                    connection.sendall(b'HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n')
+                except OSError:
+                    pass
+finally:
+    for key in list(selector.get_map().values()):
+        key.fileobj.close()
+    selector.close()
+    Path('/run/fixture-relay-stopped').touch()
+'''
 
 
 def run(arguments, **kwargs):
@@ -386,7 +424,7 @@ def main():
     arguments = parser.parse_args()
     fixture_preflight()
     arguments.ansible_playbook = str(Path(arguments.ansible_playbook).resolve(strict=True))
-    if 'core 2.20.0' not in run([arguments.ansible_playbook, '--version']):
+    if 'core 2.20.12' not in run([arguments.ansible_playbook, '--version']):
         raise ValueError('fixture_pinned_ansible_required')
     image = 'ultra-ansible-exit-fixture'
     run(['docker', 'build', '-q', '-t', image, str(ROOT / 'deploy/ansible/tests')])
@@ -398,6 +436,9 @@ def main():
         worker = None
         worker_stderr = tempfile.TemporaryFile(mode='w+b')
         try:
+            nofile = run(['docker', 'exec', container, 'systemctl', 'show',
+                          '--property=LimitNOFILE', '--value', 'nginx.service'])
+            assert nofile == 'infinity' or (nofile.isdecimal() and int(nofile) > 0), 'fixture Nginx nofile query failed'
             if arguments.runtime:
                 run(['docker', 'cp', arguments.runtime, container + ':/tmp/runtime.tar.gz'])
                 run(['docker', 'exec', container, 'mkdir', '-p', '/tmp/runtime'])
@@ -405,7 +446,7 @@ def main():
                 run(['docker', 'exec', container, 'python3', '-m', 'venv', '/tmp/runtime-venv'])
                 run(['docker', 'exec', container, '/tmp/runtime-venv/bin/pip', 'install', '--no-index',
                      '--require-hashes', '--find-links=/tmp/runtime/wheels', '-r', '/tmp/runtime/requirements.lock'])
-                assert 'core 2.20.0' in run(['docker', 'exec', container, '/tmp/runtime-venv/bin/ansible-playbook', '--version'])
+                assert 'core 2.20.12' in run(['docker', 'exec', container, '/tmp/runtime-venv/bin/ansible-playbook', '--version'])
             run(['docker', 'cp', str(ROOT / 'deploy/ansible/tests/ufw.py'), container + ':/usr/sbin/ufw'])
             run(['docker', 'exec', container, 'chmod', '755', '/usr/sbin/ufw'])
             port = int(run(['docker', 'port', container, '22/tcp']).split(':')[-1])
@@ -421,11 +462,11 @@ def main():
                  '-o', 'UserKnownHostsFile=' + str(known_hosts), '-p', str(port), '-i', str(identity),
                  'root@127.0.0.1', 'true'])
             binary = directory / 'ultra-relay'
-            binary.write_text('#!/bin/sh\nexit 0\n')
+            binary.write_text(RELAY_FIXTURE)
             request = {
                 'host': '127.0.0.1', 'port': port, 'user': 'root', 'identity': str(identity),
                 'known_hosts': str(known_hosts), 'bridge_ipv4': '192.0.2.1',
-                'spec': {'role': 'exit', 'schema_version': 1, 'mimic_preset': 'steamlike',
+                'spec': {'role': 'exit', 'schema_version': 1,
                          'listen_address': '0.0.0.0', 'vless_port': 8443,
                          'splithttp_host': 'example.com', 'splithttp_path': '/fixture',
                          'exit': {'tunnel_uuid': str(uuid.uuid4())},
@@ -434,6 +475,8 @@ def main():
             request_file = directory / 'request.json'
             request_file.write_text(json.dumps(request))
             request_file.chmod(0o600)
+            gaming_rule = ['allow', 'from', request['bridge_ipv4'], 'to', 'any', 'port', str(request['spec']['vless_port']), 'proto', 'udp']
+            run(['docker', 'exec', container, '/usr/sbin/ufw', *gaming_rule])
             socket = directory / 'worker.sock'
             worker = subprocess.Popen([arguments.installer, 'ansible-controller', '--state', str(directory / 'state'),
                                        '--socket', str(socket), '--python', str(CONTROLLER_PYTHON),
@@ -464,26 +507,29 @@ def main():
                     raise
                 result = json.loads((directory / 'state' / operation / 'receipt.json').read_text())
                 pins.append(result['result']['cert_pin'])
-                restart_counts.append(json.loads(run(['docker', 'exec', container, 'cat', '/var/lib/fixture-systemctl.json']))['activations'])
+                restart_counts.append(json.loads(run(['docker', 'exec', container, 'cat', '/var/lib/fixture-systemctl.json']))['ultra-relay.service']['activations'])
             assert pins[0] == pins[1], 'certificate was rotated on repeated configuration'
             state = json.loads(run(['docker', 'exec', container, 'cat', '/var/lib/fixture-systemctl.json']))
-            assert state['active'] and state['enabled']
+            assert all(state[unit]['active'] and state[unit]['enabled']
+                       for unit in ('ultra-relay.service', 'nginx.service'))
             assert restart_counts[0] >= 1 and restart_counts[0] == restart_counts[1], 'unchanged configuration restarted the service: ' + str(restart_counts)
             installed = json.loads(run(['docker', 'exec', container, 'cat', '/etc/ultra-relay/spec.json']))
             assert installed['exit']['tunnel_uuid'] == request['spec']['exit']['tunnel_uuid'], 'route UUID changed'
             # A configuration string must stay literal rather than evaluate a lookup on the controller.
             sentinel = directory / 'template-injection'
-            request['spec']['splithttp_path'] = "/{{ lookup('ansible.builtin.pipe', 'touch " + str(sentinel) + "') }}"
+            # The certificate already exists; this value stays in the spec and
+            # does not become Nginx location syntax or a new certificate subject.
+            request['spec']['splithttp_host'] = "{{ lookup('ansible.builtin.pipe', 'touch " + str(sentinel) + "') }}"
             request_file.write_text(json.dumps(request))
             operation = str(uuid.uuid4())
             run([arguments.installer, 'ansible-exit', '--socket', str(socket), '--request', str(request_file),
                  '--binary', str(binary), '--id', operation], timeout=180)
             assert not sentinel.exists(), 'peer configuration evaluated a controller lookup'
             installed = json.loads(run(['docker', 'exec', container, 'cat', '/etc/ultra-relay/spec.json']))
-            assert installed['splithttp_path'] == request['spec']['splithttp_path'], 'literal configuration changed'
+            assert installed['splithttp_host'] == request['spec']['splithttp_host'], 'literal configuration changed'
             calls = json.loads(run(['docker', 'exec', container, 'cat', '/var/lib/fixture-ufw.json']))
             expected = ['allow', 'from', request['bridge_ipv4'], 'to', 'any', 'port', str(request['spec']['vless_port']), 'proto', 'tcp']
-            assert calls == [expected], 'firewall exposed more than the pinned bridge path'
+            assert calls == [expected], 'firewall did not remove only the scoped gaming UDP rule'
             run(['docker', 'exec', container, 'touch', '/var/lib/fixture-ufw-inactive'])
             run([arguments.installer, 'ansible-exit', '--socket', str(socket), '--request', str(request_file), '--binary', str(binary), '--id', str(uuid.uuid4())], timeout=180)
             assert json.loads(run(['docker', 'exec', container, 'cat', '/var/lib/fixture-ufw.json'])) == calls, 'inactive firewall was modified'

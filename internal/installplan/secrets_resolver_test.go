@@ -11,9 +11,9 @@ import (
 func TestDoctorUsesInvocationSecretResolver(t *testing.T) {
 	p := completePlanFixture(&InstallPlan{
 		SSH:      SSHConfig{User: "root"},
-		Bridge:   BridgeConfig{SSHHost: "203.0.113.10", RealityDest: "www.example.com:443"},
+		Bridge:   BridgeConfig{SSHHost: "203.0.113.10"},
 		Exits:    []ExitNode{{Name: "primary", SSHHost: "203.0.113.11"}},
-		Features: FeatureConfig{Preset: "apijson", Transport: "splithttp", LogLevel: "info", GenerateExitTLS: true},
+		Features: FeatureConfig{LogLevel: "info", GenerateExitTLS: true},
 		Secrets:  SecretsConfig{EnvFile: "not-staged.env"},
 	})
 	root := t.TempDir()

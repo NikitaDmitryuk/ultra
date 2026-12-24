@@ -44,6 +44,9 @@ func TestBootstrapRetryOperationAllowsFrozenReadOnlyInspection(t *testing.T) {
 	if !bootstrapRetryOperation("inspect-bootstrap") {
 		t.Fatal("frozen read-only bootstrap inspection cannot be retried")
 	}
+	if bootstrapRetryOperation("preflight-legacy-controller") || !executionReadOnly("preflight-legacy-controller") {
+		t.Fatal("legacy controller preflight must be read-only and excluded from frozen retry")
+	}
 	if bootstrapRetryOperation("inspect-upgrade") || bootstrapRetryOperation("arbitrary") {
 		t.Fatal("non-bootstrap operation entered frozen bootstrap retry allowlist")
 	}

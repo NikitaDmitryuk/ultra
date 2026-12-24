@@ -52,11 +52,16 @@ func applyManualUpdate(
 			return "", err
 		}
 		var receipt struct {
-			Phase    manualUpdateNodeState `json:"phase"`
-			Manifest manualUpdateManifest  `json:"manifest"`
+			Phase              manualUpdateNodeState `json:"phase"`
+			Manifest           manualUpdateManifest  `json:"manifest"`
+			CheckpointProtocol string                `json:"checkpoint_protocol"`
 		}
 		if json.Unmarshal(raw, &receipt) != nil || receipt.Manifest.ID != release.Commit || receipt.Manifest.Role != target.Role {
 			return "", errors.New("unverified node status")
+		}
+		if target.Role == "bridge" && receipt.Phase == manualUpdateStateActivated &&
+			receipt.CheckpointProtocol != "manual-update-checkpoint-v1" {
+			return "", errors.New("bridge activation lacks verified checkpoint protocol")
 		}
 		return receipt.Phase, nil
 	}
@@ -95,6 +100,7 @@ func applyManualUpdate(
 			}
 			return releaseFence, nil
 		},
+		VerifyAlternative: manualUpdateAlternativeVerifier(plan, bridge, routes, probePath),
 		Activate: func(ctx context.Context, target manualUpdateTarget) error {
 			phase, err := read(ctx, target)
 			if err != nil {
@@ -118,7 +124,7 @@ func applyManualUpdate(
 			for wait.Err() == nil {
 				state, err := read(wait, target)
 				if err == nil && state == manualUpdateStateRolledBack {
-					return baseline(wait)
+					return nil
 				}
 				_ = replacementPingPollPause(wait)
 			}

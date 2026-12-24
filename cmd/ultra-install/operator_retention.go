@@ -966,22 +966,18 @@ func provePreservedBootstrapStages(
 	successful func(string, string, bool) error,
 ) error {
 	type stageProof struct{ stage, operation string }
-	components, err := bootstrapUsesComponents(directory)
+	if _, err := bootstrapUsesComponents(directory); err != nil {
+		return err
+	}
+	stages := []stageProof{{"bootstrap-postgres", "bootstrap-postgres"}}
+	aliases, err := bootstrapComponentExits(inventory)
 	if err != nil {
 		return err
 	}
-	stages := []stageProof{{"apply", "bootstrap"}}
-	if components {
-		stages = []stageProof{{"bootstrap-postgres", "bootstrap-postgres"}}
-		aliases, err := bootstrapComponentExits(inventory)
-		if err != nil {
-			return err
-		}
-		for _, alias := range aliases {
-			stages = append(stages, stageProof{"bootstrap-" + alias, "bootstrap-exit"})
-		}
-		stages = append(stages, stageProof{"bootstrap-bridge", "bootstrap-bridge"})
+	for _, alias := range aliases {
+		stages = append(stages, stageProof{"bootstrap-" + alias, "bootstrap-exit"})
 	}
+	stages = append(stages, stageProof{"bootstrap-bridge", "bootstrap-bridge"})
 	// The core request binds whether ingress was requested. Older attempts did
 	// not record this flag, so they retain the stricter ingress requirement.
 	anchor := bootstrapMutationStage(directory, stages[0].stage, generation)

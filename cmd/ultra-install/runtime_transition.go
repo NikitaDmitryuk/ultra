@@ -69,8 +69,8 @@ func buildRuntimeTransitionPlan(
 				plan.WARPPort = in.Request.Features.WARPPort
 			}
 		case installplan.RuntimeTransitionListener:
-			plan.Ports = append(plan.Ports, spec.VLESSPort)
 			if spec.Role == config.RoleExit {
+				plan.Ports = append(plan.Ports, spec.VLESSPort)
 				plan.Source = in.Request.Bridge.Address
 			} else {
 				plan.Admin = spec.AdminListen
@@ -80,9 +80,6 @@ func buildRuntimeTransitionPlan(
 				host, _, err := net.SplitHostPort(plan.Admin)
 				if err != nil || host != "127.0.0.1" {
 					return nil, runtimeHostError("admin_listener_exposure_migration_required")
-				}
-				if spec.AntiCensor != nil && spec.AntiCensor.PublicXHTTPPort > 0 {
-					plan.Ports = append(plan.Ports, spec.AntiCensor.PublicXHTTPPort)
 				}
 				if spec.BotTelegramProxy != nil && spec.BotTelegramProxy.Enabled && spec.BotTelegramProxy.ListenAddress != "" && spec.BotTelegramProxy.ListenAddress != "127.0.0.1" {
 					return nil, runtimeHostError("bot_listener_exposure_migration_required")

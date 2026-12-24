@@ -25,12 +25,9 @@
     group: root
     mode: "0700"
   loop: "{{ recovery_directories.results }}"
-- name: Install receiver runtime dependency
-  ansible.builtin.apt:
+- name: Install supported receiver encryption tools
+  ansible.builtin.include_role:
     name: age
-    state: present
-    update_cache: true
-    cache_valid_time: 3600
 - name: Validate recovery file destinations
   ansible.builtin.assert:
     that:

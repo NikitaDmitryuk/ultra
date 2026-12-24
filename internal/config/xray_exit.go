@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 )
 
 // warpProxyPort returns the WARP SOCKS5 listen port (default 40000).
@@ -18,28 +16,35 @@ func warpProxyPort(spec *Spec) int {
 
 // BuildExitXRayJSON returns xray JSON for the exit node (splithttp inbound -> freedom / WARP).
 // xrayLogLevel is Xray log.loglevel; empty means warning.
-func BuildExitXRayJSON(spec *Spec, strat mimic.Strategy, xrayLogLevel string) ([]byte, error) {
-	return BuildExitXRayJSONWithPingPort(spec, strat, xrayLogLevel, 0)
+func BuildExitXRayJSON(spec *Spec, xrayLogLevel string) ([]byte, error) {
+	return BuildExitXRayJSONWithPingPort(spec, xrayLogLevel, 0)
 }
 
 // BuildExitXRayJSONWithPingPort binds the synthetic route to a runtime-only
 // loopback responder. Zero keeps the route blocked, including with WARP enabled.
-func BuildExitXRayJSONWithPingPort(spec *Spec, strat mimic.Strategy, xrayLogLevel string, pingPort int) ([]byte, error) {
+func BuildExitXRayJSONWithPingPort(spec *Spec, xrayLogLevel string, pingPort int) ([]byte, error) {
+	if spec == nil {
+		return nil, fmt.Errorf("config: retired public ingress configuration")
+	}
 	if pingPort < 0 || pingPort > 65535 {
 		return nil, fmt.Errorf("config: invalid exit ping responder port")
 	}
 	if spec.Role != RoleExit {
 		return nil, fmt.Errorf("config: expected exit role")
 	}
-	w := resolveXrayWire(spec)
+	w := fixedXrayProfile()
 	if xrayLogLevel == "" {
 		xrayLogLevel = "warning"
 	}
-	var inStream map[string]any
-	if spec.UsesGRPC() {
-		inStream = grpcInboundStream(spec, strat)
+	inStream := splithttpInboundStream(spec, w)
+	listen, inboundPort := "127.0.0.1", spec.VLESSPort+1
+	if spec.DevMode {
+		// DevMode is the local integration harness and has no Nginx front door.
+		listen, inboundPort = spec.ListenAddress, spec.VLESSPort
 	} else {
-		inStream = splithttpInboundStream(spec, strat, w)
+		delete(inStream, "tlsSettings")
+		inStream["security"] = "none"
+		inStream["sockopt"] = map[string]any{"trustedXForwardedFor": []string{"X-Ultra-Proxy"}}
 	}
 
 	warpEnabled := spec.AntiCensor != nil && spec.AntiCensor.WARPProxy
@@ -55,12 +60,8 @@ func BuildExitXRayJSONWithPingPort(spec *Spec, strat mimic.Strategy, xrayLogLeve
 				"tag":      w.OutboundDirectTag,
 				"protocol": "socks",
 				"settings": map[string]any{
-					"servers": []any{
-						map[string]any{
-							"address": "127.0.0.1",
-							"port":    warpProxyPort(spec),
-						},
-					},
+					"address": "127.0.0.1",
+					"port":    warpProxyPort(spec),
 				},
 			},
 			// UDP traffic (DNS, QUIC) → plain freedom; WARP SOCKS5 doesn't support UDP relay.
@@ -100,7 +101,11 @@ func BuildExitXRayJSONWithPingPort(spec *Spec, strat mimic.Strategy, xrayLogLeve
 	pingRules := []any{}
 	if spec.ExitPing && pingPort > 0 {
 		rule := exitPingRule(exitPingOutboundTag)
-		rule["inboundTag"] = []string{w.ExitInboundTunnelTag}
+		inboundTags := []string{w.ExitInboundTunnelTag}
+		if spec.GamingEnabled {
+			inboundTags = append(inboundTags, w.ExitInboundTunnelTag+"-gaming")
+		}
+		rule["inboundTag"] = inboundTags
 		pingRules = append(pingRules, rule)
 		outbounds = append(outbounds, map[string]any{
 			"tag": exitPingOutboundTag, "protocol": "freedom",
@@ -127,8 +132,8 @@ func BuildExitXRayJSONWithPingPort(spec *Spec, strat mimic.Strategy, xrayLogLeve
 		"inbounds": []any{
 			map[string]any{
 				"tag":      w.ExitInboundTunnelTag,
-				"listen":   spec.ListenAddress,
-				"port":     spec.VLESSPort,
+				"listen":   listen,
+				"port":     inboundPort,
 				"protocol": "vless",
 				"settings": map[string]any{
 					"clients": []any{
@@ -152,6 +157,31 @@ func BuildExitXRayJSONWithPingPort(spec *Spec, strat mimic.Strategy, xrayLogLeve
 			"domainStrategy": "AsIs",
 			"rules":          routingRules,
 		},
+	}
+	if spec.GamingEnabled {
+		gamingStream := map[string]any{
+			"network": "hysteria", "security": "tls",
+			"tlsSettings": map[string]any{
+				"alpn": []string{"h3"},
+				"certificates": []any{
+					map[string]any{
+						"oneTimeLoading":  true,
+						"certificateFile": spec.ExitCertPaths.CertFile,
+						"keyFile":         spec.ExitCertPaths.KeyFile,
+					},
+				},
+			},
+			"hysteriaSettings": map[string]any{"version": 2, "masquerade": hysteriaMasquerade(exitLandingPort(spec))},
+		}
+		cfg["inbounds"] = append(cfg["inbounds"].([]any), map[string]any{
+			"tag": w.ExitInboundTunnelTag + "-gaming", "listen": spec.ListenAddress, "port": spec.VLESSPort,
+			"protocol": "hysteria",
+			"settings": map[string]any{
+				"version": 2,
+				"users":   []any{map[string]any{"auth": spec.Exit.TunnelUUID, "email": w.ExitTunnelUserLabel}},
+			},
+			"streamSettings": gamingStream,
+		})
 	}
 
 	if dns := buildDNSSection(spec); dns != nil {

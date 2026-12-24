@@ -2,10 +2,22 @@
 - name: Validate the relay deployment contract
   ansible.builtin.assert:
     that:
+      - ultra_spec.xray_wire is not defined
+      - ultra_spec.tunnel_transport is not defined
+      - ultra_spec.tunnel_xmux is not defined
+      - ultra_spec.splithttp_tls.alpn is not defined
+      - ultra_spec.splithttp_tls.fingerprint is not defined
+      - "'sni_mode' not in (ultra_spec.splithttp_tls | default({}))"
+      - "'omit_sni' not in (ultra_spec.splithttp_tls | default({}))"
+      - "'profile' not in (ultra_spec.anti_censor | default({}))"
+      - "'fragment' not in (ultra_spec.anti_censor | default({}))"
+      - "'splithttp_padding' not in (ultra_spec.anti_censor | default({}))"
+      - "'splithttp_max_chunk_kb' not in (ultra_spec.anti_censor | default({}))"
       - ultra_spec.role in ['exit', 'bridge']
       - ultra_spec.role != 'exit' or ultra_bridge_ipv4 is ansible.builtin.match('^[0-9.]+$')
       - ultra_spec.vless_port | int > 0
       - ultra_spec.vless_port | int <= 65535
+      - ultra_spec.role != 'exit' or ultra_spec.vless_port | int <= 65532
       - ultra_relay_sha256 is ansible.builtin.match('^[a-f0-9]{64}$')
   no_log: true
 - name: Inspect existing relay service definition
@@ -24,7 +36,9 @@
         not relay_unit_current.stat.exists or
         ((ultra_preserve_primary | default(false) | bool) and relay_unit_current.stat.islnk and relay_unit_current.stat.lnk_source == '/dev/null') or
         relay_unit_current.stat.checksum == (lookup('template', 'ultra-relay.service.j2') | hash('sha256')) or
-        relay_unit_current.stat.checksum == (ultra_previous_relay_unit_sha256 | default(''))
+        relay_unit_current.stat.checksum == (lookup('template', 'ultra-relay.service.j2') | replace('CPUWeight=200\n', '') | hash('sha256')) or
+        relay_unit_current.stat.checksum == (ultra_previous_relay_unit_sha256 | default('')) or
+        relay_unit_current.stat.checksum == '22814726911fc15d6bf437a92adcd92fe6268acf2a6a00a3623562416a86d815'
     fail_msg: relay_service_definition_requires_explicit_adoption
 - name: Validate canonical exit certificate paths
   ansible.builtin.assert:
@@ -80,6 +94,57 @@
   ansible.builtin.assert:
     that:
       - relay_installed_artifact.stat.checksum == ultra_relay_sha256
+- name: Install the shared active-probe website for Gaming Hysteria
+  ansible.builtin.file:
+    path: /var/www/ultra-site
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: ultra_spec.role == 'bridge' or (ultra_spec.role == 'exit' and ultra_spec.gaming_enabled | default(false) | bool)
+- name: Install the shared active-probe website for Gaming Hysteria
+  ansible.builtin.copy:
+    content: "{{ lookup('file', role_path ~ '/../../files/landing.html') }}"
+    dest: /var/www/ultra-site/index.html
+    owner: root
+    group: root
+    mode: "0644"
+  when: ultra_spec.role == 'bridge' or (ultra_spec.role == 'exit' and ultra_spec.gaming_enabled | default(false) | bool)
+- name: Inspect the public ingress certificate for bridge Gaming Hysteria
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ ultra_spec.primary_xhttp.server_name }}/fullchain.pem"
+  register: relay_bridge_ingress_fullchain
+  when:
+    - ultra_spec.role == 'bridge'
+    - ultra_spec.primary_xhttp is defined
+    - ultra_spec.primary_xhttp.published | default(true) | bool
+- name: Inspect the public ingress private key for bridge Gaming Hysteria
+  ansible.builtin.stat:
+    path: "/etc/letsencrypt/live/{{ ultra_spec.primary_xhttp.server_name }}/privkey.pem"
+  register: relay_bridge_ingress_privkey
+  when:
+    - ultra_spec.role == 'bridge'
+    - ultra_spec.primary_xhttp is defined
+    - ultra_spec.primary_xhttp.published | default(true) | bool
+- name: Copy the public ingress certificate for bridge Gaming Hysteria
+  ansible.builtin.copy:
+    remote_src: true
+    src: "/etc/letsencrypt/live/{{ ultra_spec.primary_xhttp.server_name }}/{{ item.src }}"
+    dest: "/etc/ultra-relay/ingress-{{ item.dest }}"
+    owner: ultra-relay
+    group: ultra-relay
+    mode: "0600"
+  loop:
+    - { src: fullchain.pem, dest: fullchain.pem }
+    - { src: privkey.pem, dest: privkey.pem }
+  when:
+    - ultra_spec.role == 'bridge'
+    - ultra_spec.primary_xhttp is defined
+    - ultra_spec.primary_xhttp.published | default(true) | bool
+    - relay_bridge_ingress_fullchain.stat.exists | default(false)
+    - relay_bridge_ingress_privkey.stat.exists | default(false)
+  no_log: true
+  diff: false
 - name: Install the relay specification
   ansible.builtin.copy:
     content: "{{ ultra_spec | to_nice_json(preprocess_unsafe=False) }}\n"
@@ -142,6 +207,58 @@
       loop:
         - /etc/ultra-relay/fullchain.pem
         - /etc/ultra-relay/privkey.pem
+- name: Bound the TCP write queue on dedicated exits
+  when: ultra_spec.role == 'exit'
+  block:
+    - name: Persist the Exit TCP not-sent low-water mark
+      ansible.builtin.copy:
+        content: "net.ipv4.tcp_notsent_lowat = 131072\n"
+        dest: /etc/sysctl.d/90-ultra-exit-tcp.conf
+        owner: root
+        group: root
+        mode: "0644"
+    - name: Read the live Exit TCP not-sent low-water mark
+      ansible.builtin.command:
+        argv: [sysctl, -n, net.ipv4.tcp_notsent_lowat]
+      register: relay_exit_tcp_notsent_lowat
+      changed_when: false
+      check_mode: false
+    - name: Apply the Exit TCP not-sent low-water mark
+      ansible.builtin.command:
+        argv: [sysctl, -p, /etc/sysctl.d/90-ultra-exit-tcp.conf]
+      changed_when: true
+      when:
+        - not ansible_check_mode
+        - relay_exit_tcp_notsent_lowat.stdout != '131072'
+    - name: Report live Exit TCP drift in check mode
+      ansible.builtin.debug:
+        msg: The live Exit TCP not-sent low-water mark would be set to 131072.
+      changed_when: relay_exit_tcp_notsent_lowat.stdout != '131072'
+      when: ansible_check_mode
+- name: Install and configure the Exit Nginx front door
+  when: ultra_spec.role == 'exit'
+  block:
+    - name: Install Nginx for the Exit front door
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+    - name: Raise Nginx worker capacity on the Exit
+      ansible.builtin.include_role:
+        name: nginx_capacity
+    - name: Install managed Exit Nginx configuration
+      ansible.builtin.template:
+        src: exit-front-door.conf.j2
+        dest: /etc/nginx/conf.d/ultra-exit-front-door.conf
+        owner: root
+        group: root
+        mode: "0644"
+      register: relay_exit_nginx_config
+    - name: Validate Exit Nginx configuration
+      ansible.builtin.command:
+        argv: [nginx, -t]
+      changed_when: false
 - name: Install the relay service definition
   ansible.builtin.template:
     src: ultra-relay.service.j2
@@ -180,6 +297,49 @@
     - ultra_spec.role == 'exit'
     - relay_ufw.stat.exists
     - "'Status: active' in relay_ufw_status.stdout | default('')"
+- name: Allow the bridge to reach the gaming QUIC tunnel on an enabled guest firewall
+  ansible.builtin.command:
+    argv:
+      - /usr/sbin/ufw
+      - allow
+      - from
+      - "{{ ultra_bridge_ipv4 }}"
+      - to
+      - any
+      - port
+      - "{{ ultra_spec.vless_port | string }}"
+      - proto
+      - udp
+  register: relay_gaming_firewall_rule
+  changed_when: "'Skipping' not in relay_gaming_firewall_rule.stdout"
+  when:
+    - ultra_spec.role == 'exit'
+    - ultra_spec.gaming_enabled | default(false) | bool
+    - relay_ufw.stat.exists
+    - "'Status: active' in relay_ufw_status.stdout | default('')"
+- name: Remove the bridge gaming QUIC tunnel rule when Gaming is disabled
+  ansible.builtin.command:
+    argv:
+      - /usr/sbin/ufw
+      - --force
+      - delete
+      - allow
+      - from
+      - "{{ ultra_bridge_ipv4 }}"
+      - to
+      - any
+      - port
+      - "{{ ultra_spec.vless_port | string }}"
+      - proto
+      - udp
+  register: relay_gaming_firewall_delete
+  when:
+    - ultra_spec.role == 'exit'
+    - not (ultra_spec.gaming_enabled | default(false) | bool)
+    - relay_ufw.stat.exists
+    - "'Status: active' in relay_ufw_status.stdout | default('')"
+    - relay_ufw_status.stdout is search(ultra_spec.vless_port | string ~ '/udp[ ]+ALLOW IN[ ]+' ~ ultra_bridge_ipv4)
+  changed_when: relay_gaming_firewall_delete.rc == 0
 - name: Allow managed public bridge ports on an enabled guest firewall
   ansible.builtin.command:
     argv: [/usr/sbin/ufw, allow, "{{ item | string }}/tcp"]
@@ -190,6 +350,17 @@
     - ultra_spec.role == 'bridge'
     - relay_ufw.stat.exists
     - "'Status: active' in relay_ufw_status.stdout | default('')"
+- name: Allow public Gaming Hysteria2 on the primary ingress port
+  ansible.builtin.command:
+    argv: [/usr/sbin/ufw, allow, "{{ ultra_spec.primary_xhttp.port | string }}/udp"]
+  register: relay_public_gaming_firewall
+  changed_when: "'Skipping' not in relay_public_gaming_firewall.stdout"
+  when:
+    - ultra_spec.role == 'bridge'
+    - ultra_spec.primary_xhttp is defined
+    - ultra_spec.primary_xhttp.published | default(true) | bool
+    - relay_ufw.stat.exists
+    - "'Status: active' in relay_ufw_status.stdout | default('')"
 - name: Apply relay changes before verification
   ansible.builtin.meta: flush_handlers
 - name: Ensure the relay is enabled and running
@@ -198,6 +369,47 @@
     enabled: true
     state: started
     daemon_reload: true
+- name: Ensure Nginx is enabled and running after the relay
+  ansible.builtin.systemd_service:
+    name: nginx.service
+    enabled: true
+    state: started
+  when: ultra_spec.role == 'exit'
+- name: Wait for the Exit admission and website listeners before Nginx activation
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: "{{ (ultra_spec.vless_port | int) + item }}"
+    timeout: 30
+  loop: [1, 2, 3]
+  when: ultra_spec.role == 'exit'
+- name: Reload Nginx with its validated managed Exit configuration
+  ansible.builtin.systemd_service:
+    name: nginx.service
+    state: reloaded
+  when: ultra_spec.role == 'exit'
+- name: Wait for the activated Exit HTTPS listener
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: "{{ ultra_spec.vless_port | int }}"
+    timeout: 30
+  when: ultra_spec.role == 'exit'
+- name: Hash the activated Exit ingress configuration
+  ansible.builtin.stat:
+    path: /etc/nginx/conf.d/ultra-exit-front-door.conf
+    follow: false
+    checksum_algorithm: sha256
+  register: relay_exit_ingress_contract
+  when: ultra_spec.role == 'exit'
+- name: Record the activated Exit ingress contract
+  ansible.builtin.copy:
+    content: >-
+      {{ {'version': 1, 'role': 'exit', 'config_path': '/etc/nginx/conf.d/ultra-exit-front-door.conf',
+          'config_sha256': relay_exit_ingress_contract.stat.checksum} | to_json(preprocess_unsafe=False) }}
+    dest: /etc/ultra-relay/ingress-contract.json
+    owner: root
+    group: root
+    mode: "0600"
+  when: ultra_spec.role == 'exit'
 - name: Report exit identity
   when: ultra_spec.role == 'exit'
   block:

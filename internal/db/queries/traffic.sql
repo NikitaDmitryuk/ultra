@@ -1,15 +1,3 @@
--- name: InsertTrafficSample :exec
-INSERT INTO traffic_stats(user_uuid, collected_at, uplink_bytes, downlink_bytes,exit_tag)
-VALUES($1, $2, $3, $4,$5);
-
--- name: UpsertMonthlyTraffic :exec
-INSERT INTO monthly_traffic(user_uuid, year, month, uplink_bytes, downlink_bytes, updated_at)
-VALUES($1, $2, $3, $4, $5, NOW())
-ON CONFLICT(user_uuid, year, month) DO UPDATE SET
-  uplink_bytes = monthly_traffic.uplink_bytes + EXCLUDED.uplink_bytes,
-  downlink_bytes = monthly_traffic.downlink_bytes + EXCLUDED.downlink_bytes,
-  updated_at = NOW();
-
 -- name: GetMonthlyAll :many
 SELECT user_uuid, year, month, uplink_bytes, downlink_bytes
 FROM monthly_traffic WHERE year=$1 AND month=$2 ORDER BY user_uuid;
@@ -55,10 +43,3 @@ FROM traffic_hourly WHERE user_uuid=$1 AND bucket_start>=NOW()-$2::interval GROU
 -- name: TrafficTimeline1d :many
 SELECT (date_trunc('day', bucket_start AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS bucket_start,COALESCE(SUM(uplink_bytes),0)::bigint AS uplink_bytes,COALESCE(SUM(downlink_bytes),0)::bigint AS downlink_bytes
 FROM traffic_hourly WHERE user_uuid=$1 AND bucket_start>=NOW()-$2::interval GROUP BY 1 ORDER BY 1;
-
--- name: UpsertDailyRouteTraffic :exec
-INSERT INTO daily_route_traffic(user_uuid,day,exit_tag,uplink_bytes,downlink_bytes)
-VALUES($1,$2,$3,$4,$5)
-ON CONFLICT(user_uuid,day,exit_tag) DO UPDATE SET
- uplink_bytes=daily_route_traffic.uplink_bytes+EXCLUDED.uplink_bytes,
- downlink_bytes=daily_route_traffic.downlink_bytes+EXCLUDED.downlink_bytes;

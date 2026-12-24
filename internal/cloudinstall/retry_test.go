@@ -206,7 +206,6 @@ path.chmod(0o600)
 		BridgeIPv4: "192.0.2.1",
 		Spec: config.Spec{
 			Role:          config.RoleExit,
-			MimicPreset:   "steamlike",
 			ListenAddress: "0.0.0.0",
 			VLESSPort:     8443,
 			Exit:          config.ExitTunnelSpec{TunnelUUID: "11111111-2222-3333-4444-555555555555"},

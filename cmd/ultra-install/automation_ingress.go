@@ -236,7 +236,7 @@ func applyConfiguredIngress(file, action string) error {
 	if err != nil {
 		return err
 	}
-	lockDirectory, err := freezeBootstrapExecution(p, directory, stateRoot)
+	lockDirectory, err := freezeLifecycleExecution(p, directory, stateRoot)
 	if err != nil {
 		return err
 	}

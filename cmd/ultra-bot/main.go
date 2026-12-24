@@ -201,12 +201,16 @@ func main() {
 		shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stop()
 		if err = srv.Shutdown(shutdown); err != nil {
-			_ = srv.Close()
+			if closeErr := srv.Close(); closeErr != nil {
+				log.Warn("close HTTP server after shutdown error", "err", closeErr)
+			}
 		}
-	case <-serverErrors:
-		log.Error("required HTTP listener failed")
+	case listenerErr := <-serverErrors:
+		log.Error("required HTTP listener failed", "err", listenerErr)
 		cancel()
-		_ = srv.Close()
+		if err := srv.Close(); err != nil {
+			log.Warn("close HTTP server after listener failure", "err", err)
+		}
 		os.Exit(1)
 	}
 }

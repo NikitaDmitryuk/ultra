@@ -43,7 +43,7 @@ def validate_pair(directory, requirements):
     manifest = json.loads(regular(directory / 'release-manifest.json'))
     assert manifest['schema_version'] == 1 and re.fullmatch('[0-9a-f]{40}', manifest['source_commit']), 'runtime provenance invalid'
     rows = manifest['assets']
-    assert len(rows) == 14 and len({row['name'] for row in rows}) == 14, 'runtime manifest incomplete'
+    assert len(rows) == 15 and len({row['name'] for row in rows}) == 15, 'runtime manifest incomplete'
     checksums = regular(directory / 'checksums.txt')
     checksum_rows = {}
     for line in checksums.decode().splitlines():
@@ -82,7 +82,9 @@ def main():
     parser.add_argument('--output', required=True)
     arguments = parser.parse_args()
     offline = os.environ.get('ULTRA_VERIFIED_RUNTIME_DIR')
-    if offline:
+    if os.environ.get('ULTRA_BUILD_OFFLINE') == '1':
+        subprocess.run([sys.executable, str(ROOT / 'scripts/build-ansible-runtime.py'), '--architecture', arguments.architecture, '--output', arguments.output], check=True)
+    elif offline:
         directory = Path(offline)
         validate_pair(directory, ROOT / 'deploy/ansible/requirements.txt')
         output = Path(arguments.output)

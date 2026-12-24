@@ -1,50 +1,44 @@
-# [PROJECT_NAME] Constitution
-<!-- Example: Spec Constitution, TaskFlow Constitution, etc. -->
+# Ultra Constitution
 
 ## Core Principles
 
-### [PRINCIPLE_1_NAME]
-<!-- Example: I. Library-First -->
-[PRINCIPLE_1_DESCRIPTION]
-<!-- Example: Every feature starts as a standalone library; Libraries must be self-contained, independently testable, documented; Clear purpose required - no organizational-only libraries -->
+### I. Производительность горячего пути прежде всего
+Клиентский трафик (клиент → bridge → exit) — единственный путь, где важны
+миллисекунды. Изменения этого пути требуют измеримого базлайна до и после.
+Любой лишний хоп, лишний хендшейк или фоновая активность на узле — дефект.
 
-### [PRINCIPLE_2_NAME]
-<!-- Example: II. CLI Interface -->
-[PRINCIPLE_2_DESCRIPTION]
-<!-- Example: Every library exposes functionality via CLI; Text in/out protocol: stdin/args → stdout, errors → stderr; Support JSON + human-readable formats -->
+### II. Цензуроустойчивость — обязательный критерий приёмки
+Публичный вход в РФ должен выдерживать актуальные методы ТСПУ: активные пробы,
+поведенческий анализ, ограничение параллельных TLS-сессий. Изменения публичного
+входа оцениваются по данным измеримых источников (тестбеды, обзоры блокировок),
+а не по интуиции. Требования ТСПУ-волны 2026: короткие сессии живут длинных,
+одна мультиплексированная сессия живёт параллельных, fallback-ответ на чужую
+пробу должен быть неотличим от обычного сайта.
 
-### [PRINCIPLE_3_NAME]
-<!-- Example: III. Test-First (NON-NEGOTIABLE) -->
-[PRINCIPLE_3_DESCRIPTION]
-<!-- Example: TDD mandatory: Tests written → User approved → Tests fail → Then implement; Red-Green-Refactor cycle strictly enforced -->
+### III. Узлы минимальны и автономны
+Серверы 1–2 vCPU / 1–2 ГБ RAM. Каждый лимит должен быть явно задан (systemd
+MemoryMax/GOMEMLIMIT), каждая фоновая задача — оправдана измерением. Relay
+продолжает обслуживать трафик при недоступности БД и управляющего контура.
 
-### [PRINCIPLE_4_NAME]
-<!-- Example: IV. Integration Testing -->
-[PRINCIPLE_4_DESCRIPTION]
-<!-- Example: Focus areas requiring integration tests: New library contract tests, Contract changes, Inter-service communication, Shared schemas -->
+### IV. Одна схема хранения на задачу
+Учёт и транзакции — pgx/SQLC. Схема принадлежит нумерованным миграциям.
+Новые ORM и хранилища не добавляются; дублирующие слои доступа удаляются.
 
-### [PRINCIPLE_5_NAME]
-<!-- Example: V. Observability, VI. Versioning & Breaking Changes, VII. Simplicity -->
-[PRINCIPLE_5_DESCRIPTION]
-<!-- Example: Text I/O ensures debuggability; Structured logging required; Or: MAJOR.MINOR.BUILD format; Or: Start simple, YAGNI principles -->
+### V. Проверки обязательны (NON-NEGOTIABLE)
+`make harness-check`, `go test`, ansible-lint — минимальный набор. Изменения
+конфигурации Xray валидируются `ValidateJSON`. Изменения производительности
+документируются числами базлайна. Не называть `make test` без DATABASE_URL
+полной проверкой БД.
 
-## [SECTION_2_NAME]
-<!-- Example: Additional Constraints, Security Requirements, Performance Standards, etc. -->
+### VI. Эксплуатационная безопасность
+Реальные адреса, домены, ID и тарифы не попадают в tracked-файлы и примеры
+(RFC 5737, example.com). Секреты — только в .env и приватных ключах. Операции
+на рабочих узлах (установка, firewall, сертификаты) — только по явному
+поручению задачи.
 
-[SECTION_2_CONTENT]
-<!-- Example: Technology stack requirements, compliance standards, deployment policies, etc. -->
+## Quality Gates
 
-## [SECTION_3_NAME]
-<!-- Example: Development Workflow, Review Process, Quality Gates, etc. -->
-
-[SECTION_3_CONTENT]
-<!-- Example: Code review requirements, testing gates, deployment approval process, etc. -->
-
-## Governance
-<!-- Example: Constitution supersedes all other practices; Amendments require documentation, approval, migration plan -->
-
-[GOVERNANCE_RULES]
-<!-- Example: All PRs/reviews must verify compliance; Complexity must be justified; Use [GUIDANCE_FILE] for runtime development guidance -->
-
-**Version**: [CONSTITUTION_VERSION] | **Ratified**: [RATIFICATION_DATE] | **Last Amended**: [LAST_AMENDED_DATE]
-<!-- Example: Version: 2.1.1 | Ratified: 2025-06-13 | Last Amended: 2025-07-16 -->
+- Изменение горячего пути: базлайн до/после в задаче, иначе ревью отклоняется.
+- Новая зависимость: обоснование, почему стандартная библиотека или pgx
+  недостаточны, и план сопровождения при архивации upstream.
+- Каждая user story в спеке независимо тестируема и демонстрируема.

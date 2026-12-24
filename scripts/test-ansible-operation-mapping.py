@@ -14,18 +14,23 @@ spec.loader.exec_module(controller)
 
 class OperationMappingTests(unittest.TestCase):
     def test_every_operation_resolves_to_one_existing_implementation(self):
-        self.assertEqual(len(controller.OPERATIONS), 29)
+        self.assertEqual(len(controller.OPERATIONS), 30)
         self.assertEqual(set(controller.PLAYBOOKS), controller.OPERATIONS)
         selected = {controller.operation_playbook(op) for op in controller.OPERATIONS}
-        self.assertEqual(len(selected), 27)
+        self.assertEqual(len(selected), 28)
+        self.assertNotIn(controller.GAMING_EXIT_PLAYBOOK, selected)
+        selected.add(controller.GAMING_EXIT_PLAYBOOK)
         retired = {
             'commit-release.yml', 'publish-release.yml', 'verify-release.yml',
         }
         current = {path.name for path in (SOURCE / 'playbooks').glob('*.yml')}
+        # Local synthetic staging is intentionally not a controller operation.
+        self.assertIn('clean-reinstall-stage.yml', current)
+        current.remove('clean-reinstall-stage.yml')
         self.assertFalse(retired & current, 'retired runtime playbooks must not be shipped')
         self.assertEqual(selected, current)
         for operation in ('upgrade', 'rollback', 'commit-release',
-                          'publish-release', 'verify-release', 'rebuild-retained-primary',
+                          'publish-release', 'verify-release', 'configure-exit-gaming', 'rebuild-retained-primary',
                           'rebuild-retained-bridge', 'inspect-upgrade'):
             with self.assertRaisesRegex(ValueError, 'unsupported_operation'):
                 controller.operation_playbook(operation)

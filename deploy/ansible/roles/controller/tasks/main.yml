@@ -1,4 +1,6 @@
 ---
+- name: Check legacy automatic release units before controller changes
+  ansible.builtin.import_tasks: retire-auto-upgrade.yml
 - name: Require an immutable controller release directory
   ansible.builtin.assert:
     that:
@@ -19,5 +21,3 @@
     enabled: true
     state: started
     daemon_reload: true
-- name: Retire the previously installed automatic release timer
-  ansible.builtin.import_tasks: retire-auto-upgrade.yml

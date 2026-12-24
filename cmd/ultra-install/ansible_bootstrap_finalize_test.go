@@ -60,29 +60,19 @@ result=pathlib.Path(variables['ultra_result_file']); result.write_text(json.dump
 				t.Fatal(err)
 			}
 			defer release()
-			p := &installplan.InstallPlan{Bridge: installplan.BridgeConfig{SSHHost: "192.0.2.1"}}
-			err = applyReservedBootstrap(
-				ctx,
-				context.Background(),
-				p,
-				map[string]any{"all": map[string]any{}},
-				nil,
-				directory,
-				root,
-				root,
-				python,
-				stub,
-				"human",
-				release,
-			)
-			if err == nil {
+			p := &installplan.InstallPlan{}
+			if err = markBootstrapVerified(directory); err != nil {
+				t.Fatal(err)
+			}
+			_, finalizationErr := resumeBootstrapFinalization(ctx, p, directory, root, python, stub)
+			if finalizationErr == nil {
 				t.Fatal("finalization fault reported success")
 			}
 			operations, err := os.ReadFile(filepath.Join(root, "operations"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(operations) != "bootstrap:\nlifecycle:released\n" {
+			if string(operations) != "lifecycle:released\n" {
 				t.Fatalf("verified fleet was rolled back: %s", operations)
 			}
 			if err = os.Remove(faultPath); err != nil {
@@ -96,8 +86,13 @@ result=pathlib.Path(variables['ultra_result_file']); result.write_text(json.dump
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Count(string(operations), "bootstrap:") != 1 || strings.Contains(string(operations), "rollback") {
-				t.Fatalf("retry reapplied/rolled back fleet: %s", operations)
+			wantReleaseCalls := 1
+			if fault == "release-reply" {
+				wantReleaseCalls = 2
+			}
+			if strings.Count(string(operations), "lifecycle:released") != wantReleaseCalls ||
+				strings.Contains(string(operations), "rollback") {
+				t.Fatalf("retry repeated/rolled back fleet finalization: %s", operations)
 			}
 			completed, err := os.ReadFile(filepath.Join(root, "attempt.json"))
 			if err != nil || !strings.Contains(string(completed), `"complete":true`) {

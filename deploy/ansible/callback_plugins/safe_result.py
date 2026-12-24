@@ -9,6 +9,7 @@ import time
 from ansible.plugins.callback import CallbackBase
 
 INGRESS_FAILURE_CODES = {
+    'experimental_retirement_full_refresh_proof_unavailable',
     'ingress_tls_hostname_mismatch',
     'ingress_tls_certificate_verification_failed',
     'ingress_tls_listener_unavailable',

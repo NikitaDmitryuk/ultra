@@ -6,19 +6,179 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
+	xraystats "github.com/xtls/xray-core/features/stats"
 )
+
+type shutdownRunner struct {
+	*testRuntimeRunner
+	state      *runtimestate.Store
+	transfer   runtimestate.Transfer
+	closeState bool
+	closeErr   error
+}
+
+func (r *shutdownRunner) ConfigureAccounting(s *runtimestate.Store, users []auth.User) error {
+	r.state = s
+	return r.testRuntimeRunner.ConfigureAccounting(s, users)
+}
+func (r *shutdownRunner) ReloadReason(raw []byte, reason string) error {
+	if err := r.testRuntimeRunner.ReloadReason(raw, reason); err != nil {
+		return err
+	}
+	var err error
+	r.transfer, err = r.state.BeginTransfer(context.Background(), "account", "a", 1)
+	return err
+}
+func (r *shutdownRunner) Close() error {
+	r.transfer.Complete(false)
+	if r.closeState {
+		_ = r.state.Close()
+	}
+	return errors.Join(r.testRuntimeRunner.Close(), r.closeErr)
+}
+func (r *shutdownRunner) GetStatsManager() xraystats.Manager                  { return nil }
+func (r *shutdownRunner) DrainAccountTraffic() map[string]map[string][2]int64 { return nil }
+func (r *shutdownRunner) ProbeExit(context.Context, exits.Node, []string) exits.Health {
+	return exits.Health{}
+}
+func (r *shutdownRunner) ProbeGamingExit(context.Context, exits.Node, []string) exits.Health {
+	return exits.Health{}
+}
+
+func TestBridgeStartupFailureClosesRunnerBeforeState(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	r, _, payload := runtimeFixture(t)
+	r.spec.Database = &config.DatabaseSpec{DSN: "unused"}
+	r.spec.AdminListen = listener.Addr().String()
+	payload.Fingerprint = runtimeFingerprint(r.spec)
+	path := filepath.Join(t.TempDir(), "state.db")
+	state, err := runtimestate.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = state.SaveSnapshot(runtimestate.Snapshot{Revision: 1, ConfirmedAt: time.Now(), Payload: raw}, payload.Limits); err != nil {
+		t.Fatal(err)
+	}
+	if err = state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runner := &shutdownRunner{testRuntimeRunner: &testRuntimeRunner{}}
+	done := make(chan error, 1)
+	go func() {
+		done <- runBridge(context.Background(), r.spec, "unused", path, "token", runner, "error", r.log, bridgeOptions{CacheOnly: true})
+	}()
+	select {
+	case err = <-done:
+		if err == nil || !runner.closed || len(runner.configs) == 0 {
+			t.Fatalf("startup cleanup: err=%v runner=%+v", err, runner.testRuntimeRunner)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup cleanup blocked on active transfer")
+	}
+}
+
+func TestBridgeFinalCheckpointEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		closeState bool
+		closedOnly bool
+		closeErr   error
+	}{
+		{name: "success"},
+		{name: "checkpoint failure", closeState: true},
+		{name: "diagnostics only", closedOnly: true},
+		{name: "proxy close failure", closeErr: errors.New("fixture close failure")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testBridgeFinalCheckpointEvidence(t, tc.closeState, tc.closedOnly, tc.closeErr)
+		})
+	}
+}
+
+func testBridgeFinalCheckpointEvidence(t *testing.T, closeState, closedOnly bool, closeErr error) {
+	t.Helper()
+	r, _, payload := runtimeFixture(t)
+	r.spec.Database = &config.DatabaseSpec{DSN: "unused"}
+	payload.Fingerprint = runtimeFingerprint(r.spec)
+	path := filepath.Join(t.TempDir(), "state.db")
+	state, err := runtimestate.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = state.SaveSnapshot(runtimestate.Snapshot{Revision: 1, ConfirmedAt: time.Now(), Payload: raw}, payload.Limits); err != nil {
+		t.Fatal(err)
+	}
+	if err = state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if closedOnly {
+		path = filepath.Join(t.TempDir(), "missing.db")
+	}
+	runner := &shutdownRunner{testRuntimeRunner: &testRuntimeRunner{}, closeState: closeState, closeErr: closeErr}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	checkpointed := false
+	err = runBridge(ctx, r.spec, "unused", path, "", runner, "error", r.log, bridgeOptions{CacheOnly: true, checkpointed: &checkpointed})
+	if closeState && (err == nil || !strings.Contains(err.Error(), "final stats checkpoint failed")) {
+		t.Fatalf("checkpoint error not propagated: %v", err)
+	}
+	if closeErr != nil && (err == nil || !strings.Contains(err.Error(), "proxy shutdown failed")) {
+		t.Fatalf("proxy shutdown error not propagated: %v", err)
+	}
+	if !closeState && closeErr == nil && err != nil {
+		t.Fatal(err)
+	}
+	if checkpointed != (!closeState && !closedOnly && closeErr == nil) {
+		t.Fatalf("unexpected final checkpoint evidence: %t", checkpointed)
+	}
+}
+
+func TestCloseServerWhenBridgeContextEnds(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(listener) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	closeServerWhenDone(ctx, server)
+	cancel()
+	select {
+	case err := <-serveDone:
+		if !errors.Is(err, http.ErrServerClosed) {
+			t.Fatalf("Serve after bridge cancellation: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("HTTP listener remained open after bridge cancellation")
+	}
+}
 
 func TestRecoveryReceiptFreshness(t *testing.T) {
 	now := time.Unix(1800000000, 0)
@@ -178,10 +338,6 @@ func runtimeFixture(t *testing.T) (*bridgeRuntime, *testRuntimeRunner, runtimeSn
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	now := time.Now().UTC()
-	strat, e := mimic.New("apijson")
-	if e != nil {
-		t.Fatal(e)
-	}
 	spec := &config.Spec{
 		Role:          config.RoleBridge,
 		DevMode:       true,
@@ -194,7 +350,6 @@ func runtimeFixture(t *testing.T) (*bridgeRuntime, *testRuntimeRunner, runtimeSn
 		state:        store,
 		runner:       runner,
 		spec:         spec,
-		strategy:     strat,
 		logLevel:     "error",
 		log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		now:          func() time.Time { return now },
@@ -378,5 +533,70 @@ func TestRuntimeFailoverDoesNotWaitForControlRefresh(t *testing.T) {
 		if user.EffectiveExitID != "b" {
 			t.Fatal("unhealthy preferred exit retained", user.EffectiveExitID)
 		}
+	}
+}
+
+// Exercise the production reconciliation loop with a deterministic clock and
+// signals. The authoritative read is substituted so no PostgreSQL is needed.
+func TestRuntimeRefreshLoopRenewsUnchangedStateAndObservesWake(t *testing.T) {
+	r, runner, payload := runtimeFixture(t)
+	now := r.now().Add(-2 * time.Hour)
+	initial := now
+	r.now = func() time.Time { return now }
+	commitFixture(t, r, payload)
+	reloads := len(runner.configs)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wake := make(chan struct{}, 1)
+	ticks := make(chan time.Time, 1)
+	calls := 0
+	r.refreshLoop(ctx, wake, ticks, func(context.Context) error {
+		calls++
+		switch calls {
+		case 1:
+			// A successful periodic confirmation of identical data must renew
+			// the lease without restarting the core.
+			now = initial.Add(time.Hour)
+			commitFixture(t, r, payload)
+			if !r.confirmed.Equal(now) || len(runner.configs) != reloads {
+				t.Fatal("unchanged confirmation failed to renew without reload")
+			}
+			ticks <- now
+		case 2:
+			// An external change discovered by the next periodic read.
+			payload.Users = nil
+			commitFixture(t, r, payload)
+			if len(r.users) != 0 {
+				t.Fatal("periodic refresh missed external user removal")
+			}
+			wake <- struct{}{}
+		case 3:
+			// Even with the same spec, a wake must read authoritative state.
+			confirmed := r.confirmed
+			now = now.Add(10 * time.Minute)
+			r.setError("database_refresh_failed")
+			if !r.confirmed.Equal(confirmed) {
+				t.Fatal("database error extended lease")
+			}
+			ticks <- now
+			return errors.New("database unavailable")
+		case 4:
+			now = now.Add(10 * time.Minute)
+			commitFixture(t, r, payload)
+			if !r.online || !r.confirmed.Equal(now) {
+				t.Fatal("refresh did not recover and renew lease")
+			}
+			cancel()
+		default:
+			t.Fatal("unexpected refresh after cancellation")
+		}
+		return nil
+	})
+	if calls != 4 {
+		t.Fatalf("got %d refreshes, want 4", calls)
+	}
+	saved, err := r.state.LoadSnapshot()
+	if err != nil || !saved.ConfirmedAt.Equal(now) {
+		t.Fatal("renewed lease not persisted", saved, err)
 	}
 }

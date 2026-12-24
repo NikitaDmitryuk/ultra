@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,18 +34,31 @@ func bootstrapMutationStage(directory, stage string, generation int) string {
 }
 
 func readBootstrapGenerationInput(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
+	return readPrivateBootstrapInput(path, 1<<20)
+}
+
+func readPrivateBootstrapInput(path string, limit int64) ([]byte, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 1<<20 {
+	defer file.Close() //nolint:errcheck
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > limit {
 		return nil, errors.New("bootstrap_generation_input_invalid")
 	}
 	owner, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || owner.Uid != uint32(os.Geteuid()) {
 		return nil, errors.New("bootstrap_generation_input_invalid")
 	}
-	return os.ReadFile(path)
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errors.New("bootstrap_generation_input_invalid")
+	}
+	return data, nil
 }
 
 // The operation lease is held by the transaction caller. A generation advances
@@ -165,7 +179,7 @@ func bootstrapMutationSource(directory, stage string) (string, error) {
 		} else if !os.IsNotExist(anchorErr) {
 			return "", anchorErr
 		}
-		return filepath.Join(directory, "apply"), nil
+		return anchor, nil
 	} else if err != nil {
 		return "", err
 	}

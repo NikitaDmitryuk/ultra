@@ -74,6 +74,23 @@ def locked(path, uid=None):
         os.close(fd)
 
 
+def lifecycle_admission(directory):
+    # Called under infrastructure.lock, never before obtaining the flock.
+    journal = directory / 'lifecycle.json'
+    if not os.path.lexists(journal):
+        require(not any(p.name.startswith('lifecycle-live-ping-release-')
+                        for p in directory.iterdir()), 'lifecycle_journal_invalid')
+        return
+    state = json.loads(read_private(journal))
+    require(isinstance(state, dict) and isinstance(state.get('id'), str)
+            and re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', state['id'])
+            and state.get('phase') in ('applying', 'checking', 'released'), 'lifecycle_journal_invalid')
+    if state['phase'] != 'released':
+        require(not os.path.lexists(directory / ('lifecycle-live-ping-release-' + state['id'] + '.json')),
+                'lifecycle_release_pending')
+    sync_directory(directory)
+
+
 def publication_prefix(path, raw):
     return '.dns-ownership-' + Path(path).name + '-' + sha(raw) + '-'
 
@@ -370,6 +387,7 @@ def operator(stage, accepted=''):
         stack.enter_context(locked(root / 'operator' / 'infrastructure.lock'))
         stack.enter_context(locked(root / 'infrastructure.lock'))
         for directory in (root, root / 'operator'):
+            lifecycle_admission(directory)
             # This narrow tool does not implement recovery-anchor authorization.
             # Refuse provisioned recovery admission rather than bypassing it.
             require(not any(os.path.lexists(directory / name) for name in

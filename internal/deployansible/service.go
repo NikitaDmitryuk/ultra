@@ -108,7 +108,7 @@ func (c Client) exchange(ctx context.Context, message Message) (Response, error)
 	// A raw terminal receipt may precede its cleanup proof by a short window.
 	// Only job observations may continue polling this exact nonterminal reply;
 	// lifecycle actions and all other errors retain their existing semantics.
-	pendingCleanup := (message.Action == "submit" || message.Action == "status") &&
+	pendingCleanup := (message.Action == "submit" || message.Action == "status" || message.Action == "configure-status") &&
 		response.State == "running" && response.Code == "execution_uncertain_reconciliation_required"
 	if response.Code != "" && !pendingCleanup {
 		closeInputs(outputs)
@@ -149,6 +149,18 @@ func (c Client) Ready(ctx context.Context) error {
 	return &ReadinessError{code: code, cause: err}
 }
 
+// GamingReady positively confirms wire support as well as lifecycle readiness.
+func (c Client) GamingReady(ctx context.Context) error {
+	response, err := c.exchange(ctx, Message{Action: "gaming-ready"})
+	if err != nil {
+		return err
+	}
+	if response.State != "ready" {
+		return errors.New("gaming configuration unavailable")
+	}
+	return nil
+}
+
 // ConfigurationTerminal reads the durable receipt, including terminal failures
 // whose diagnostic code makes exchange return an error alongside the response.
 func (c Client) ConfigurationTerminal(ctx context.Context, id string) (bool, error) {
@@ -164,6 +176,54 @@ func (c Client) ConfigurationTerminal(ctx context.Context, id string) (bool, err
 		}
 		return false, errors.New("configuration receipt unavailable")
 	}
+}
+
+type ConfigurationState string
+
+const (
+	ConfigurationUnknown   ConfigurationState = ""
+	ConfigurationMissing   ConfigurationState = "missing"
+	ConfigurationPending   ConfigurationState = "pending"
+	ConfigurationSucceeded ConfigurationState = "succeeded"
+	ConfigurationFailed    ConfigurationState = "failed"
+)
+
+// ConfigurationSettled observes the controller's receipt without redispatching.
+// Only the controller can establish absence or terminal execution.
+func (c Client) ConfigurationSettled(ctx context.Context, id string) (ConfigurationState, Result) {
+	response, err := c.exchange(ctx, Message{Action: "configure-status", ID: id})
+	return configurationState(response, err)
+}
+
+// SubmitExitConfiguration leaves execution with the controller and returns
+// immediately after the receipt is durably prepared.
+func (c Client) SubmitExitConfiguration(ctx context.Context, id, binary string, request ExitRequest) (ConfigurationState, Result) {
+	response, err := c.exchange(ctx, Message{Action: "submit", ID: id, Binary: binary, Request: &request})
+	if response.Code == "exit_preparation_failed" {
+		// Preparation did not publish a dispatchable job.
+		return ConfigurationFailed, Result{}
+	}
+	return configurationState(response, err)
+}
+
+func configurationState(response Response, err error) (ConfigurationState, Result) {
+	switch response.State {
+	case "failed":
+		// A proven terminal failure carries a diagnostic code, which exchange
+		// returns as an error alongside the response.
+		return ConfigurationFailed, Result{}
+	case "running", "queued":
+		return ConfigurationPending, Result{}
+	case "succeeded":
+		if err == nil {
+			return ConfigurationSucceeded, response.Result
+		}
+	case "missing":
+		if err == nil {
+			return ConfigurationMissing, Result{}
+		}
+	}
+	return ConfigurationUnknown, Result{}
 }
 
 func (c Client) ConfigureExit(ctx context.Context, id, binary string, request ExitRequest) (Result, error) {
@@ -379,13 +439,21 @@ func handleConnection(conn *net.UnixConn, state string, allowedUID uint32, gate 
 	if message.Action == "lifecycle-status" {
 		return Response{State: gate.phase()}
 	}
-	if message.Action == "ready" {
+	if message.Action == "ready" || message.Action == "gaming-ready" {
 		if gate.blocked() {
 			return Response{Code: "lifecycle_busy"}
 		}
 		return Response{State: "ready"}
 	}
 	switch message.Action {
+	case "live-ping-release-status", "live-ping-release", "live-ping-exclusive-admission-v2":
+		if uid != 0 {
+			return Response{Code: "controller_access_denied"}
+		}
+		// Neither the receipt nor a free flock excludes older independent root
+		// dispatchers. Do not advertise the stronger contract or allow the old
+		// rollout client to acquire/release based on the obsolete status API.
+		return Response{Code: "live_ping_legacy_dispatch_exclusion_unverified"}
 	case "lease-supersede":
 		if uid != 0 {
 			return Response{Code: "controller_access_denied"}
@@ -421,6 +489,11 @@ func handleConnection(conn *net.UnixConn, state string, allowedUID uint32, gate 
 		if len(inputs) == 1 {
 			existing = inputs[0]
 		}
+		// Submission and lease admission share the synchronous broker loop.
+		// Let committed Gaming jobs drain before a new lease can stop their dispatch.
+		if message.Action == "lease-applying" && jobID.MatchString(message.ID) && !gate.blocked() && gamingJobBlocksLease(state) {
+			return Response{Code: "infrastructure_busy"}
+		}
 		return gate.transitionWithLock(message.ID, phase, existing, message.Action == "lease-resume")
 	}
 	if message.Action == "submit" {
@@ -438,6 +511,26 @@ func handleConnection(conn *net.UnixConn, state string, allowedUID uint32, gate 
 	}
 	directory := filepath.Join(state, message.ID)
 	switch message.Action {
+	case "configure-status":
+		if info, err := os.Lstat(directory); os.IsNotExist(err) {
+			// A missing directory alone cannot prove quiescence if an old
+			// execution reservation survived its job inputs.
+			if err := executionAdmission(directory); err != nil {
+				return Response{Code: "execution_uncertain_reconciliation_required"}
+			}
+			return Response{State: "missing"}
+		} else if err != nil || !info.IsDir() || !ownedByProcess(info) || info.Mode().Perm()&0077 != 0 {
+			return Response{Code: "job_unavailable"}
+		}
+		if _, err := os.Lstat(filepath.Join(directory, "prepared")); os.IsNotExist(err) {
+			if err := executionAdmission(directory); err != nil {
+				return Response{Code: "execution_uncertain_reconciliation_required"}
+			}
+			// The controller never dispatches a job without this marker.
+			return Response{State: "missing"}
+		} else if err != nil {
+			return Response{Code: "job_unavailable"}
+		}
 	case "submit-replica", "stop-replica":
 		return Response{Code: "replication_no_longer_supported"}
 	case "submit":
@@ -524,6 +617,42 @@ func handleConnection(conn *net.UnixConn, state string, allowedUID uint32, gate 
 		return Response{Code: "receipt_unavailable"}
 	}
 	return projectControllerReceipt(directory, data, receipt)
+}
+
+func gamingJobBlocksLease(state string) bool {
+	entries, err := os.ReadDir(state)
+	if err != nil {
+		return true
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !jobID.MatchString(entry.Name()) {
+			continue
+		}
+		directory := filepath.Join(state, entry.Name())
+		if _, err := os.Lstat(filepath.Join(directory, "prepared")); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return true
+		}
+		// A Gaming job keeps the lifecycle lease blocked until a later
+		// non-Gaming request supersedes it: a raw receipt is not trusted
+		// evidence that the gaming apply window has fully closed.
+		var request ExitRequest
+		raw, err := os.ReadFile(filepath.Join(directory, "request.json"))
+		if err != nil || json.Unmarshal(raw, &request) != nil || request.Gaming != nil {
+			return true
+		}
+		// The retained receipt and execution evidence also cover completed jobs
+		// whose frozen bundle has been collected.
+		var receipt Receipt
+		if raw, err := os.ReadFile(filepath.Join(directory, "receipt.json")); err == nil && json.Unmarshal(raw, &receipt) == nil {
+			projected := projectControllerReceipt(directory, raw, receipt)
+			if projected.State == "succeeded" || projected.State == "failed" {
+				continue
+			}
+		}
+	}
+	return false
 }
 
 // A task receipt precedes systemd cleanup. Project terminal state only from

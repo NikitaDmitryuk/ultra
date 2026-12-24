@@ -25,10 +25,7 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
-	"github.com/NikitaDmitryuk/ultra/internal/realitykey"
-	"github.com/xtls/reality"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	_ "github.com/xtls/xray-core/main/distro/all"
@@ -132,25 +129,6 @@ func TestPublishedProfilesLocalTransfer(t *testing.T) {
 	alternate.StartTLS()
 	defer alternate.Close()
 	defer destination.Close()
-	camouflage := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) }))
-	camouflage.EnableHTTP2 = true
-	camouflage.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
-	camouflage.StartTLS()
-	defer camouflage.Close()
-	for alpn := range 3 {
-		key := fmt.Sprintf("%s example.com %d", camouflage.Listener.Addr().String(), alpn)
-		// Avoid metadata from a closed fixture if the OS reuses its TCP port.
-		reality.GlobalPostHandshakeRecordsLens.Delete(key)
-		reality.GlobalMaxCSSMsgCount.Delete(key)
-		t.Cleanup(func() {
-			reality.GlobalPostHandshakeRecordsLens.Delete(key)
-			reality.GlobalMaxCSSMsgCount.Delete(key)
-		})
-	}
-	keys, e := realitykey.Generate()
-	if e != nil {
-		t.Fatal(e)
-	}
 	certFile, keyFile := testCertificate(t)
 	s := bridgeSpecForAntiCensorTest()
 	s.DevMode = false
@@ -158,24 +136,17 @@ func TestPublishedProfilesLocalTransfer(t *testing.T) {
 	s.PublicHost = "127.0.0.1"
 	s.ListenAddress = "127.0.0.1"
 	s.VLESSPort = freePort(t)
-	s.Reality = RealitySpec{
-		PrivateKey:  keys.PrivateKey,
-		PublicKey:   keys.PublicKey,
-		Dest:        camouflage.Listener.Addr().String(),
-		ServerNames: []string{"example.com"},
-	}
-	s.AntiCensor = &AntiCensorSpec{PublicXHTTPPort: freePort(t)}
+	s.AntiCensor = nil
 	s.PublicXHTTPTLS = &PublicXHTTPTLSSpec{
 		Port:            freePort(t),
 		ServerName:      "example.com",
 		CertificateFile: certFile,
 		KeyFile:         keyFile,
 		Path:            "/test",
-		Mode:            "stream-up",
 	}
 	user := auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", Name: "test", IsActive: true, Kind: "vless"}
-	strat, _ := mimic.New("steamlike")
-	data, e := BuildBridgeXRayJSON(s, []auth.User{user}, nil, "", strat, "error")
+
+	data, e := BuildBridgeXRayJSON(s, []auth.User{user}, nil, "", "error")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -187,7 +158,6 @@ func TestPublishedProfilesLocalTransfer(t *testing.T) {
 		t.Fatal(e)
 	}
 	// Exercise the public transport independently of the separately tested exit selector.
-	server["inbounds"] = server["inbounds"].([]any)[:3]
 	freedom := localFreedomSettings("")
 	freedom["domainStrategy"] = "UseIP"
 	freedom["finalRules"] = []any{map[string]any{"action": "allow", "ip": []string{"127.0.0.0/8", "::1/128"}}}
@@ -200,10 +170,7 @@ func TestPublishedProfilesLocalTransfer(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer func() { _ = relay.Close() }()
-	// REALITY's first handshake can otherwise hit the detector's five-second
-	// polling interval before this fixture's three-second HTTP deadline.
-	waitAccountingRealityDetector(t, camouflage.Listener.Addr().String(), "example.com")
-	for _, port := range []int{s.VLESSPort, s.AntiCensor.PublicXHTTPPort, s.PublicXHTTPTLS.Port} {
+	for _, port := range []int{s.PublicXHTTPTLS.Port} {
 		deadline := time.Now().Add(time.Second)
 		for {
 			c, e := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 50*time.Millisecond)
@@ -221,13 +188,13 @@ func TestPublishedProfilesLocalTransfer(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if len(profiles) != 3 {
-		t.Fatal(len(profiles))
+	if len(profiles) != 1 || profiles[0].ID != "primary_xhttp_tls" {
+		t.Fatalf("profiles = %#v, want the published XHTTP TLS profile only", profiles)
 	}
 	for _, profile := range profiles {
 		t.Run(profile.ID, func(t *testing.T) {
 			outbound := profile.XRayOutboundJSON
-			if profile.ID == "fallback_xhttp_tls" {
+			if profile.ID == "primary_xhttp_tls" {
 				settings := outbound["streamSettings"].(map[string]any)["tlsSettings"].(map[string]any)
 				settings["certificates"] = []any{map[string]any{"certificateFile": certFile, "usage": "verify"}}
 			}
@@ -313,7 +280,7 @@ func TestPublishedProfilesLocalTransfer(t *testing.T) {
 			if e := roundTrip(outbound); e != nil {
 				t.Fatal(e)
 			}
-			if profile.ID == "fallback_xhttp_tls" {
+			if profile.ID == "primary_xhttp_tls" {
 				outbound["streamSettings"].(map[string]any)["tlsSettings"].(map[string]any)["serverName"] = "wrong.example.com"
 				if e := roundTrip(outbound); e == nil {
 					t.Fatal("wrong certificate name accepted")
@@ -322,27 +289,14 @@ func TestPublishedProfilesLocalTransfer(t *testing.T) {
 		})
 	}
 }
-func TestProfilesPreserveLegacyAndExplicitEntries(t *testing.T) {
+func TestProfilesRequirePublishedXHTTPIngress(t *testing.T) {
 	s := bridgeSpecForAntiCensorTest()
 	s.DevMode = false
 	u := auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", Name: "old"}
-	legacy, e := BuildClientExport(s, u)
-	if e != nil {
-		t.Fatal(e)
+	if _, e := BuildClientExport(s, u); e == nil || !strings.Contains(e.Error(), "no published XHTTP/TLS ingress") {
+		t.Fatalf("export error = %v", e)
 	}
-	profiles, e := BuildClientProfiles(s, u)
-	if e != nil || len(profiles) != 1 {
-		t.Fatal(profiles, e)
-	}
-	s.PublicEntries = []PublicEntry{{ID: "backup", Host: "backup.example", TCPPort: 8443}}
-	profiles, e = BuildClientProfiles(s, u)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if profiles[0].VLESSURI != legacy.VLESSURI {
-		t.Fatal("changed issued primary")
-	}
-	if len(profiles) != 2 || profiles[1].EntryID != "backup" || !strings.Contains(profiles[1].VLESSURI, ":"+strconv.Itoa(8443)) {
-		t.Fatal(profiles)
+	if _, e := BuildClientProfiles(s, u); e == nil || !strings.Contains(e.Error(), "no published XHTTP/TLS ingress") {
+		t.Fatalf("profiles error = %v", e)
 	}
 }

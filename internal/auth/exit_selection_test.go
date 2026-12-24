@@ -63,3 +63,28 @@ func TestLocationAliasesStayFixedAfterDeletion(t *testing.T) {
 		t.Fatal("mutated owner")
 	}
 }
+
+func TestGamingRouteNeverFallsBackToOrdinaryExit(t *testing.T) {
+	primary := "gaming-location"
+	u := User{
+		RoutePurpose:    RouteGaming,
+		PreferredExitID: &primary,
+		FixedExit:       true,
+		ExcludedExitIDs: []string{},
+	}
+	nodes := []exits.Node{
+		{ID: "gaming-location", Enabled: true},
+		{ID: "ordinary-only", Enabled: true},
+	}
+	if got := u.SelectExit(nodes, "ordinary-only", nil); got != primary {
+		t.Fatalf("gaming route escaped its provisioned exit: %q", got)
+	}
+	u.ExcludedExitIDs = []string{primary}
+	if got := u.SelectExit(nodes, "ordinary-only", map[string]exits.Health{"ordinary-only": {Eligible: true}}); got != BlockedExit {
+		t.Fatalf("gaming route fell back after quota exclusion: %q", got)
+	}
+	u.ExcludedExitIDs = nil
+	if got := u.SelectExit(nodes[1:], "ordinary-only", nil); got != BlockedExit {
+		t.Fatalf("gaming route fell back after its provisioned exit disappeared: %q", got)
+	}
+}

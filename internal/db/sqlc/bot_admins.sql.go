@@ -20,6 +20,17 @@ func (q *Queries) CreateInviteToken(ctx context.Context, token string) error {
 	return err
 }
 
+const firstBotAdmin = `-- name: FirstBotAdmin :one
+SELECT telegram_id, telegram_name, added_at FROM bot_admins ORDER BY added_at, telegram_id LIMIT 1
+`
+
+func (q *Queries) FirstBotAdmin(ctx context.Context) (BotAdmin, error) {
+	row := q.db.QueryRow(ctx, firstBotAdmin)
+	var i BotAdmin
+	err := row.Scan(&i.TelegramID, &i.TelegramName, &i.AddedAt)
+	return i, err
+}
+
 const getInviteTokenUsedBy = `-- name: GetInviteTokenUsedBy :one
 SELECT used_by FROM bot_invite_tokens WHERE token=$1
 `

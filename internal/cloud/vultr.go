@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,6 +55,7 @@ type Instance struct {
 	Region           string   `json:"region"`
 	Plan             string   `json:"plan"`
 	IP               string   `json:"main_ip"`
+	FirewallID       string   `json:"firewall_group_id"`
 	Status           string   `json:"status"`
 	PowerStatus      string   `json:"power_status"`
 	ServerStatus     string   `json:"server_status"`
@@ -261,7 +263,7 @@ func sameSSHKey(a, b string) bool {
 		bytes.Equal(left.Marshal(), right.Marshal())
 }
 
-func (v *Vultr) EnsureFirewall(ctx context.Context, operation, bridgeIP string, tunnelPort int) (string, error) {
+func (v *Vultr) EnsureFirewall(ctx context.Context, operation, bridgeIP string, tunnelPort int, gaming ...bool) (string, error) {
 	type group struct {
 		ID          string `json:"id"`
 		Description string `json:"description"`
@@ -290,6 +292,7 @@ func (v *Vultr) EnsureFirewall(ctx context.Context, operation, bridgeIP string, 
 		id = response.Group.ID
 	}
 	type rule struct {
+		ID       int    `json:"id,omitempty"`
 		IPType   string `json:"ip_type"`
 		Protocol string `json:"protocol"`
 		Subnet   string `json:"subnet"`
@@ -300,20 +303,132 @@ func (v *Vultr) EnsureFirewall(ctx context.Context, operation, bridgeIP string, 
 	if e != nil {
 		return "", e
 	}
-	for _, port := range []string{"22", fmt.Sprint(tunnelPort)} {
+	allowed := []rule{{IPType: "v4", Protocol: "tcp", Subnet: bridgeIP, Size: 32, Port: "22"},
+		{IPType: "v4", Protocol: "tcp", Subnet: bridgeIP, Size: 32, Port: fmt.Sprint(tunnelPort)}}
+	for _, want := range allowed {
 		found := false
 		for _, r := range rules {
-			if r.IPType == "v4" && r.Protocol == "tcp" && r.Subnet == bridgeIP && r.Size == 32 && r.Port == port {
+			if r.IPType == want.IPType && r.Protocol == want.Protocol && r.Subnet == want.Subnet && r.Size == want.Size &&
+				r.Port == want.Port {
 				found = true
 			}
 		}
 		if !found {
-			if e = v.request(ctx, "POST", "/firewalls/"+url.PathEscape(id)+"/rules", rule{IPType: "v4", Protocol: "tcp", Subnet: bridgeIP, Size: 32, Port: port}, nil); e != nil {
+			if e = v.request(ctx, "POST", "/firewalls/"+url.PathEscape(id)+"/rules", want, nil); e != nil {
 				return "", e
 			}
 		}
 	}
+	if e = v.SetGamingFirewall(ctx, id, bridgeIP, tunnelPort, len(gaming) > 0 && gaming[0]); e != nil {
+		return "", e
+	}
 	return id, nil
+}
+
+type vultrGamingFirewallRule struct {
+	ID       int    `json:"id,omitempty"`
+	IPType   string `json:"ip_type"`
+	Protocol string `json:"protocol"`
+	Subnet   string `json:"subnet"`
+	Size     int    `json:"subnet_size"`
+	Port     string `json:"port"`
+	Source   string `json:"source,omitempty"`
+}
+
+func (v *Vultr) gamingFirewallRules(
+	ctx context.Context,
+	firewallID, bridgeIP string,
+	tunnelPort int,
+) (vultrGamingFirewallRule, []vultrGamingFirewallRule, error) {
+	ip := net.ParseIP(bridgeIP)
+	if firewallID == "" || ip == nil || ip.To4() == nil || tunnelPort < 1 || tunnelPort > 65535 {
+		return vultrGamingFirewallRule{}, nil, ErrConflict
+	}
+	want := vultrGamingFirewallRule{IPType: "v4", Protocol: "udp", Subnet: ip.To4().String(), Size: 32, Port: strconv.Itoa(tunnelPort)}
+	rules, err := list[vultrGamingFirewallRule](ctx, v, "/firewalls/"+url.PathEscape(firewallID)+"/rules", "firewall_rules")
+	return want, rules, err
+}
+
+// CheckGamingFirewall verifies the complete ruleset before enabling a listener.
+func (v *Vultr) CheckGamingFirewall(ctx context.Context, firewallID, bridgeIP string, tunnelPort int) error {
+	want, rules, err := v.gamingFirewallRules(ctx, firewallID, bridgeIP, tunnelPort)
+	if err != nil {
+		return err
+	}
+	return checkGamingFirewallRules(rules, want.Subnet, tunnelPort)
+}
+
+func checkGamingFirewallRules(rules []vultrGamingFirewallRule, bridgeIP string, tunnelPort int) error {
+	for _, current := range rules {
+		switch strings.ToLower(current.Protocol) {
+		case "tcp", "icmp", "gre", "esp", "ah":
+			continue
+		case "udp":
+			if !vultrPortMayMatch(current.Port, tunnelPort) {
+				continue
+			}
+			if current.isBridgeIPv4Host(bridgeIP) {
+				continue
+			}
+		}
+		return ErrConflict
+	}
+	return nil
+}
+
+func (r vultrGamingFirewallRule) isBridgeIPv4Host(bridgeIP string) bool {
+	return r.IPType == "v4" && r.Size == 32 && r.Subnet == bridgeIP &&
+		(r.Source == "" || r.Source == bridgeIP+"/32")
+}
+
+// Vultr represents a port range as first:last. Treat omitted or unrecognized
+// ports as possibly matching so ambiguous rules cannot authorize exposure.
+func vultrPortMayMatch(raw string, port int) bool {
+	first, last, rangePort := strings.Cut(raw, ":")
+	if !rangePort {
+		last = first
+	}
+	minPort, minErr := strconv.Atoi(first)
+	maxPort, maxErr := strconv.Atoi(last)
+	return minErr != nil || maxErr != nil || minPort < 1 || maxPort > 65535 || minPort > maxPort ||
+		(minPort <= port && port <= maxPort)
+}
+
+// SetGamingFirewall reconciles the bridge-scoped rule, preserving operator rules.
+func (v *Vultr) SetGamingFirewall(ctx context.Context, firewallID, bridgeIP string, tunnelPort int, enabled bool) error {
+	want, rules, err := v.gamingFirewallRules(ctx, firewallID, bridgeIP, tunnelPort)
+	if err != nil {
+		return err
+	}
+	if enabled {
+		if err := checkGamingFirewallRules(rules, want.Subnet, tunnelPort); err != nil {
+			return err
+		}
+	}
+	found := false
+	for _, current := range rules {
+		if current.Protocol != want.Protocol || current.Port != want.Port || !current.isBridgeIPv4Host(want.Subnet) {
+			continue
+		}
+		if enabled {
+			found = true
+			continue
+		}
+		if current.ID <= 0 {
+			return ErrUnavailable
+		}
+		path := "/firewalls/" + url.PathEscape(firewallID) + "/rules/" + strconv.Itoa(current.ID)
+		if err := v.request(ctx, "DELETE", path, nil, nil); err != nil {
+			var api APIError
+			if !errors.As(err, &api) || api.Status != http.StatusNotFound {
+				return err
+			}
+		}
+	}
+	if enabled && !found {
+		return v.request(ctx, "POST", "/firewalls/"+url.PathEscape(firewallID)+"/rules", want, nil)
+	}
+	return nil
 }
 func (v *Vultr) DeleteFirewall(ctx context.Context, id string) error {
 	if id == "" {

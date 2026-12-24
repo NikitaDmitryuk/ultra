@@ -8,7 +8,6 @@ import (
 
 	"github.com/NikitaDmitryuk/ultra/internal/subscriptionkey"
 	"github.com/jackc/pgx/v5"
-	"gorm.io/gorm"
 )
 
 var ErrLegacySubscription = errors.New("legacy subscription requires explicit rotation")
@@ -187,23 +186,20 @@ func (r *SubscriptionRepo) Resolve(ctx context.Context, token string) (string, e
 		return "", pgx.ErrNoRows
 	}
 	digest := sha256.Sum256([]byte(token))
-	var row struct{ UUID string }
-	err = cloudLookupError(r.activeTokens(ctx).Select("u.uuid").Where("t.token_hash = ?", digest[:]).Take(&row).Error)
-	return row.UUID, err
+	userUUID, err := r.db.Queries.ResolveActiveSubscriptionToken(ctx, digest[:])
+	if err != nil {
+		return "", cloudLookupError(err)
+	}
+	return fromPGUUID(userUUID), nil
 }
 
 // IsAdminOwner resolves permissions from the subscription owner, never request metadata.
 func (r *SubscriptionRepo) IsAdminOwner(ctx context.Context, id string) (bool, error) {
-	var rows []struct{ UUID string }
-	err := r.db.orm.WithContext(ctx).
-		Table("users AS u").
-		Select("u.uuid").
-		Joins("JOIN bot_admins a ON a.telegram_id = u.telegram_id").
-		Where("u.uuid = ?", id).
-		Limit(1).
-		Find(&rows).
-		Error
-	return len(rows) > 0, err
+	userUUID, err := toPGUUID(id)
+	if err != nil {
+		return false, err
+	}
+	return r.db.Queries.IsSubscriptionAdminOwner(ctx, userUUID)
 }
 
 // EnqueueIngressNotice deduplicates a rollout notice across retries and concurrent callers.
@@ -236,43 +232,22 @@ func (r *SubscriptionRepo) ListActiveTokens(ctx context.Context) ([]string, erro
 	if !r.Ready() {
 		return nil, subscriptionkey.ErrUnavailable
 	}
-	var rows []struct {
-		UUID           string
-		EncryptedToken []byte
-		KeyVersion     string
-	}
-	e := r.activeTokens(ctx).
-		Select("u.uuid, t.encrypted_token, t.key_version").
-		Where("t.encrypted_token IS NOT NULL AND t.key_version IS NOT NULL").
-		Where("NOT EXISTS (SELECT 1 FROM member_subscription_reissues j WHERE j.expected_uuid=u.uuid AND j.status='pending')").
-		Order("u.uuid").
-		Find(&rows).
-		Error
+	rows, e := r.db.Queries.ListActiveSubscriptionTokens(ctx)
 	if e != nil {
 		return nil, e
 	}
 	out := []string{}
 	for _, row := range rows {
-		if len(row.EncryptedToken) == 0 {
+		if len(row.EncryptedToken) == 0 || !row.KeyVersion.Valid {
 			continue
 		}
-		token, e := r.keys.Open(row.UUID, row.EncryptedToken, row.KeyVersion)
+		token, e := r.keys.Open(fromPGUUID(row.Uuid), row.EncryptedToken, row.KeyVersion.String)
 		if e != nil {
 			return nil, e
 		}
 		out = append(out, token)
 	}
 	return out, nil
-}
-
-// Build the eligibility predicate once so resolving and exporting tokens agree.
-func (r *SubscriptionRepo) activeTokens(ctx context.Context) *gorm.DB {
-	services := r.db.orm.Table("service_access AS s").Select("1").Where("s.account_id = u.account_id")
-	return r.db.orm.WithContext(ctx).
-		Table("subscription_tokens AS t").
-		Joins("JOIN users u ON u.uuid = t.user_uuid").
-		Where("u.is_active AND u.kind = ? AND NOT u.member_pending", "vless").
-		Where("NOT EXISTS (?)", services)
 }
 
 // Existing decrypts a current subscription without creating or rotating it.

@@ -2,12 +2,124 @@ package db
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	"github.com/google/uuid"
 )
+
+type subscriptionRemainingStub struct {
+	left int64
+	err  error
+}
+
+func (s subscriptionRemainingStub) Remaining(_, _ string) (int64, error) { return s.left, s.err }
+
+func TestSubscriptionLocalRemaining(t *testing.T) {
+	failed := errors.New("runtime unavailable")
+	for _, tc := range []struct {
+		name  string
+		local subscriptionRemainingStub
+		want  int64
+		err   error
+	}{
+		{"error", subscriptionRemainingStub{err: failed}, 0, failed},
+		{"exhausted", subscriptionRemainingStub{left: 0}, 0, nil},
+		{"local bound", subscriptionRemainingStub{left: 30}, 30, nil},
+		{"provider bound", subscriptionRemainingStub{left: 100}, 80, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := subscriptionLocalRemaining(tc.local, "account", "exit", 80)
+			if got != tc.want || !errors.Is(err, tc.err) {
+				t.Fatalf("remaining = %d, %v; want %d, %v", got, err, tc.want, tc.err)
+			}
+		})
+	}
+}
+
+func TestSubscriptionQuotaRuntimeFailureIsNotExhaustion(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	exit := uuid.NewString()
+	members := NewMemberRepo(d)
+	token, err := members.Invite(ctx, 456, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := members.Enroll(ctx, 456, "fixture", "invite", token, 0); err != nil {
+		t.Fatal(err)
+	}
+	var owner string
+	if err := d.Pool.QueryRow(ctx, `SELECT account_id::text FROM users WHERE telegram_id=456`).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Pool.Exec(ctx, `INSERT INTO exit_nodes(id,name,address,port,tunnel_uuid) VALUES($1::uuid,'fixture','192.0.2.1',443,$1::text)`, exit); err != nil {
+		t.Fatal(err)
+	}
+	r := NewQuotaRepo(d)
+	if err := r.EnsureVultr(ctx, exit, exit, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SaveBandwidth(ctx, []BandwidthObservation{{ID: exit, Instance: exit, Monthly: 1000, Remaining: 800, Accrued: 1000, Pool: true}}, now); err != nil {
+		t.Fatal(err)
+	}
+	state, err := runtimestate.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := state.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	r = NewRuntimeQuotaRepo(d, state)
+	checkUnknown := func() {
+		t.Helper()
+		traffic, err := NewRuntimeMemberRepo(d, state).Traffic(ctx, 456, now)
+		if err != nil || len(traffic.QuotaPools) != 1 || traffic.QuotaPools[0].State != "unknown" {
+			t.Fatalf("member traffic must show unknown pool: %+v, %v", traffic.QuotaPools, err)
+		}
+	}
+	if _, err := r.SubscriptionQuota(ctx, owner, now); err == nil {
+		t.Fatal("missing pool usage must be reported as unavailable")
+	}
+	checkUnknown()
+	period, pool := now.Format("2006-01"), runtimestate.ProviderPoolID("vultr")
+	limits := []runtimestate.QuotaLimit{
+		{AccountID: owner, ExitID: pool, Scope: "provider_pool", Period: period, LimitBytes: 200, ExpiresAt: now.Add(time.Hour)},
+		{ExitID: pool, Scope: "provider_pool", Period: period, LimitBytes: 800, ExpiresAt: now.Add(time.Hour)},
+	}
+	if err := state.SaveSnapshot(runtimestate.Snapshot{Payload: []byte(`{}`), ConfirmedAt: now}, limits); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.SubscriptionQuota(ctx, owner, now); err == nil {
+		t.Fatal("missing exit runtime limit must be reported as unavailable")
+	}
+	checkUnknown()
+	limits = append(
+		limits,
+		runtimestate.QuotaLimit{
+			AccountID:  owner,
+			ExitID:     exit,
+			PoolScope:  "vultr",
+			Period:     period,
+			LimitBytes: 0,
+			ExpiresAt:  now.Add(time.Hour),
+		},
+		runtimestate.QuotaLimit{ExitID: exit, PoolScope: "vultr", Period: period, LimitBytes: 800, ExpiresAt: now.Add(time.Hour)},
+	)
+	if err := state.SetQuotaLimits(limits); err != nil {
+		t.Fatal(err)
+	}
+	q, err := r.SubscriptionQuota(ctx, owner, now)
+	if err != nil || q.State != "exhausted" || q.Remaining != 0 {
+		t.Fatal("real exhaustion not retained", q, err)
+	}
+}
 
 func TestProviderPoolSurvivesReplacementRotationDeletionAndLateBatch(t *testing.T) {
 	d := openTestDB(t)

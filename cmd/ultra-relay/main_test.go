@@ -1,11 +1,36 @@
 package main
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 )
+
+type exitRunnerCloser struct {
+	err   error
+	calls int
+}
+
+func (r *exitRunnerCloser) Close() error {
+	r.calls++
+	return r.err
+}
+
+func TestCloseExitRunner(t *testing.T) {
+	want := errors.New("close failed")
+	for _, closeErr := range []error{nil, want} {
+		runner := &exitRunnerCloser{err: closeErr}
+		err := closeExitRunner(runner)
+		if !errors.Is(err, closeErr) || (closeErr == nil && err != nil) {
+			t.Fatalf("close error = %v, want %v", err, closeErr)
+		}
+		if runner.calls != 1 {
+			t.Fatalf("Close called %d times", runner.calls)
+		}
+	}
+}
 
 func TestAutoAndLocationEffectiveRoutes(t *testing.T) {
 	pref := "b"

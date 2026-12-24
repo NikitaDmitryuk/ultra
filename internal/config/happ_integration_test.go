@@ -2,36 +2,33 @@ package config
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
-	"github.com/NikitaDmitryuk/ultra/internal/realitykey"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 )
 
 func TestHappBridgeFailoverLocalTransfer(t *testing.T) {
-	for _, transport := range []string{"tcp", "xhttp", "mixed"} {
-		t.Run(transport, func(t *testing.T) { testHappBridgeFailover(t, transport, "chrome") })
-	}
+	testHappBridgeTransfer(t, 2)
 }
 
-func TestHappLegacyClientHelloLocalTransfer(t *testing.T) {
-	testHappBridgeFailover(t, "tcp", "hellochrome_120")
+func TestHappSingleBridgeFirstRequest(t *testing.T) {
+	testHappBridgeTransfer(t, 1)
 }
 
-func testHappBridgeFailover(t *testing.T, transport, fingerprint string) {
+func testHappBridgeTransfer(t *testing.T, bridgeCount int) {
+	t.Helper()
 	var directRequests atomic.Int64
 	directTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		directRequests.Add(1)
@@ -47,21 +44,12 @@ func testHappBridgeFailover(t *testing.T, transport, fingerprint string) {
 		t.Fatal("fail-closed target did not record the direct control request")
 	}
 	directRequests.Store(0)
-	camouflage := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }))
-	camouflage.EnableHTTP2 = true
-	camouflage.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
-	camouflage.StartTLS()
-	defer camouflage.Close()
 	user := auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", Kind: "vless", IsActive: true}
 	spec := &Spec{}
-	tlsCertificate := ""
+	var tlsCertificates []string
 	var servers [2]proxy.Runner
 	var configs [2][]byte
-	strategy, err := mimic.New("apijson")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := range servers {
+	for i := range bridgeCount {
 		label := fmt.Sprintf("bridge-%d", i)
 		destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/generate_204" {
@@ -71,65 +59,29 @@ func testHappBridgeFailover(t *testing.T, transport, fingerprint string) {
 			_, _ = io.WriteString(w, label)
 		}))
 		defer destination.Close()
-		keys, err := realitykey.Generate()
-		if err != nil {
-			t.Fatal(err)
-		}
 		bridge := bridgeSpecForAntiCensorTest()
 		bridge.DevMode = false
 		bridge.PublicHost, bridge.ListenAddress = "127.0.0.1", "127.0.0.1"
 		bridge.VLESSPort = freePort(t)
-		bridge.Reality = RealitySpec{
-			PrivateKey:  keys.PrivateKey,
-			PublicKey:   keys.PublicKey,
-			Dest:        camouflage.Listener.Addr().String(),
-			ServerNames: []string{"example.com"},
+		cert, key := testCertificate(t)
+		port := freePort(t)
+		bridge.PublicXHTTPTLS = &PublicXHTTPTLSSpec{
+			Port:            port,
+			ServerName:      "example.com",
+			Path:            "/connect",
+			CertificateFile: cert,
+			KeyFile:         key,
 		}
-		bridge.AntiCensor = nil
-		port := bridge.VLESSPort
 		count := 1
-		if transport == "xhttp" {
-			port = freePort(t)
-			bridge.AntiCensor = &AntiCensorSpec{PublicXHTTPPort: port}
-			count = 2
-		}
 		endpoint := SubscriptionBridge{
-			ID:          fmt.Sprint(i),
-			Host:        "127.0.0.1",
-			Port:        port,
-			PublicKey:   keys.PublicKey,
-			ServerName:  "example.com",
-			Transport:   transport,
-			Path:        bridge.SplithttpPath,
-			Fingerprint: fingerprint,
+			ID:         fmt.Sprint(i),
+			Host:       "127.0.0.1",
+			Port:       port,
+			ServerName: "example.com",
+			Path:       "/connect",
 		}
-		if transport == "mixed" {
-			endpoint.Transport = "tcp"
-			if i == 0 {
-				cert, key := testCertificate(t)
-				tlsCertificate = cert
-				port = freePort(t)
-				bridge.LegacyPublicEnabled = BoolPtr(false)
-				bridge.PublicXHTTPTLS = &PublicXHTTPTLSSpec{
-					Port:            port,
-					ServerName:      "example.com",
-					Path:            "/mixed",
-					Mode:            "stream-up",
-					CertificateFile: cert,
-					KeyFile:         key,
-				}
-				endpoint = SubscriptionBridge{
-					ID:         fmt.Sprint(i),
-					Host:       "127.0.0.1",
-					Port:       port,
-					Security:   "tls",
-					Transport:  "xhttp",
-					ServerName: "example.com",
-					Path:       "/mixed",
-				}
-			}
-		}
-		data, err := BuildBridgeXRayJSON(bridge, []auth.User{user}, nil, "", strategy, "error")
+		tlsCertificates = append(tlsCertificates, cert)
+		data, err := BuildBridgeXRayJSON(bridge, []auth.User{user}, nil, "", "error")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -158,15 +110,24 @@ func testHappBridgeFailover(t *testing.T, transport, fingerprint string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tlsCertificate != "" {
-		out := profile["outbounds"].([]any)[1].(map[string]any)
-		out["streamSettings"].(map[string]any)["tlsSettings"].(map[string]any)["certificates"] = []any{
-			map[string]any{"certificateFile": tlsCertificate, "usage": "verify"},
+	if len(tlsCertificates) > 0 {
+		trusted := make([]any, 0, len(tlsCertificates))
+		for _, certificate := range tlsCertificates {
+			trusted = append(trusted, map[string]any{"certificateFile": certificate, "usage": "verify"})
+		}
+		for _, raw := range profile["outbounds"].([]any) {
+			out := raw.(map[string]any)
+			if !strings.HasPrefix(out["tag"].(string), "bridge-") {
+				continue
+			}
+			out["streamSettings"].(map[string]any)["tlsSettings"].(map[string]any)["certificates"] = trusted
 		}
 	}
 	profile["inbounds"].([]any)[0].(map[string]any)["port"] = freePort(t)
 	// A local HTTP probe avoids an external dependency; cadence and strategy stay unchanged.
-	profile["burstObservatory"].(map[string]any)["pingConfig"].(map[string]any)["destination"] = directTarget.URL + "/generate_204"
+	if observer, ok := profile["burstObservatory"].(map[string]any); ok {
+		observer["pingConfig"].(map[string]any)["destination"] = directTarget.URL + "/generate_204"
+	}
 	data, err := json.Marshal(profile)
 	if err != nil {
 		t.Fatal(err)
@@ -196,6 +157,18 @@ func testHappBridgeFailover(t *testing.T, transport, fingerprint string) {
 			return ""
 		}
 		return string(body)
+	}
+	if bridgeCount == 1 {
+		if got := request(); got != "bridge-0" {
+			t.Fatalf("first request did not pass through the bridge: %q", got)
+		}
+		if err = servers[0].Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := request(); got != "" || directRequests.Load() != 0 {
+			t.Fatalf("request bypassed the unavailable bridge: %q", got)
+		}
+		return
 	}
 	wait := func(want string) string {
 		t.Helper()

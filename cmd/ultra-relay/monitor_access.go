@@ -119,10 +119,12 @@ func monitorProfile(spec *config.Spec, user auth.User, targets []string) ([]byte
 		return nil, errors.New("monitor profile unavailable")
 	}
 	// Probe exactly the provisioned HTTPS target, never the generic Happ probe URL.
-	observer := profile["burstObservatory"].(map[string]any)
-	observer["pingConfig"].(map[string]any)["destination"] = targets[0]
-	observer["pingConfig"].(map[string]any)["interval"] = "30s"
-	observer["pingConfig"].(map[string]any)["httpMethod"] = "HEAD"
+	if observer, ok := profile["burstObservatory"].(map[string]any); ok {
+		ping := observer["pingConfig"].(map[string]any)
+		ping["destination"] = targets[0]
+		ping["interval"] = "30s"
+		ping["httpMethod"] = "HEAD"
+	}
 	raw, e := json.Marshal(profile)
 	if e != nil {
 		return nil, e

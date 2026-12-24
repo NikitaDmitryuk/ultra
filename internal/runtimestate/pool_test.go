@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestPoolMigrationUsesMaxPerHistoricalOwnerExit(t *testing.T) {
@@ -78,6 +79,125 @@ func TestPoolMigrationUsesMaxPerHistoricalOwnerExit(t *testing.T) {
 				t.Fatal("virtual pool sent as traffic")
 			}
 		}
+	}
+}
+
+func TestExpiredPoolRowRevokesPrepaidFastPath(t *testing.T) {
+	s, _, now, _ := fixture(t, ReservationChunk*2)
+	defer func() { _ = s.Close() }()
+	pool := ProviderPoolID("provider")
+	limits := []QuotaLimit{
+		{
+			AccountID:  "account",
+			ExitID:     "exit",
+			PoolScope:  "provider",
+			Period:     "2026-10",
+			LimitBytes: ReservationChunk * 2,
+			ExpiresAt:  now.Add(time.Hour),
+		},
+		{ExitID: "exit", PoolScope: "provider", Period: "2026-10", LimitBytes: ReservationChunk * 2, ExpiresAt: now.Add(time.Hour)},
+		{
+			AccountID:  "account",
+			ExitID:     pool,
+			Scope:      "provider_pool",
+			Period:     "2026-10",
+			LimitBytes: ReservationChunk * 2,
+			ExpiresAt:  now.Add(30 * time.Second),
+		},
+		{
+			ExitID:     pool,
+			Scope:      "provider_pool",
+			Members:    []string{"exit"},
+			Period:     "2026-10",
+			LimitBytes: ReservationChunk * 2,
+			ExpiresAt:  now.Add(time.Hour),
+		},
+	}
+	if err := s.SaveSnapshot(Snapshot{Revision: 2, ConfirmedAt: *now, Payload: []byte(`{}`)}, limits); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Reserve("account", "exit", 1); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(31 * time.Second)
+	if n, err := s.Reserve("account", "exit", 1); !errors.Is(err, ErrExpired) || n != 0 {
+		t.Fatalf("prepaid credit bypassed naturally expired pool row: %d %v", n, err)
+	}
+}
+
+func TestRemainingManyMatchesIndividualReadsWithSharedProviderPool(t *testing.T) {
+	s, _, now, _ := fixture(t, ReservationChunk*10)
+	defer func() { _ = s.Close() }()
+	pool := ProviderPoolID("vultr")
+	limits := []QuotaLimit{{
+		ExitID: pool, Scope: "provider_pool", Members: []string{"a", "b"},
+		Period: "2026-10", LimitBytes: ReservationChunk * 3, ExpiresAt: now.Add(time.Hour),
+	}}
+	for _, account := range []string{"one", "two"} {
+		limits = append(limits, QuotaLimit{
+			AccountID: account, ExitID: pool, Scope: "provider_pool", Period: "2026-10",
+			LimitBytes: ReservationChunk * 2, ExpiresAt: now.Add(time.Hour),
+		})
+		for _, exit := range []string{"a", "b"} {
+			limits = append(limits, QuotaLimit{
+				AccountID: account, ExitID: exit, PoolScope: "vultr", Period: "2026-10",
+				LimitBytes: ReservationChunk * 8, ExpiresAt: now.Add(time.Hour),
+			})
+			limits = append(limits, QuotaLimit{
+				ExitID: exit, PoolScope: "vultr", Period: "2026-10",
+				LimitBytes: ReservationChunk * 8, ExpiresAt: now.Add(time.Hour),
+			})
+		}
+	}
+	if err := s.SaveSnapshot(Snapshot{Revision: 2, ConfirmedAt: *now, Payload: []byte(`{}`)}, limits); err != nil {
+		t.Fatal(err)
+	}
+	pairs := []QuotaPair{
+		{AccountID: "one", ExitID: "a"},
+		{AccountID: "two", ExitID: "a"},
+		{AccountID: "one", ExitID: "b"},
+		{AccountID: "one", ExitID: "a"},
+	}
+	got, err := s.RemainingMany(pairs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, pair := range pairs {
+		want, wantErr := s.Remaining(pair.AccountID, pair.ExitID)
+		if got[i].Bytes != want || !errors.Is(got[i].Err, wantErr) || (got[i].Err == nil) != (wantErr == nil) {
+			t.Fatalf("RemainingMany[%d]=(%d,%v), Remaining=(%d,%v)", i, got[i].Bytes, got[i].Err, want, wantErr)
+		}
+	}
+}
+
+func TestRemainingManyIsolatesQuotaRowFailureAndFailsClosedOnTransactionError(t *testing.T) {
+	s, _, now, _ := fixture(t, 1000)
+	limits := []QuotaLimit{
+		{AccountID: "broken", ExitID: "exit", Period: "2026-10", LimitBytes: 1000, ExpiresAt: now.Add(time.Hour)},
+		{AccountID: "healthy", ExitID: "exit", Period: "2026-10", LimitBytes: 1000, ExpiresAt: now.Add(time.Hour)},
+		{ExitID: "exit", Period: "2026-10", LimitBytes: 1000, ExpiresAt: now.Add(time.Hour)},
+	}
+	if err := s.SaveSnapshot(Snapshot{Revision: 2, ConfirmedAt: *now, Payload: []byte(`{}`)}, limits); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(quotaBucket).Put([]byte(quotaKey("broken", "exit", "2026-10")), []byte("{"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.RemainingMany([]QuotaPair{{AccountID: "broken", ExitID: "exit"}, {AccountID: "healthy", ExitID: "exit"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].Err == nil || got[1].Err != nil || got[1].Bytes != 1000 {
+		t.Fatalf("row errors were not isolated: %#v", got)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	failed, viewErr := s.RemainingMany([]QuotaPair{{AccountID: "healthy", ExitID: "exit"}, {AccountID: "broken", ExitID: "exit"}})
+	if viewErr == nil || len(failed) != 2 || failed[0].Err == nil || failed[1].Err == nil {
+		t.Fatalf("transaction failure did not fail all pairs: %#v, %v", failed, viewErr)
 	}
 }
 

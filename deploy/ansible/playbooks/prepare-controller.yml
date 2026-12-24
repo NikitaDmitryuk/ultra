@@ -4,6 +4,10 @@
   gather_facts: false
   any_errors_fatal: true
   tasks:
+    - name: Check legacy automatic release units before broker preparation
+      ansible.builtin.include_role:
+        name: controller
+        tasks_from: retire-auto-upgrade
     - name: Inspect whether the existing control worker supports persistent gates
       ultra_adoption_guard:
         id: "{{ ultra_lifecycle_id }}"

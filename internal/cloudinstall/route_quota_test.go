@@ -110,3 +110,54 @@ func TestApplyNewRouteObservesQuotaBeforeConfirmingLocation(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyRouteCompletesProvisionedGaming(t *testing.T) {
+	for _, previouslyApplied := range []bool{false, true} {
+		name := "new_route"
+		if previouslyApplied {
+			name = "retry_after_ordinary_apply"
+		}
+		t.Run(name, func(t *testing.T) {
+			database := openDeleteTestDB(t)
+			ctx := context.Background()
+			exitID := uuid.NewString()
+			if _, err := database.Pool.Exec(ctx, `INSERT INTO exit_nodes(id,name,address,port,tunnel_uuid) VALUES($1,'fixture','192.0.2.1',443,$2)`, exitID, uuid.NewString()); err != nil {
+				t.Fatal(err)
+			}
+			routes := db.NewRouteRepo(database)
+			if err := routes.PublishWithGaming(ctx, "fixture-region", "Fixture", exitID, true); err != nil {
+				t.Fatal(err)
+			}
+			if previouslyApplied {
+				if err := routes.Applied(ctx, exitID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			failure := errors.New("bridge apply failed")
+			p := Provisioner{
+				Routes:       routes,
+				RefreshQuota: func(context.Context) error { return nil },
+				Apply:        func(context.Context) error { return failure },
+				Refresh:      func(context.Context) error { return nil },
+			}
+			op := &cloud.Operation{ExitID: exitID, Offer: cloud.Offer{GamingEnabled: true}}
+			if !previouslyApplied {
+				if err := p.ApplyRoute(ctx, op); !errors.Is(err, failure) {
+					t.Fatalf("failed apply: %v", err)
+				}
+				gaming, err := routes.GamingOperationByExit(ctx, exitID)
+				if err != nil || gaming.Phase != db.GamingProvisioning {
+					t.Fatalf("failed apply advanced Gaming: %+v, %v", gaming, err)
+				}
+				p.Apply = func(context.Context) error { return nil }
+			}
+			if err := p.ApplyRoute(ctx, op); err != nil {
+				t.Fatal(err)
+			}
+			gaming, err := routes.GamingOperationByExit(ctx, exitID)
+			if err != nil || gaming.State != db.GamingEnabled || gaming.AppliedGeneration != gaming.Generation {
+				t.Fatalf("Gaming not published: %+v, %v", gaming, err)
+			}
+		})
+	}
+}

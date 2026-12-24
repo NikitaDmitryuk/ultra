@@ -64,12 +64,14 @@ func runManualUpdateSchemaOperation(args []string, out io.Writer, closeRollback 
 	if !closeRollback && *irreversible {
 		return errors.New("irreversible acknowledgement belongs to manual-update-close-rollback")
 	}
+	var migrations []string
 	if closeRollback {
-		*from = 26
-	}
-	migrations, err := db.ManualUpdateMigrationSQL(*from, release.SchemaMax)
-	if err != nil {
-		return err
+		*from = release.SchemaMax
+	} else {
+		migrations, err = db.ManualUpdateMigrationSQL(*from, release.SchemaMax)
+		if err != nil {
+			return err
+		}
 	}
 	// SQL comes from this executable's embedded sources. Bind those sources to
 	// the explicitly authorized release instead of trusting arbitrary local SQL.
@@ -188,7 +190,14 @@ func sameManualMigrationPrimary(before, after replacementPrimary) bool {
 
 const manualMigrationProgram = `import json,sys,subprocess,os
 r=json.loads(sys.argv[1]);p=r['primary']
-if os.geteuid()!=0 or r['from']!=26 or r['to']!=28 or len(r['sql'])!=2 or not r.get('user'):raise ValueError('migration_request_invalid')
+transitions={(26,28):(27,28),(26,29):(27,28,29),(28,29):(29,),(26,30):(27,28,29,30),(28,30):(29,30),(29,30):(30,)}
+close=bool(r.get('close_rollback'))
+if close:
+ if r['from']!=r['to'] or r['sql']:raise ValueError('migration_request_invalid')
+else:
+ versions=transitions.get((r['from'],r['to']))
+ if not versions or len(r['sql'])!=len(versions):raise ValueError('migration_request_invalid')
+if os.geteuid()!=0 or not r.get('user'):raise ValueError('migration_request_invalid')
 def literal(value):return "'"+str(value).replace("'","''")+"'"
 q="BEGIN; SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='40s'; SET LOCAL search_path=public; SELECT pg_advisory_xact_lock(817365004); LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE;\n"
 q+="DO $guard$ BEGIN IF pg_is_in_recovery() OR (SELECT system_identifier::text FROM pg_control_system())<>"+literal(p['system_identifier'])+" OR current_database()<>"+literal(p['database'])+" OR (SELECT oid::bigint FROM pg_database WHERE datname=current_database())<>"+str(int(p['database_oid']))+" OR (SELECT COALESCE(string_agg(version::text,',' ORDER BY version),'') FROM public.schema_migrations)<>"+literal(p['migrations'])+" THEN RAISE EXCEPTION 'migration_primary_or_schema_changed'; END IF; END $guard$;\n"
@@ -196,7 +205,7 @@ q+='SET LOCAL ROLE "'+r['user'].replace('"','""')+'";\n'
 if r.get('close_rollback'):
  q+="DO $close$ BEGIN UPDATE public.traffic_compaction_state SET allow_delete=true WHERE singleton; IF NOT FOUND THEN RAISE EXCEPTION 'migration_compaction_state_missing'; END IF; END $close$;\n"
 else:
- for version,sql in zip(range(27,29),r['sql']):q+=sql+"\nINSERT INTO public.schema_migrations(version) VALUES("+str(version)+");\n"
+ for version,sql in zip(transitions[(r['from'],r['to'])],r['sql']):q+=sql+"\nINSERT INTO public.schema_migrations(version) VALUES("+str(version)+");\n"
 q+="COMMIT;"
 result=subprocess.run(['runuser','-u','postgres','--','psql','--no-psqlrc','-qAt','-v','ON_ERROR_STOP=1','-d',p['database']],input=q,capture_output=True,text=True,timeout=50,env=dict(os.environ,PGOPTIONS='-c default_transaction_read_only=off'))
 if result.returncode:raise ValueError('migration_transaction_failed')

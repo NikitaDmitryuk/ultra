@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/cloud"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/db"
+	"github.com/NikitaDmitryuk/ultra/internal/diagnostics"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 	"github.com/NikitaDmitryuk/ultra/internal/probe"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
@@ -42,6 +44,7 @@ type TrafficQuerier interface {
 
 // Server serves provisioning HTTP on loopback only (caller should bind 127.0.0.1).
 type Server struct {
+	Diagnostics           *diagnostics.Manager
 	PersonalNotifications *db.PersonalNotificationRepo
 	PersonalRouteSnapshot func() []db.PersonalRouteObservation
 	TopologyReady         func(context.Context) error
@@ -52,6 +55,8 @@ type Server struct {
 	ReplicationStatus     func(context.Context) (any, error)
 	DatabaseStatus        func(context.Context) db.DatabaseStatus
 	Cloud                 *cloud.Service
+	GamingRoutes          *db.RouteRepo
+	GamingToggleSupported func(context.Context, db.GamingOperation) bool
 	CloudOperationHistory interface {
 		List(context.Context) ([]cloud.Operation, error)
 	}
@@ -143,20 +148,14 @@ func (s *Server) routes() error {
 	s.memberRoutes()
 	s.cloudRoutes()
 	s.databaseRoutes()
-	adminHandler, err := newAdminStaticHandler()
-	if err != nil {
-		return err
-	}
-	s.mux.Handle("GET /admin/", adminHandler)
-	s.mux.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/admin/", http.StatusFound)
-	})
+	s.diagnosticRoutes()
 	s.mux.HandleFunc("POST /v1/users/{uuid}/subscription", s.handleRotateSubscription)
 	s.mux.HandleFunc("POST /v1/users/{uuid}/subscription/reissue", s.handleManualSubscriptionReissue)
 	s.mux.HandleFunc("GET /v1/users/{uuid}/subscription/reissue", s.handleManualSubscriptionReissue)
 	s.mux.HandleFunc("DELETE /v1/users/{uuid}/subscription", s.handleRevokeSubscription)
 	s.mux.HandleFunc("GET /v1/subscriptions/{token}", s.handleSubscription)
 	s.mux.HandleFunc("GET /v1/subscriptions/cache", s.handleSubscriptionCache)
+	s.mux.HandleFunc("GET /v1/subscriptions/cache/revision", s.handleSubscriptionCacheRevision)
 	s.mux.HandleFunc("GET /v1/users", s.handleListUsers)
 	s.mux.HandleFunc("GET /v1/users/{uuid}", s.handleGetUser)
 	s.mux.HandleFunc("PATCH /v1/users/{uuid}", s.handlePatchUser)
@@ -186,21 +185,33 @@ func (s *Server) routes() error {
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/admin") {
-			next.ServeHTTP(w, r)
-			return
+		diagnostic := isDiagnosticRoute(r.URL.Path)
+		if diagnostic {
+			w.Header().Set("Cache-Control", "no-store")
 		}
 		if !s.lim.allow(clientIP(r)) {
+			if diagnostic {
+				diagnosticError(w, diagnostics.ErrRateLimited)
+				return
+			}
 			http.Error(w, "too many requests", http.StatusTooManyRequests)
 			return
 		}
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+			if diagnostic {
+				diagnosticJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		got := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 		gh := sha256.Sum256([]byte(got))
 		if subtle.ConstantTimeCompare(gh[:], s.tokenH[:]) != 1 {
+			if diagnostic {
+				diagnosticJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -660,6 +671,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	type nodeHealth struct {
 		ID                string              `json:"id,omitempty"`
 		Name              string              `json:"name,omitempty"`
+		CountryCode       string              `json:"country_code,omitempty"`
+		CountryName       string              `json:"country_name,omitempty"`
 		Reachable         bool                `json:"reachable"`
 		InternetOK        bool                `json:"internet_ok"`
 		InternetLatencyMS int64               `json:"internet_latency_ms,omitempty"`
@@ -702,14 +715,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 	if s.exits != nil && len(s.exits.ListEnabled()) > 0 {
 		allNodes := s.exits.List()
-		nameByID := make(map[string]string, len(allNodes))
+		nodeByID := make(map[string]exits.Node, len(allNodes))
 		for _, n := range allNodes {
-			nameByID[n.ID] = n.Name
+			nodeByID[n.ID] = n
 		}
 		for _, h := range exitsHealth {
+			n := nodeByID[h.ID]
 			res.Exits = append(res.Exits, nodeHealth{
 				ID:                h.ID,
-				Name:              nameByID[h.ID],
+				Name:              n.Name,
+				CountryCode:       n.CountryCode,
+				CountryName:       n.CountryName,
 				Reachable:         h.Reachable,
 				InternetOK:        h.InternetOK,
 				InternetLatencyMS: h.InternetLatencyMS,
@@ -719,10 +735,12 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 		if active.ID != "" {
 			res.Exit = nodeHealth{
-				ID:         active.ID,
-				Name:       active.Name,
-				Reachable:  false,
-				InternetOK: false,
+				ID:          active.ID,
+				Name:        active.Name,
+				CountryCode: active.CountryCode,
+				CountryName: active.CountryName,
+				Reachable:   false,
+				InternetOK:  false,
 			}
 			for _, h := range exitsHealth {
 				if h.ID == active.ID {
@@ -811,28 +829,15 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	checks := map[string]diagnosticCheck{}
-	publicAddr := fmt.Sprintf("%s:%d", strings.TrimSpace(s.spec.PublicHost), s.spec.VLESSPort)
-	if strings.TrimSpace(s.spec.PublicHost) == "" {
-		checks["public_tcp_reality"] = diagnosticCheck{OK: false, Message: "public_host is empty"}
-	} else if rtt, err := probe.DialTCP(ctx, publicAddr); err == nil {
-		checks["public_tcp_reality"] = diagnosticCheck{OK: true, Message: publicAddr, LatencyMS: rtt.Milliseconds()}
-	} else {
-		checks["public_tcp_reality"] = diagnosticCheck{OK: false, Message: err.Error()}
-	}
-
-	xhttpPort := 0
-	if s.spec.AntiCensor != nil {
-		xhttpPort = s.spec.AntiCensor.PublicXHTTPPort
-	}
-	if xhttpPort > 0 {
-		addr := fmt.Sprintf("%s:%d", strings.TrimSpace(s.spec.PublicHost), xhttpPort)
+	if s.spec.PrimaryXHTTPIsPublished() {
+		addr := net.JoinHostPort(strings.TrimSpace(s.spec.PrimaryXHTTP.Host), strconv.Itoa(s.spec.PrimaryXHTTP.Port))
 		if rtt, err := probe.DialTCP(ctx, addr); err == nil {
-			checks["public_xhttp_reality"] = diagnosticCheck{OK: true, Message: addr, LatencyMS: rtt.Milliseconds()}
+			checks["public_xhttp_tls"] = diagnosticCheck{OK: true, Message: addr, LatencyMS: rtt.Milliseconds()}
 		} else {
-			checks["public_xhttp_reality"] = diagnosticCheck{OK: false, Message: err.Error()}
+			checks["public_xhttp_tls"] = diagnosticCheck{OK: false, Message: err.Error()}
 		}
 	} else {
-		checks["public_xhttp_reality"] = diagnosticCheck{OK: false, Message: "anti_censor.public_xhttp_port is not enabled"}
+		checks["public_xhttp_tls"] = diagnosticCheck{OK: false, Message: "published XHTTP/TLS ingress is not configured"}
 	}
 
 	dohEnabled := !s.spec.DevMode && (s.spec.AntiCensor == nil || !s.spec.AntiCensor.DisableDOH)
@@ -885,12 +890,9 @@ func (s *Server) handleHardening(w http.ResponseWriter, r *http.Request) {
 	}
 	dohEnabled := !s.spec.DevMode && (s.spec.AntiCensor == nil || !s.spec.AntiCensor.DisableDOH)
 	checks["doh"] = diagnosticCheck{OK: dohEnabled}
-	checks["public_xhttp_inbound"] = diagnosticCheck{OK: s.spec.AntiCensor != nil && s.spec.AntiCensor.PublicXHTTPPort > 0}
-	if !checks["public_xhttp_inbound"].OK {
-		checks["public_xhttp_inbound"] = diagnosticCheck{
-			OK:      false,
-			Message: "fallback profile exported, but no extra public XHTTP inbound is enabled",
-		}
+	checks["public_xhttp_tls"] = diagnosticCheck{OK: s.spec.PrimaryXHTTPIsPublished() || s.spec.PublicXHTTPTLS != nil}
+	if !checks["public_xhttp_tls"].OK {
+		checks["public_xhttp_tls"] = diagnosticCheck{OK: false, Message: "published XHTTP/TLS ingress is not configured"}
 	}
 	warpEnabled := s.spec.AntiCensor != nil && s.spec.AntiCensor.WARPProxy
 	checks["warp_udp_warning"] = diagnosticCheck{OK: !warpEnabled, Message: "WARP disabled"}

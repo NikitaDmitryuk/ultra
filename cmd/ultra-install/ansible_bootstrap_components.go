@@ -28,16 +28,6 @@ func runBootstrapComponents(
 	generation int,
 	python, executable string,
 ) error {
-	return runBootstrapComponentsAdapted(ctx, inventory, variables, directory, generation, "", python, executable)
-}
-
-func runBootstrapComponentsAdapted(
-	ctx context.Context,
-	inventory, variables map[string]any,
-	directory string,
-	generation int,
-	sourceStage, python, executable string,
-) error {
 	aliases, err := bootstrapComponentExits(inventory)
 	if err != nil {
 		return err
@@ -59,17 +49,7 @@ func runBootstrapComponentsAdapted(
 		}
 		var receipt deployansible.Receipt
 		var runErr error
-		if generation == 1 && operation == "bootstrap-postgres" && sourceStage != "" {
-			receipt, runErr = deployansible.RunLocalRetryFailedAdaptedBootstrapPostgres(
-				ctx,
-				inventory,
-				vars,
-				target,
-				sourceStage,
-				python,
-				executable,
-			)
-		} else if target == source {
+		if target == source {
 			receipt, runErr = deployansible.RunLocalRetryFailed(ctx, operation, inventory, vars, target, python, executable)
 		} else {
 			receipt, runErr = deployansible.RunLocalRetryFailedPinned(ctx, operation, inventory, vars, target, source, python, executable)
@@ -195,7 +175,7 @@ func bootstrapComponentCAName(inventory map[string]any, alias string) (string, e
 	var spec config.Spec
 	if err != nil || json.Unmarshal(raw, &spec) != nil || spec.Role != config.RoleExit ||
 		spec.TunnelTLSProvision != config.TunnelTLSACME || spec.SplithttpHost != domain ||
-		spec.SplitHTTPTLS.ServerName != domain || spec.SplitHTTPTLS.OmitSNI || spec.SplitHTTPTLS.SNIMode == "omit" {
+		spec.SplitHTTPTLS.ServerName != domain || spec.SplitHTTPTLS.OmitSNI {
 		return "", errors.New("bootstrap_component_ca_policy_invalid")
 	}
 	return domain, nil

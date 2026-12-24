@@ -2,18 +2,57 @@ package db
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	"github.com/google/uuid"
 )
+
+type trafficFixtureSample struct {
+	ExitTag       string
+	UserUUID      string
+	CollectedAt   time.Time
+	UplinkBytes   int64
+	DownlinkBytes int64
+}
+
+func recordTrafficFixtures(ctx context.Context, d *DB, samples []trafficFixtureSample) error {
+	for _, s := range samples {
+		var account string
+		if err := d.Pool.QueryRow(ctx, `SELECT account_id::text FROM users WHERE uuid=$1`, s.UserUUID).Scan(&account); err != nil {
+			return err
+		}
+		exitID := strings.TrimPrefix(s.ExitTag, "to-exit-")
+		if strings.HasPrefix(s.ExitTag, "gaming-to-exit-") {
+			exitID = strings.TrimPrefix(s.ExitTag, "gaming-to-exit-")
+		}
+		// Fixture routes include removed/manual exits; seed their historical scope.
+		if exitID != "" && exitID != "direct" && exitID != "block" {
+			if _, err := d.Pool.Exec(ctx, `INSERT INTO quota_exit_membership VALUES($1,'manual') ON CONFLICT DO NOTHING`, exitID); err != nil {
+				return err
+			}
+		}
+		batch := runtimestate.TrafficBatch{
+			Version: runtimestate.TrafficBatchV2, NodeID: uuid.NewString(), BatchID: uuid.NewString(), CollectedAt: s.CollectedAt,
+			Samples: []runtimestate.Sample{{AccountID: account, ExitID: exitID, ExitTag: s.ExitTag,
+				Period: s.CollectedAt.UTC().Format("2006-01"), CollectedAt: s.CollectedAt,
+				UplinkBytes: s.UplinkBytes, DownlinkBytes: s.DownlinkBytes}},
+		}
+		if err := NewTrafficRepo(d).RecordBatch(ctx, batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func TestTrafficBucketExpr(t *testing.T) {
 	tests := []struct {
 		bucket  string
 		wantErr bool
 	}{
-		{bucket: "5m"},
+		{bucket: "5m", wantErr: true},
 		{bucket: "1h"},
 		{bucket: "6h"},
 		{bucket: "1d"},
@@ -51,11 +90,11 @@ func TestTrafficTimelineByBuckets(t *testing.T) {
 
 	now := time.Now().UTC()
 	hourStart := now.Truncate(time.Hour)
-	samples := []TrafficSample{
+	samples := []trafficFixtureSample{
 		{UserUUID: userUUID, CollectedAt: hourStart.Add(5 * time.Minute), UplinkBytes: 100, DownlinkBytes: 200},
 		{UserUUID: userUUID, CollectedAt: hourStart.Add(35 * time.Minute), UplinkBytes: 300, DownlinkBytes: 400},
 	}
-	if err := repo.RecordSamples(ctx, samples); err != nil {
+	if err := recordTrafficFixtures(ctx, database, samples); err != nil {
 		t.Fatalf("record samples: %v", err)
 	}
 
@@ -68,6 +107,14 @@ func TestTrafficTimelineByBuckets(t *testing.T) {
 	}
 	if points[0].UplinkBytes != 400 || points[0].DownlinkBytes != 600 || points[0].TotalBytes != 1000 {
 		t.Fatalf("unexpected totals: %+v", points[0])
+	}
+	monthly, err := repo.GetMonthlyUser(ctx, userUUID, hourStart.Year(), int(hourStart.Month()))
+	if err != nil || monthly.UplinkBytes != 400 || monthly.DownlinkBytes != 600 {
+		t.Fatalf("monthly totals: %+v, err=%v", monthly, err)
+	}
+	lastSeen, err := repo.GetLastSeenAll(ctx)
+	if err != nil || len(lastSeen) != 1 || !lastSeen[0].LastSeen.Equal(hourStart.Add(35*time.Minute)) {
+		t.Fatalf("last seen: %+v, err=%v", lastSeen, err)
 	}
 }
 
@@ -157,7 +204,7 @@ func TestTrafficTimelinesMergeUncompactedHistoryAndGroupBuckets(t *testing.T) {
 			oldDelete,
 		)
 	})
-	day := time.Now().UTC().Truncate(24 * time.Hour)
+	day := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
 	for _, h := range []int{1, 2, 7} {
 		if _, err := database.Pool.Exec(ctx, `INSERT INTO traffic_hourly(user_uuid,bucket_start,exit_tag,uplink_bytes) VALUES($1,$2,'x',1)`, userUUID, day.Add(time.Duration(h)*time.Hour)); err != nil {
 			t.Fatal(err)
@@ -331,15 +378,18 @@ func TestLegacyUUIDRotationMovesMirroredHourlyTraffic(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sum int64
-	if err := database.Pool.QueryRow(ctx, `SELECT COALESCE(sum(uplink_bytes),0) FROM traffic_hourly WHERE user_uuid=$1`, newUUID).Scan(&sum); err != nil || sum != 24 {
+	if err := database.Pool.QueryRow(ctx, `SELECT COALESCE(sum(uplink_bytes),0) FROM traffic_hourly WHERE user_uuid=$1`, newUUID).Scan(&sum); err != nil ||
+		sum != 24 {
 		t.Fatalf("rotated hourly sum=%d err=%v", sum, err)
 	}
 	var oldCount int
-	if err := database.Pool.QueryRow(ctx, `SELECT count(*) FROM traffic_hourly WHERE user_uuid=$1`, oldUUID).Scan(&oldCount); err != nil || oldCount != 0 {
+	if err := database.Pool.QueryRow(ctx, `SELECT count(*) FROM traffic_hourly WHERE user_uuid=$1`, oldUUID).Scan(&oldCount); err != nil ||
+		oldCount != 0 {
 		t.Fatalf("old hourly rows=%d err=%v", oldCount, err)
 	}
 	var last time.Time
-	if err := database.Pool.QueryRow(ctx, `SELECT last_seen_at FROM traffic_last_seen WHERE user_uuid=$1`, newUUID).Scan(&last); err != nil || !last.Equal(at.Add(time.Hour)) {
+	if err := database.Pool.QueryRow(ctx, `SELECT last_seen_at FROM traffic_last_seen WHERE user_uuid=$1`, newUUID).Scan(&last); err != nil ||
+		!last.Equal(at.Add(time.Hour)) {
 		t.Fatalf("new last seen=%s err=%v", last, err)
 	}
 }
@@ -408,5 +458,14 @@ func TestTrafficTimelineIncludesHourOverlappingWindowStart(t *testing.T) {
 	points, err := NewTrafficRepo(database).TrafficTimelineByBuckets(ctx, userUUID, time.Hour, "1h")
 	if err != nil || len(points) != 1 || points[0].UplinkBytes != 23 {
 		t.Fatalf("overlapping hour points=%+v err=%v", points, err)
+	}
+	if _, err := database.Pool.Exec(ctx, `INSERT INTO traffic_hourly(user_uuid,bucket_start,uplink_bytes) VALUES($1,$2,5),($1,$3,7),($1,$4,11)`, userUUID, bucket.Add(-time.Hour), bucket.Add(time.Hour), bucket.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	points, err = NewTrafficRepo(database).TrafficTimelineByBuckets(ctx, userUUID, time.Hour, "1h")
+	if err != nil || len(points) != 2 || !points[0].BucketStart.Equal(bucket) || points[0].UplinkBytes != 23 ||
+		!points[1].BucketStart.Equal(bucket.Add(time.Hour)) ||
+		points[1].UplinkBytes != 7 {
+		t.Fatalf("window boundaries points=%+v err=%v", points, err)
 	}
 }

@@ -15,24 +15,26 @@ import (
 	"sync/atomic"
 	"time"
 
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 	"golang.org/x/net/proxy"
 
+	"github.com/NikitaDmitryuk/ultra/internal/adminapi"
 	"github.com/NikitaDmitryuk/ultra/internal/db"
 )
 
 // Bot orchestrates long polling and the Mini App HTTP server.
 type Bot struct {
-	self                atomic.Pointer[tgbotapi.User]
+	diagnosticSends     diagnosticSendState
+	self                atomic.Pointer[telegramUser]
 	telegramLastSuccess atomic.Int64
 	subscriptionCache   *subscriptionCache
 	databaseReady       func(context.Context) bool
 	memberships         membershipCache
 	picker              memberPicker
-	api                 *tgbotapi.BotAPI
+	api                 *http.Client
 	botToken            string
 	adminRepo           botAdminRepo
 	teleRepo            *db.TelegramRepo
+	leakRepo            leakSummaryRepo
 	alertsTele          alertsTeleRepo
 	msgSender           messageSender
 	miniAppURL          string // public HTTPS URL of the Mini App (e.g. https://bot.example.com:8444)
@@ -70,16 +72,14 @@ func New(
 		}
 	}
 	// Construction is entirely local: Telegram can be unavailable at startup.
-	api := &tgbotapi.BotAPI{Token: botToken, Client: client, Buffer: 100}
-	api.SetAPIEndpoint(tgbotapi.APIEndpoint)
 	bot := &Bot{
 		happAcceptanceFile: os.Getenv("ULTRA_HAPP_ACCEPTANCE_FILE"),
-		api:                api,
+		api:                client,
 		botToken:           botToken,
 		adminRepo:          adminRepo,
 		teleRepo:           teleRepo,
+		leakRepo:           teleRepo,
 		alertsTele:         teleRepo,
-		msgSender:          api,
 		miniAppURL:         miniAppURL,
 		adminAPIURL:        adminAPIURL,
 		adminAPIToken:      adminAPIToken,
@@ -91,9 +91,10 @@ func New(
 // RunPolling starts Telegram long polling and blocks until ctx is cancelled.
 func (b *Bot) RunPolling(ctx context.Context) error {
 	for attempt := 0; ctx.Err() == nil; attempt++ {
-		var self tgbotapi.User
+		var self telegramUser
 		if err := b.telegramJSON(ctx, "getMe", nil, &self); err == nil {
 			b.self.Store(&self)
+			go b.retryMiniAppMenuButton(ctx)
 			if b.subscriptionCache != nil && validBotUsername(self.UserName) {
 				if err := b.subscriptionCache.setBotUsername(self.UserName); err != nil {
 					b.log.Warn("bot username cache unavailable")
@@ -108,14 +109,39 @@ func (b *Bot) RunPolling(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (b *Bot) telegramSelf() tgbotapi.User {
+func (b *Bot) retryMiniAppMenuButton(ctx context.Context) {
+	retryMiniAppMenuButton(ctx, b.setMiniAppMenuButton, waitTelegramRetry, func() {
+		b.log.Warn("mini app menu button update failed")
+	})
+}
+
+func retryMiniAppMenuButton(
+	ctx context.Context,
+	set func(context.Context) error,
+	wait func(context.Context, time.Duration) bool,
+	logFailure func(),
+) {
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		err := set(ctx)
+		if err == nil {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		retryAfter, terminal := telegramFailure(err)
+		logFailure()
+		if terminal || !wait(ctx, retryDelay(attempt, retryAfter)) {
+			return
+		}
+	}
+}
+
+func (b *Bot) telegramSelf() telegramUser {
 	if self := b.self.Load(); self != nil {
 		return *self
 	}
-	if b.api != nil {
-		return b.api.Self
-	}
-	return tgbotapi.User{}
+	return telegramUser{}
 }
 
 // Handler returns an http.Handler serving the Mini App API and embedded frontend.
@@ -124,7 +150,16 @@ func (b *Bot) Handler() http.Handler {
 	mux := http.NewServeMux()
 	b.registerMiniAppRoutes(mux)
 	b.registerHealthRoutes(mux)
-	return withTimeout(30*time.Second, observeMiniAppActions(b.log, mux))
+	handler := observeMiniAppActions(b.log, mux)
+	normal := withTimeout(30*time.Second, handler)
+	downloads := withTimeout(adminapi.DiagnosticsDownloadTimeout, handler)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isDiagnosticDownload(r) || isDiagnosticSend(r) {
+			downloads.ServeHTTP(w, r)
+			return
+		}
+		normal.ServeHTTP(w, r)
+	})
 }
 
 func withTimeout(d time.Duration, next http.Handler) http.Handler {

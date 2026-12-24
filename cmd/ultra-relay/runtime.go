@@ -23,8 +23,8 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/db"
+	"github.com/NikitaDmitryuk/ultra/internal/diagnostics"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	"github.com/NikitaDmitryuk/ultra/internal/stats"
@@ -114,6 +114,13 @@ type runtimeRunner interface {
 	Close() error
 }
 
+func reportListenerFailure(ch chan<- error, err error) {
+	select {
+	case ch <- err:
+	default:
+	}
+}
+
 type bridgeRuntime struct {
 	mu              sync.RWMutex
 	applyMu         sync.Mutex // local work only; never held across PostgreSQL/network calls
@@ -135,9 +142,10 @@ type bridgeRuntime struct {
 	state           *runtimestate.Store
 	runner          runtimeRunner
 	spec            *config.Spec
-	strategy        mimic.Strategy
 	logLevel        string
 	selector        *exits.Selector
+	gamingSelector  *exits.Selector
+	admission       *proxy.XHTTPAdmission
 	applications    *auth.RouteApplications
 	collector       *stats.Collector
 	log             *slog.Logger
@@ -230,6 +238,16 @@ func (r *bridgeRuntime) apply(reason string, force bool) error {
 	defer r.applyMu.Unlock()
 	return r.applyLocked(reason, force)
 }
+func (r *bridgeRuntime) reloadSplitRouting(ctx context.Context) {
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+	// A received signal can have been waiting behind another apply at shutdown.
+	if ctx.Err() != nil {
+		return
+	}
+	r.log.Info("received SIGUSR1, reloading xray config")
+	_ = r.applyLocked("geo assets reload", true)
+}
 func (r *bridgeRuntime) applyLocked(reason string, force bool) (err error) {
 	r.mu.RLock()
 	users := append([]auth.User(nil), r.users...)
@@ -239,6 +257,9 @@ func (r *bridgeRuntime) applyLocked(reason string, force bool) (err error) {
 	r.mu.RUnlock()
 	if fault || confirmed.IsZero() || !r.now().Before(confirmed.Add(runtimeLease)) || confirmed.After(r.now().Add(time.Minute)) {
 		_ = r.runner.Close()
+		if r.admission != nil {
+			r.admission.ReplaceCredentials(nil)
+		}
 		r.mu.Lock()
 		r.appliedRevision = 0
 		r.mu.Unlock()
@@ -246,13 +267,20 @@ func (r *bridgeRuntime) applyLocked(reason string, force bool) (err error) {
 		r.applications.Finish(errors.New("runtime snapshot expired"))
 		return errors.New("runtime snapshot expired")
 	}
+	pairs := make([]runtimestate.QuotaPair, 0, len(users)*len(nodes))
+	for _, u := range users {
+		for _, n := range nodes {
+			pairs = append(pairs, runtimestate.QuotaPair{AccountID: u.AccountID, ExitID: n.ID})
+		}
+	}
+	remaining, remainingErr := r.state.RemainingMany(pairs)
 	// Clone each slice: cached authoritative exclusions must not be changed by a
 	// temporary local budget exhaustion or health observation.
 	for i := range users {
 		users[i].ExcludedExitIDs = append([]string(nil), users[i].ExcludedExitIDs...)
-		for _, n := range nodes {
-			left, e := r.state.Remaining(users[i].AccountID, n.ID)
-			if e != nil || left <= 0 {
+		for j, n := range nodes {
+			left := remaining[i*len(nodes)+j]
+			if remainingErr != nil || left.Err != nil || left.Bytes <= 0 {
 				users[i].ExcludedExitIDs = append(users[i].ExcludedExitIDs, n.ID)
 			}
 		}
@@ -272,7 +300,7 @@ func (r *bridgeRuntime) applyLocked(reason string, force bool) (err error) {
 		r.selector.SetActiveID(active)
 	}
 	users = auth.ExpandRoutes(users)
-	users = applyEffectiveUserExits(users, enabled, active, r.selector.HealthSnapshot())
+	users = applyBridgeEffectiveUserExits(users, enabled, active, r.selector.HealthSnapshot(), selectorHealth(r.gamingSelector))
 	if !force && reflect.DeepEqual(users, r.lastApplied) && reflect.DeepEqual(nodes, r.lastNodes) && active == r.lastActive &&
 		r.runner.Status().Error == "" {
 		r.applications.Begin(users)
@@ -284,7 +312,7 @@ func (r *bridgeRuntime) applyLocked(reason string, force bool) (err error) {
 	}
 	r.applications.Begin(users)
 	defer func() { r.applications.Finish(err) }()
-	data, err := config.BuildBridgeXRayJSON(r.spec, users, nodes, active, r.strategy, r.logLevel)
+	data, err := config.BuildBridgeXRayJSON(r.spec, users, nodes, active, r.logLevel)
 	if err != nil {
 		return err
 	}
@@ -298,6 +326,15 @@ func (r *bridgeRuntime) applyLocked(reason string, force bool) (err error) {
 	r.lastApplied = users
 	r.lastNodes = nodes
 	r.lastActive = active
+	if r.admission != nil {
+		credentials := make([]string, 0, len(users))
+		for _, user := range users {
+			if user.RoutePurpose != auth.RouteGaming && (user.Kind == "" || user.Kind == "vless") {
+				credentials = append(credentials, user.UUID)
+			}
+		}
+		r.admission.ReplaceCredentials(credentials)
+	}
 	r.mu.Lock()
 	r.appliedRevision = r.revision
 	r.mu.Unlock()
@@ -338,22 +375,29 @@ func (r *bridgeRuntime) refresh(ctx context.Context, database *db.DB, users *aut
 	r.mu.RUnlock()
 	checkpoint := r.collector.Checkpoint
 	if recovering {
+		// Make room for reconciliation before queuing all cumulative reservations.
+		// A replay deadline can still commit validated pages; the next refresh resumes.
+		stage = "traffic_replay"
+		if err := r.collector.Replay(c); err != nil {
+			return err
+		}
 		checkpoint = r.collector.CheckpointFull
 	}
 	stage = "traffic_checkpoint"
 	if err := checkpoint(c); err != nil {
-		return err
+		if !errors.Is(err, runtimestate.ErrJournalFull) {
+			return err
+		}
+		stage = "traffic_replay"
+		if err := r.collector.Replay(c); err != nil {
+			return err
+		}
+		stage = "traffic_checkpoint"
+		if err := checkpoint(c); err != nil {
+			return err
+		}
 	}
 	quotas := db.NewQuotaRepo(database)
-	stage = "traffic_pending_batches"
-	pendingBatches, err := r.state.PendingBatches(0)
-	if err != nil {
-		return err
-	}
-	stage = "quota_preflight"
-	if err = quotas.PreflightBatches(c, pendingBatches); err != nil {
-		return err
-	}
 	stage = "traffic_replay"
 	if err := r.collector.Replay(c); err != nil {
 		return err
@@ -431,7 +475,7 @@ func (r *bridgeRuntime) refresh(ctx context.Context, database *db.DB, users *aut
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	err = r.commitCandidate(payload, now, data)
+	err = r.commitCandidateContext(ctx, payload, now, data)
 
 	if err != nil {
 		r.setError("runtime_apply_failed")
@@ -462,24 +506,31 @@ func (r *bridgeRuntime) refresh(ctx context.Context, database *db.DB, users *aut
 // the previous authorization and never extends its lease. A persistence failure
 // restores the previous configuration without extending its authorization.
 func (r *bridgeRuntime) commitCandidate(payload runtimeSnapshotV1, now time.Time, data []byte) (err error) {
+	return r.commitCandidateContext(context.Background(), payload, now, data)
+}
+
+func (r *bridgeRuntime) commitCandidateContext(ctx context.Context, payload runtimeSnapshotV1, now time.Time, data []byte) (err error) {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.mu.RLock()
 	oldUsers, oldNodes, oldLimits, oldConfirmed, oldRevision := r.users, r.nodes, r.limits, r.confirmed, r.revision
 	r.mu.RUnlock()
 	live := payload.users()
-	validationUsers := applyEffectiveUserExits(
+	validationUsers := applyBridgeEffectiveUserExits(
 		auth.ExpandRoutes(live),
 		exits.FilterEnabled(payload.Nodes),
 		r.selector.ActiveID(),
 		r.selector.HealthSnapshot(),
+		selectorHealth(r.gamingSelector),
 	)
 	validationConfig, validationErr := config.BuildBridgeXRayJSON(
 		r.spec,
 		validationUsers,
 		payload.Nodes,
 		r.selector.ActiveID(),
-		r.strategy,
 		r.logLevel,
 	)
 	if validationErr != nil {
@@ -562,13 +613,25 @@ func (r *bridgeRuntime) commitCandidate(payload runtimeSnapshotV1, now time.Time
 // The listener is present while the control database is unavailable. It exposes
 // no credentials and rejects mutations until the full authenticated API is ready.
 type runtimeHTTP struct {
-	mu      sync.RWMutex
-	next    http.Handler
-	token   [32]byte
-	runtime *bridgeRuntime
+	mu        sync.RWMutex
+	next      http.Handler
+	token     [32]byte
+	runtime   *bridgeRuntime
+	lifecycle sync.Mutex
+	stopping  bool
+	active    sync.WaitGroup
 }
 
 func (h *runtimeHTTP) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	h.lifecycle.Lock()
+	if h.stopping {
+		h.lifecycle.Unlock()
+		http.Error(w, "shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	h.active.Add(1)
+	h.lifecycle.Unlock()
+	defer h.active.Done()
 	h.mu.RLock()
 	next := h.next
 	h.mu.RUnlock()
@@ -576,13 +639,28 @@ func (h *runtimeHTTP) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		next.ServeHTTP(w, req)
 		return
 	}
+	profiling := strings.HasPrefix(req.URL.Path, "/v1/diagnostics/")
+	if profiling {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	token := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 	sum := sha256.Sum256([]byte(token))
 	if !strings.HasPrefix(req.Header.Get("Authorization"), "Bearer ") || subtle.ConstantTimeCompare(sum[:], h.token[:]) != 1 {
+		if profiling {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if profiling {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"diagnostics_unavailable"}`))
+		return
+	}
 	if req.Method == "GET" && (req.URL.Path == "/v1/health" || req.URL.Path == "/v1/hardening") {
 		_ = json.NewEncoder(w).
 			Encode(map[string]any{"runtime": h.runtime.status(), "reload": h.runtime.runner.Status(), "control_ready": false})
@@ -594,9 +672,17 @@ func (h *runtimeHTTP) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 func (h *runtimeHTTP) install(next http.Handler) { h.mu.Lock(); h.next = next; h.mu.Unlock() }
 
+func (h *runtimeHTTP) stop() {
+	h.lifecycle.Lock()
+	h.stopping = true
+	h.lifecycle.Unlock()
+	h.active.Wait()
+}
+
 type bridgeOptions struct {
 	CacheOnly     bool
 	probeInterval time.Duration // Private test hook; CLI keeps the production interval.
+	checkpointed  *bool         // Positive shutdown evidence, set only after closing durable state.
 }
 
 type bridgeHostRunner interface {
@@ -604,6 +690,55 @@ type bridgeHostRunner interface {
 	stats.XrayInstance
 	DrainAccountTraffic() map[string]map[string][2]int64
 	ProbeExit(context.Context, exits.Node, []string) exits.Health
+	ProbeGamingExit(context.Context, exits.Node, []string) exits.Health
+}
+
+func selectorHealth(selector *exits.Selector) map[string]exits.Health {
+	if selector == nil {
+		return nil
+	}
+	return selector.HealthSnapshot()
+}
+
+func applyBridgeEffectiveUserExits(
+	users []auth.User,
+	enabled []exits.Node,
+	activeID string,
+	health, gamingHealth map[string]exits.Health,
+) []auth.User {
+	out := applyEffectiveUserExits(users, enabled, activeID, health)
+	for i := range out {
+		if out[i].RoutePurpose == auth.RouteGaming {
+			out[i].EffectiveExitID = out[i].SelectExit(enabled, activeID, gamingHealth)
+		}
+	}
+	return out
+}
+
+func newBridgeExitSelectors(runner bridgeHostRunner, targets []string) (*exits.Selector, *exits.Selector) {
+	ordinary := exits.NewSelector(func(ctx context.Context, n exits.Node) exits.Health {
+		return runner.ProbeExit(ctx, n, targets)
+	})
+	gaming := exits.NewSelector(func(ctx context.Context, n exits.Node) exits.Health {
+		return runner.ProbeGamingExit(ctx, n, targets)
+	})
+	return ordinary, gaming
+}
+
+func gamingProbeNodes(nodes []exits.Node, users []auth.User) []exits.Node {
+	needed := make(map[string]struct{})
+	for _, user := range users {
+		if user.RoutePurpose == auth.RouteGaming && user.FixedExit && user.PreferredExitID != nil {
+			needed[*user.PreferredExitID] = struct{}{}
+		}
+	}
+	filtered := make([]exits.Node, 0, len(needed))
+	for _, node := range nodes {
+		if _, ok := needed[node.ID]; ok && node.Enabled {
+			filtered = append(filtered, node)
+		}
+	}
+	return filtered
 }
 
 func runBridge(
@@ -611,11 +746,10 @@ func runBridge(
 	spec *config.Spec,
 	specPath, statePath, token string,
 	runner bridgeHostRunner,
-	strategy mimic.Strategy,
 	xrayLog string,
 	log *slog.Logger,
 	options ...bridgeOptions,
-) error {
+) (returnErr error) {
 	var opts bridgeOptions
 	if len(options) != 0 {
 		opts = options[0]
@@ -640,21 +774,89 @@ func runBridge(
 		log.Error("private runtime state unavailable; VPN closed", "code", "state_unavailable")
 		return runClosedDiagnostics(ctx, spec.AdminListen, token, runner, opts.CacheOnly)
 	}
-	defer func() { _ = state.Close() }()
+	checkpointed := false
+	defer func() {
+		if err := state.Close(); err != nil {
+			log.Error("runtime state close failed; buffered traffic may be lost", "code", "state_close_failed")
+			returnErr = errors.Join(returnErr, errors.New("runtime state close failed"))
+		}
+		if opts.checkpointed != nil {
+			*opts.checkpointed = checkpointed && returnErr == nil
+		}
+	}()
 	r := &bridgeRuntime{
 		state:        state,
 		runner:       runner,
 		spec:         spec,
-		strategy:     strategy,
 		logLevel:     xrayLog,
 		log:          log,
 		now:          time.Now,
 		applications: &auth.RouteApplications{},
 		cacheOnly:    opts.CacheOnly,
 	}
-	r.selector = exits.NewSelector(func(c context.Context, n exits.Node) exits.Health {
-		return runner.ProbeExit(c, n, spec.HealthTargets())
-	})
+	child, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	listenerFailure := make(chan error, 1)
+	var landingServer *http.Server
+	var admissionServer *http.Server
+	defer func() {
+		cancel()
+		if landingServer != nil {
+			_ = landingServer.Close()
+		}
+		if admissionServer != nil {
+			_ = admissionServer.Close()
+		}
+		wg.Wait()
+		if err := runner.Close(); err != nil {
+			log.Error("proxy shutdown failed; buffered traffic may be lost", "code", "proxy_shutdown_failed")
+			returnErr = errors.Join(returnErr, errors.New("proxy shutdown failed"))
+		}
+		if r.collector != nil {
+			if err := r.collector.Close(); err != nil {
+				log.Error("final stats checkpoint failed; buffered traffic may be lost", "code", "stats_checkpoint_failed")
+				returnErr = errors.Join(returnErr, errors.New("final stats checkpoint failed"))
+			} else {
+				checkpointed = true
+			}
+		}
+	}()
+	if spec.PrimaryXHTTPIsPublished() {
+		var landingListener net.Listener
+		landingServer, landingListener, err = makeLandingServer(spec.PrimaryXHTTP.BackendPort + 2)
+		if err != nil {
+			cancel()
+			return errors.New("landing listener unavailable")
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := landingServer.Serve(landingListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("landing listener failed", "code", "landing_listener_failed")
+				reportListenerFailure(listenerFailure, errors.New("landing listener failed"))
+				cancel()
+			}
+		}()
+		closeServerWhenDone(child, landingServer)
+	}
+	admission, admissionServer, admissionListener, admissionErr := makeXHTTPAdmission(spec)
+	if admissionErr != nil {
+		return errors.New("XHTTP admission listener unavailable")
+	}
+	r.admission = admission
+	if admissionServer != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := admissionServer.Serve(admissionListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("XHTTP admission listener failed", "code", "xhttp_admission_listener_failed")
+				reportListenerFailure(listenerFailure, errors.New("XHTTP admission listener failed"))
+				cancel()
+			}
+		}()
+		closeServerWhenDone(child, admissionServer)
+	}
+	r.selector, r.gamingSelector = newBridgeExitSelectors(runner, spec.HealthTargets())
 	if cached, e := state.LoadSnapshot(); e == nil {
 		if p, e := decodeRuntimeSnapshot(cached, runtimeFingerprint(spec), r.now()); e == nil {
 			r.users = p.users()
@@ -674,13 +876,8 @@ func runBridge(
 			r.lastError = "snapshot_unusable"
 		}
 	}
-	r.collector = stats.NewDurable(runner, nil, r, state, log)
+	r.collector = stats.NewDurable(runner, nil, state, log)
 	r.collector.Start()
-	defer r.collector.Close()
-	child, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var wg sync.WaitGroup
-	listenerFailure := make(chan error, 1)
 	handler := &runtimeHTTP{token: sha256.Sum256([]byte(token)), runtime: r}
 	if token != "" {
 		host, _, e := net.SplitHostPort(spec.AdminListen)
@@ -697,7 +894,11 @@ func runBridge(
 			ReadTimeout:       30 * time.Second,
 			WriteTimeout:      30 * time.Second,
 		}
-		defer func() { _ = server.Close() }()
+		defer func() {
+			cancel()
+			_ = server.Close()
+			handler.stop()
+		}()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -730,6 +931,26 @@ func runBridge(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		interval := opts.probeInterval
+		if interval <= 0 {
+			interval = 10 * time.Second
+		}
+		r.gamingSelector.RunWorker(
+			child,
+			interval,
+			func(context.Context) ([]exits.Node, error) {
+				return gamingProbeNodes(exits.FilterEnabled(r.Nodes()), auth.ExpandRoutes(r.List())), nil
+			},
+			func() {
+				if e := r.apply("gaming exit health selection", false); e != nil {
+					r.setError("route_apply_failed")
+				}
+			},
+		)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -745,18 +966,24 @@ func runBridge(
 	}()
 	if !opts.CacheOnly {
 		wg.Add(1)
-		go func() { defer wg.Done(); r.control(child, &wg, handler, specPath, token) }()
+		go func() { defer wg.Done(); r.control(child, &wg, handler, specPath, statePath, token) }()
 	}
 	<-child.Done()
 	cancel()
 	wg.Wait()
-	_ = runner.Close()
 	select {
 	case e := <-listenerFailure:
 		return e
 	default:
 	}
 	return nil
+}
+
+func closeServerWhenDone(ctx context.Context, server *http.Server) {
+	go func() {
+		<-ctx.Done()
+		_ = server.Close()
+	}()
 }
 
 // Never replace an unreadable accounting DB with an empty one: doing so would
@@ -803,7 +1030,7 @@ func runClosedDiagnostics(ctx context.Context, listen, token string, runner runt
 	return err
 }
 
-func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler *runtimeHTTP, specPath, token string) {
+func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler *runtimeHTTP, specPath, statePath, token string) {
 	var database *db.DB
 	for ctx.Err() == nil {
 		c, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -824,6 +1051,7 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 		return
 	}
 	defer database.Close()
+	defer handler.stop()
 	keys, keyErr := subscriptionkey.Load(os.Getenv("ULTRA_SUBSCRIPTION_ENCRYPTION_KEY_FILE"))
 	if keyErr != nil {
 		r.log.Warn("subscription recovery and issuance unavailable: encryption key not configured")
@@ -880,6 +1108,17 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 			r.setError("admin_initialization_failed")
 			return
 		}
+		profiler, err := diagnostics.New(statePath+".diagnostics", r.log)
+		if err != nil {
+			r.log.Warn("diagnostic captures unavailable", "code", "diagnostics_unavailable")
+		} else {
+			srv.Diagnostics = profiler
+			stopProfiler := context.AfterFunc(ctx, profiler.Close)
+			defer func() {
+				stopProfiler()
+				profiler.Close()
+			}()
+		}
 		srv.ReloadStatus = r.runner.Status
 		srv.RouteStatus = r.applications.Status
 		srv.RuntimeStatus = r.status
@@ -907,10 +1146,22 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 		handler.install(srv.Handler())
 	}
 	if r.spec.SplitRoutingEnabled() {
-		registerSplitRoutingUSR1(r.log, func([]auth.User) { _ = r.apply("geo assets reload", true) }, users)
+		registerSplitRoutingUSR1(ctx, wg, func() { r.reloadSplitRouting(ctx) })
 	}
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
+	r.refreshLoop(ctx, wake, ticker.C, refresh)
+}
+
+// refreshLoop reconciles with the authoritative database on every wake and
+// periodic tick. A local spec fingerprint cannot detect changed database rows
+// or renew the confirmed lease. applyLocked already avoids redundant reloads.
+func (r *bridgeRuntime) refreshLoop(
+	ctx context.Context,
+	wake <-chan struct{},
+	ticks <-chan time.Time,
+	refresh func(context.Context) error,
+) {
 	for ctx.Err() == nil {
 		if err := refresh(ctx); err != nil {
 			r.log.Warn("runtime refresh unavailable; retaining last confirmed state", "code", "runtime_refresh_failed")
@@ -919,7 +1170,7 @@ func (r *bridgeRuntime) control(ctx context.Context, wg *sync.WaitGroup, handler
 		case <-ctx.Done():
 			return
 		case <-wake:
-		case <-ticker.C:
+		case <-ticks:
 		}
 	}
 }

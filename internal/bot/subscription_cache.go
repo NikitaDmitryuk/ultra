@@ -32,6 +32,7 @@ type cachedSubscription struct {
 }
 type subscriptionCacheSnapshot struct {
 	Version         int                           `json:"version"`
+	Revision        int64                         `json:"revision,omitempty"`
 	HappDefaultJSON bool                          `json:"happ_default_json,omitempty"`
 	HappExitPing    bool                          `json:"happ_exit_ping,omitempty"`
 	BotUsername     string                        `json:"bot_username,omitempty"`
@@ -45,6 +46,8 @@ type subscriptionCache struct {
 	path                 string
 	entries              map[string]cachedSubscription
 	generation           uint64
+	revision             int64
+	revisionPending      bool
 	happDefaultJSON      bool
 	happExitPing         bool
 	botUsername          string
@@ -75,12 +78,14 @@ func (b *Bot) ConfigureSubscriptionCache(path string) error {
 	}
 	if err == nil {
 		var snapshot subscriptionCacheSnapshot
-		if len(data) > maxSubscriptionCacheSize || json.Unmarshal(data, &snapshot) != nil || snapshot.Version != 1 {
+		if len(data) > maxSubscriptionCacheSize || json.Unmarshal(data, &snapshot) != nil || snapshot.Version != 1 ||
+			snapshot.Revision < 0 {
 			return errors.New("invalid subscription cache")
 		}
 		if !validSubscriptionMetadataGeneration(snapshot) {
 			return errors.New("invalid subscription cache metadata generation")
 		}
+		c.revision = snapshot.Revision
 		c.happDefaultJSON = snapshot.HappDefaultJSON
 		c.happExitPing = snapshot.HappExitPing
 		if validBotUsername(snapshot.BotUsername) {
@@ -127,6 +132,7 @@ func (c *subscriptionCache) replaceLocked(entries map[string]cachedSubscription)
 	data, err := json.Marshal(
 		subscriptionCacheSnapshot{
 			Version:         1,
+			Revision:        c.revision,
 			HappDefaultJSON: c.happDefaultJSON,
 			HappExitPing:    c.happExitPing,
 			BotUsername:     c.botUsername,
@@ -174,6 +180,7 @@ func (c *subscriptionCache) replaceLocked(entries map[string]cachedSubscription)
 		}
 	}
 	c.entries = entries
+	c.revisionPending = false
 	return nil
 }
 
@@ -263,7 +270,7 @@ func (b *Bot) refreshSubscriptionCache(ctx context.Context) error {
 	if readErr != nil || len(data) > maxSubscriptionCacheSize {
 		return errors.New("subscription cache response too large")
 	}
-	if err = json.Unmarshal(data, &snapshot); err != nil || snapshot.Version != 1 {
+	if err = json.Unmarshal(data, &snapshot); err != nil || snapshot.Version != 1 || snapshot.Revision < 0 {
 		return errors.New("invalid subscription cache response")
 	}
 	if !validSubscriptionMetadataGeneration(snapshot) {
@@ -275,17 +282,20 @@ func (b *Bot) refreshSubscriptionCache(ctx context.Context) error {
 			return errors.New("subscription cache upstream stale")
 		}
 	}
-	b.subscriptionCache.mu.Lock()
-	defer b.subscriptionCache.mu.Unlock()
-	if generation != b.subscriptionCache.generation {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.revisionPending || snapshot.Revision != c.revision {
+		return errors.New("subscription cache revision mismatch")
+	}
+	if generation != c.generation {
 		return errors.New("subscription cache refresh superseded by revocation")
 	}
-	if b.subscriptionCache.revocationOverflow {
+	if c.revocationOverflow {
 		return errors.New("subscription cache refresh exceeded revocation bound")
 	}
 	for key := range snapshot.Entries {
 		if len(key) >= 64 {
-			if _, revoked := b.subscriptionCache.revokedDuringRefresh[key[:64]]; revoked {
+			if _, revoked := c.revokedDuringRefresh[key[:64]]; revoked {
 				delete(snapshot.Entries, key)
 			}
 		}
@@ -348,6 +358,8 @@ func subscriptionCacheFailureReason(err error) string {
 		return "invalid_response"
 	case message == "subscription cache upstream stale":
 		return "upstream_stale"
+	case message == "subscription cache revision mismatch":
+		return "revision_mismatch"
 	case message == "subscription cache refresh superseded by revocation":
 		return "superseded_by_revocation"
 	case message == "subscription cache refresh exceeded revocation bound":
@@ -361,6 +373,10 @@ func subscriptionCacheFailureReason(err error) string {
 }
 
 func (b *Bot) StartSubscriptionCacheWorker(ctx context.Context) {
+	revisionChanged := make(chan struct{}, 1)
+	if b.subscriptionCache != nil {
+		go b.watchSubscriptionCacheRevision(ctx, revisionChanged)
+	}
 	go func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
@@ -382,10 +398,77 @@ func (b *Bot) StartSubscriptionCacheWorker(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
+			case <-revisionChanged:
+				refreshAt = time.Time{}
 			case <-ticker.C:
 			}
 		}
 	}()
+}
+
+// Poll independently of the bulk export so a revision can fence a slow refresh.
+func (b *Bot) watchSubscriptionCacheRevision(ctx context.Context, changed chan<- struct{}) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var logAt time.Time
+	for {
+		pollCtx, cancel := context.WithTimeout(ctx, time.Second)
+		updated, err := b.syncSubscriptionCacheRevision(pollCtx)
+		cancel()
+		if updated {
+			select {
+			case changed <- struct{}{}:
+			default:
+			}
+		}
+		if err != nil && ctx.Err() == nil && !time.Now().Before(logAt) {
+			if b.log != nil {
+				b.log.Warn("subscription cache revision unavailable", "reason", subscriptionCacheFailureReason(err))
+			}
+			logAt = time.Now().Add(30 * time.Second)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (b *Bot) syncSubscriptionCacheRevision(ctx context.Context) (bool, error) {
+	c := b.subscriptionCache
+	if c == nil {
+		return false, nil
+	}
+	var reply struct {
+		Revision *int64 `json:"revision"`
+	}
+	status, err := b.relayJSON(ctx, http.MethodGet, "/v1/subscriptions/cache/revision", nil, &reply)
+	if err != nil {
+		if status != 0 {
+			return false, fmt.Errorf("subscription cache upstream status %d", status)
+		}
+		return false, errors.New("subscription cache upstream unavailable")
+	}
+	if status != http.StatusOK || reply.Revision == nil || *reply.Revision < 0 {
+		return false, errors.New("invalid subscription cache response")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.revision != *reply.Revision {
+		c.generation++
+		c.revision = *reply.Revision
+		// Stop serving the earlier bodies even if the disk write has to be retried.
+		c.entries = map[string]cachedSubscription{}
+		c.revisionPending = true
+	}
+	if !c.revisionPending {
+		return false, nil
+	}
+	if err := c.replaceLocked(c.entries); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (b *Bot) subscriptionFallbackKey(token string, r *http.Request) (string, error) {

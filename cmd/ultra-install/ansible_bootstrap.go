@@ -66,6 +66,9 @@ func bootstrapInventoryWithNativeAttestation(
 	directory string,
 	attest func(*installplan.InstallPlan) (string, error),
 ) (map[string]any, error) {
+	if (p.SSH.ManualUpdateDirectInterface != "" || p.SSH.ManualUpdateDirectSource != "") && p.SSH.ManualUpdateDirectHelper == "" {
+		return nil, fmt.Errorf("production_direct_ssh_not_admitted")
+	}
 	sshTimeout := p.SSH.ConnectTimeoutSec
 	if sshTimeout == 0 {
 		sshTimeout = 10
@@ -113,13 +116,15 @@ func bootstrapInventoryWithNativeAttestation(
 		"ansible_become_method":        "sudo",
 		"ansible_become_flags":         "-H -S -n",
 		"ansible_ssh_private_key_file": identity,
-		"ansible_ssh_common_args": "-F /dev/null -o ControlMaster=no -o ControlPath=none -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + shellQuote(
+		"ansible_ssh_common_args": "-F /dev/null -o ControlMaster=no -o ControlPath=none -o GlobalKnownHostsFile=/dev/null -o UpdateHostKeys=no -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + shellQuote(
 			pins,
 		),
 		"ultra_remote_dir":  p.Bridge.RemoteDir,
 		"ultra_inspect_dir": filepath.Join(directory, "inspection"),
 	}
-	bridge := map[string]any{"ansible_host": p.Bridge.SSHHost}
+	commonSSH := common["ansible_ssh_common_args"].(string)
+	bridge := map[string]any{"ansible_host": p.Bridge.SSHHost,
+		"ansible_ssh_common_args": bootstrapDirectSSHArgs(p, p.Bridge.SSHHost, commonSSH)}
 	if p.BridgeNative {
 		if _, err := attest(p); err != nil {
 			return nil, err
@@ -138,7 +143,8 @@ func bootstrapInventoryWithNativeAttestation(
 		if err != nil {
 			return nil, err
 		}
-		nodes["exit_"+strconv.Itoa(n)] = map[string]any{"ansible_host": ex.SSHHost, "ansible_ssh_private_key_file": exitIdentity}
+		nodes["exit_"+strconv.Itoa(n)] = map[string]any{"ansible_host": ex.SSHHost, "ansible_ssh_private_key_file": exitIdentity,
+			"ansible_ssh_common_args": bootstrapDirectSSHArgs(p, ex.SSHHost, commonSSH)}
 	}
 	db := map[string]any{}
 	if p.Database.Enabled {
@@ -165,6 +171,7 @@ func bootstrapInventoryWithNativeAttestation(
 			"ansible_user":                 dbUser,
 			"ansible_become":               dbUser != "root",
 			"ansible_ssh_private_key_file": dbIdentity,
+			"ansible_ssh_common_args":      bootstrapDirectSSHArgs(p, p.Database.PrimaryHost, commonSSH),
 		}
 		common["ultra_db_tunnel_host"] = p.Database.PrimaryHost
 		common["ultra_db_tunnel_known_hosts_source"] = pins
@@ -500,12 +507,9 @@ func prepareBootstrapVariables(
 	if err != nil {
 		return err
 	}
-	ports := []int{ds.BridgeSpecObject.VLESSPort}
+	ports := []int{}
 	if p.Bot.Enabled {
 		ports = append(ports, 80, 443, p.Bot.Port)
-	}
-	if ds.BridgeSpecObject.AntiCensor != nil && ds.BridgeSpecObject.AntiCensor.PublicXHTTPPort > 0 {
-		ports = append(ports, ds.BridgeSpecObject.AntiCensor.PublicXHTTPPort)
 	}
 	bridge["ultra_bridge_ports"] = ports
 	bridge["ultra_relay_source"] = src

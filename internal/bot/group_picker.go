@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db"
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
 type sharedGroup struct {
@@ -37,7 +36,7 @@ func (b *Bot) validateClosedGroup(ctx context.Context, id int64) (string, error)
 	}
 	return chat.Title, nil
 }
-func (b *Bot) handleGroupShared(ctx context.Context, msg *tgbotapi.Message, shared sharedGroup) {
+func (b *Bot) handleGroupShared(ctx context.Context, msg *telegramMessage, shared sharedGroup) {
 	allowed, e := b.adminRepo.IsAdmin(ctx, msg.From.ID)
 	if e != nil {
 		_ = b.telegramJSON(
@@ -61,7 +60,7 @@ func (b *Bot) handleGroupShared(ctx context.Context, msg *tgbotapi.Message, shar
 	defer cancel()
 	title, e := b.validateClosedGroup(c, shared.ChatID)
 	if e != nil {
-		b.reply(msg.Chat.ID, "Группа должна быть закрытой, а бот — её администратором. Проверьте права и выберите группу снова.")
+		b.reply(ctx, msg.Chat.ID, "Группа должна быть закрытой, а бот — её администратором. Проверьте права и выберите группу снова.")
 		return
 	}
 	p.Target = shared.ChatID
@@ -93,7 +92,7 @@ func (b *Bot) handleGroupShared(ctx context.Context, msg *tgbotapi.Message, shar
 		nil,
 	)
 }
-func (b *Bot) confirmGroupSelection(ctx context.Context, cb *tgbotapi.CallbackQuery) {
+func (b *Bot) confirmGroupSelection(ctx context.Context, cb *telegramCallbackQuery) {
 	id, e := strconv.ParseInt(strings.TrimPrefix(cb.Data, "group_confirm:"), 10, 32)
 	if e != nil {
 		return
@@ -107,14 +106,14 @@ func (b *Bot) confirmGroupSelection(ctx context.Context, cb *tgbotapi.CallbackQu
 	}
 	b.picker.mu.Unlock()
 	if !ok {
-		b.reply(cb.From.ID, "Выбор группы истёк. Откройте выбор заново.")
+		b.reply(ctx, cb.From.ID, "Выбор группы истёк. Откройте выбор заново.")
 		return
 	}
 	c, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	title, e := b.validateClosedGroup(c, p.Target)
 	if e != nil {
-		b.reply(cb.From.ID, "Не удалось подтвердить группу и права бота. Повторите выбор.")
+		b.reply(ctx, cb.From.ID, "Не удалось подтвердить группу и права бота. Повторите выбор.")
 		return
 	}
 	var result db.VPNGroup
@@ -126,10 +125,10 @@ func (b *Bot) confirmGroupSelection(ctx context.Context, cb *tgbotapi.CallbackQu
 		&result,
 	)
 	if e != nil {
-		b.reply(cb.From.ID, "Не удалось сохранить группу. Повторите выбор.")
+		b.reply(ctx, cb.From.ID, "Не удалось сохранить группу. Повторите выбор.")
 		return
 	}
-	b.reply(cb.From.ID, "Группа подключена. Откройте «Приглашения» в Mini App, чтобы скопировать общую ссылку.")
+	b.reply(ctx, cb.From.ID, "Группа подключена. Откройте «Приглашения» в Mini App, чтобы скопировать общую ссылку.")
 }
 
 func groupPickerRights() map[string]bool {

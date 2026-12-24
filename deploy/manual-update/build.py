@@ -50,24 +50,28 @@ def build(revision: str | None, output: Path, architectures: list[str]) -> None:
         archive = work / "source.tar"
         release = archive_source(revision, archive)
         subprocess.run(["tar", "-xf", str(archive), "-C", str(source)], check=True)
+        direct_ssh_helper = source / "scripts/ssh-direct-socket.py"
+        if direct_ssh_helper.is_file():
+            release["ssh_direct_helper_sha256"] = hashlib.sha256(direct_ssh_helper.read_bytes()).hexdigest()
         bundle = work / "bundle"
         bundle.mkdir()
-        migrations = sorted(
-            int(path.name.split("_", 1)[0])
-            for path in (source / "internal/db/migrations").glob("*.sql")
-        )
-        if not migrations or migrations != list(range(1, len(migrations) + 1)):
-            raise ValueError("migration versions must be contiguous")
+        if not (source / "cmd/ultra-schema-max/main.go").is_file():
+            raise ValueError("revision lacks runtime schema catalog helper; cannot build a trusted bundle")
+        env = dict(os.environ, GOENV="off", GOWORK="off")
+        for name in ("GOFLAGS", "GOOS", "GOARCH"):
+            env.pop(name, None)
+        schema_max = int(subprocess.check_output(
+            ["go", "run", "./cmd/ultra-schema-max"], cwd=source, env=env, text=True).strip())
         (bundle / "release.json").write_text(
-            json.dumps({**release, "database_schema_max": migrations[-1]}) + "\n",
+            json.dumps({**release, "database_schema_max": schema_max}) + "\n",
             encoding="utf-8",
         )
         for arch in architectures:
             binaries = work / arch
             binaries.mkdir()
-            env = dict(os.environ, GOOS="linux", GOARCH=arch, CGO_ENABLED="0")
+            env.update(GOOS="linux", GOARCH=arch, CGO_ENABLED="0")
             subprocess.run(
-                ["go", "build", "-buildvcs=false", "-trimpath", "-ldflags=-s -w",
+                ["go", "build", "-buildvcs=false", "-trimpath",
                  "-o", str(binaries) + "/", "./cmd/ultra-relay", "./cmd/ultra-bot", "./cmd/ultra-install"],
                 cwd=source, env=env, check=True,
             )
@@ -82,6 +86,8 @@ def build(revision: str | None, output: Path, architectures: list[str]) -> None:
                     shutil.copy2(binaries / name, stage / name)
                     with (stage / name).open("rb") as binary:
                         digests[name] = hashlib.file_digest(binary, "sha256").hexdigest()
+                if role == "bridge" and direct_ssh_helper.is_file():
+                    shutil.copy2(direct_ssh_helper, stage / "ssh-direct-socket.py")
                 (stage / "manifest.json").write_text(
                     json.dumps({"schema": 1, "id": release["commit"], "role": role, "sha256": digests},
                                indent=2, sort_keys=True) + "\n",

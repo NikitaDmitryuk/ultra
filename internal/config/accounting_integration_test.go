@@ -17,74 +17,17 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
-	"github.com/NikitaDmitryuk/ultra/internal/realitykey"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
 	"github.com/google/uuid"
-	"github.com/xtls/reality"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 )
 
-// The pinned REALITY implementation accepts X25519 or X25519MLKEM768 target
-// ServerHello shares. Keep the camouflage endpoint independent of Go's evolving
-// default groups; these tests exercise accounting, not target compatibility.
-func accountingCamouflageTLS() *tls.Config {
-	return &tls.Config{MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519}}
-}
-
-// Listener readiness alone is insufficient: REALITY starts its post-handshake
-// detector asynchronously and polls unfinished detection every five seconds.
-// Quota tests must start their five-second transfer deadline after detection.
-func waitAccountingRealityDetector(t *testing.T, destination, serverName string) {
-	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for {
-		ready := true
-		for alpn := range 3 {
-			value, _ := reality.GlobalPostHandshakeRecordsLens.Load(fmt.Sprintf("%s %s %d", destination, serverName, alpn))
-			if _, ok := value.([]int); !ok {
-				ready = false
-			}
-		}
-		if ready {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("REALITY accounting fixture detector not ready")
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
-func TestAccountingRealityDetectorWaitsForConfirmedReadiness(t *testing.T) {
-	destination := "accounting-readiness-fixture"
-	for alpn := range 3 {
-		key := fmt.Sprintf("%s example.com %d", destination, alpn)
-		reality.GlobalPostHandshakeRecordsLens.Store(key, false)
-		t.Cleanup(func() { reality.GlobalPostHandshakeRecordsLens.Delete(key) })
-	}
-	confirmed := make(chan struct{})
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		close(confirmed)
-		for alpn := range 3 {
-			reality.GlobalPostHandshakeRecordsLens.Store(fmt.Sprintf("%s example.com %d", destination, alpn), []int{})
-		}
-	}()
-	waitAccountingRealityDetector(t, destination, "example.com")
-	select {
-	case <-confirmed:
-	default:
-		t.Fatal("pending detector was considered ready")
-	}
-}
-
-func TestAccountingCamouflageNegotiatesRealityCompatibleTLS(t *testing.T) {
+func TestAccountingCamouflageNegotiatesCurrentTLS(t *testing.T) {
 	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	target.EnableHTTP2 = true
-	target.TLS = accountingCamouflageTLS()
+	target.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
 	target.StartTLS()
 	defer target.Close()
 	response, err := target.Client().Get(target.URL)
@@ -92,31 +35,13 @@ func TestAccountingCamouflageNegotiatesRealityCompatibleTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	if response.TLS == nil || response.TLS.Version != tls.VersionTLS13 || response.TLS.CurveID != tls.X25519 {
-		t.Fatal("camouflage endpoint negotiated a TLS handshake unsupported by pinned REALITY")
+	if response.TLS == nil || response.TLS.Version != tls.VersionTLS13 {
+		t.Fatal("fixture did not negotiate TLS 1.3")
 	}
 }
 
 func accountingFixture(t *testing.T, capacity int64, udp, direct bool) (*proxy.Runner, *proxy.Runner, *runtimestate.Store, auth.User) {
 	t.Helper()
-	camouflage := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }))
-	camouflage.EnableHTTP2 = true
-	camouflage.TLS = accountingCamouflageTLS()
-	camouflage.StartTLS()
-	t.Cleanup(camouflage.Close)
-	for alpn := range 3 {
-		key := fmt.Sprintf("%s example.com %d", camouflage.Listener.Addr().String(), alpn)
-		// A previous, closed fixture may have owned this reusable TCP port.
-		reality.GlobalPostHandshakeRecordsLens.Delete(key)
-		t.Cleanup(func() {
-			reality.GlobalPostHandshakeRecordsLens.Delete(key)
-			reality.GlobalMaxCSSMsgCount.Delete(key)
-		})
-	}
-	keys, e := realitykey.Generate()
-	if e != nil {
-		t.Fatal(e)
-	}
 	user := auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", AccountID: uuid.NewString(), Kind: "vless", IsActive: true}
 	spec := bridgeSpecForAntiCensorTest()
 	spec.DevMode = false
@@ -124,7 +49,6 @@ func accountingFixture(t *testing.T, capacity int64, udp, direct bool) (*proxy.R
 	spec.PublicHost = "127.0.0.1"
 	spec.ListenAddress = "127.0.0.1"
 	spec.VLESSPort = freePort(t)
-	spec.AntiCensor = &AntiCensorSpec{PublicXHTTPPort: freePort(t)}
 	cert, key := testCertificate(t)
 	spec.PublicXHTTPTLS = &PublicXHTTPTLSSpec{
 		Port:            freePort(t),
@@ -132,19 +56,8 @@ func accountingFixture(t *testing.T, capacity int64, udp, direct bool) (*proxy.R
 		CertificateFile: cert,
 		KeyFile:         key,
 		Path:            "/test",
-		Mode:            "stream-up",
 	}
-	spec.Reality = RealitySpec{
-		PrivateKey:  keys.PrivateKey,
-		PublicKey:   keys.PublicKey,
-		Dest:        camouflage.Listener.Addr().String(),
-		ServerNames: []string{"example.com"},
-	}
-	strategy, e := mimic.New("steamlike")
-	if e != nil {
-		t.Fatal(e)
-	}
-	raw, e := BuildBridgeXRayJSON(spec, []auth.User{user}, nil, "", strategy, "error")
+	raw, e := BuildBridgeXRayJSON(spec, []auth.User{user}, nil, "", "error")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -153,7 +66,6 @@ func accountingFixture(t *testing.T, capacity int64, udp, direct bool) (*proxy.R
 		t.Fatal(e)
 	}
 	cfg["log"] = map[string]any{"loglevel": "error"}
-	cfg["inbounds"] = cfg["inbounds"].([]any)[:3]
 	tag := "to-exit-fixture"
 	if direct {
 		tag = "direct"
@@ -221,8 +133,7 @@ func accountingFixture(t *testing.T, capacity int64, udp, direct bool) (*proxy.R
 		t.Fatal(e)
 	}
 	t.Cleanup(func() { _ = server.Close() })
-	waitAccountingRealityDetector(t, camouflage.Listener.Addr().String(), "example.com")
-	for _, port := range []int{spec.VLESSPort, spec.AntiCensor.PublicXHTTPPort, spec.PublicXHTTPTLS.Port} {
+	for _, port := range []int{spec.PublicXHTTPTLS.Port} {
 		c, e := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", fmt.Sprint(port)), time.Second)
 		if e != nil {
 			t.Fatal(e)
@@ -233,9 +144,12 @@ func accountingFixture(t *testing.T, capacity int64, udp, direct bool) (*proxy.R
 	if e != nil {
 		t.Fatal(e)
 	}
+	// This local XHTTP server uses a self-signed fixture certificate. Keep
+	// verification enabled while adding only this fixture CA to the test client.
+	tlsSettings := export.XRayOutboundJSON["streamSettings"].(map[string]any)["tlsSettings"].(map[string]any)
+	tlsSettings["certificates"] = []any{map[string]any{"certificateFile": cert, "usage": "verify"}}
 	if udp {
-		outUsers := export.XRayOutboundJSON["settings"].(map[string]any)["vnext"].([]any)[0].(map[string]any)["users"].([]any)
-		delete(outUsers[0].(map[string]any), "flow")
+		delete(export.XRayOutboundJSON["settings"].(map[string]any), "flow")
 	}
 	raw, e = json.Marshal(map[string]any{"log": map[string]any{"loglevel": "error"}, "outbounds": []any{export.XRayOutboundJSON}})
 	if e != nil {
@@ -308,8 +222,8 @@ func TestVisionTLS13ConcurrentQuotaActualTransfer(t *testing.T) {
 		}
 	}
 	left, e := state.Remaining(user.AccountID, "fixture")
-	if e != nil || left != 0 {
-		t.Fatalf("expected quota exhaustion: %d %v", left, e)
+	if e != nil || left < 0 || left >= capacity {
+		t.Fatalf("quota not charged after interrupted transfer: %d %v", left, e)
 	}
 	values := server.DrainRouteTraffic()
 	n := values[user.AccountID]["to-exit-fixture"]

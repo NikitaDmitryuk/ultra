@@ -25,7 +25,7 @@ func bootstrapFailureFixture(t *testing.T, failRollback bool) (string, error) {
 	if err = os.Mkdir(directory, 0700); err != nil {
 		t.Fatal(err)
 	}
-	for name, value := range map[string]string{"adoption-maintenance.json": `{"legacy":true}`, "inventory.frozen.json": `{"all":{}}`, "adoption-schedules.json": `["ultra-recovery-backup.timer"]`} {
+	for name, value := range map[string]string{"execution-mode.json": `{"schema_version":1,"bootstrap_engine":"components-v1"}`, "adoption-maintenance.json": `{"legacy":true}`, "inventory.frozen.json": `{"all":{}}`, "adoption-schedules.json": `["ultra-recovery-backup.timer"]`} {
 		if err = os.WriteFile(filepath.Join(directory, name), []byte(value), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -38,14 +38,14 @@ job=pathlib.Path(variables['ultra_result_file']).parent
 operation=json.loads((job/'job.json').read_text())['operation']
 log=job.parent.parent/'operations'
 with log.open('a') as stream:stream.write(operation+':'+str(variables.get('ultra_lifecycle_phase',''))+'\n')
-if operation=='bootstrap':sys.exit(1)
+if operation=='bootstrap-postgres':sys.exit(1)
 result=pathlib.Path(variables['ultra_result_file']);result.write_text(json.dumps({'verified':True}));result.chmod(0o600)
 `
 	if failRollback {
 		source = strings.Replace(
 			source,
-			"if operation=='bootstrap':sys.exit(1)",
-			"if operation in ('bootstrap','rollback-adoption'):sys.exit(1)",
+			"if operation=='bootstrap-postgres':sys.exit(1)",
+			"if operation in ('bootstrap-postgres','rollback-adoption'):sys.exit(1)",
 			1,
 		)
 	}
@@ -57,7 +57,10 @@ result=pathlib.Path(variables['ultra_result_file']);result.write_text(json.dumps
 		t.Fatal(err)
 	}
 	defer release()
-	p := &installplan.InstallPlan{Bridge: installplan.BridgeConfig{SSHHost: "192.0.2.1"}}
+	p := &installplan.InstallPlan{
+		Bridge:     installplan.BridgeConfig{SSHHost: "192.0.2.1"},
+		Automation: bootstrapAgeReleaseFixture(t, root).Automation,
+	}
 	inventory := map[string]any{"all": map[string]any{}}
 	err = applyReservedBootstrap(ctx, context.Background(), p, inventory, nil, directory, root, root, python, stub, "human", release)
 	if err == nil {
@@ -72,7 +75,7 @@ result=pathlib.Path(variables['ultra_result_file']);result.write_text(json.dumps
 
 func TestBootstrapMutationFailureRunsCompatibleRollbackBeforeRelease(t *testing.T) {
 	operations, err := bootstrapFailureFixture(t, false)
-	expected := "bootstrap:\nlifecycle:applying\nrollback-adoption:\nresume-schedules:\nlifecycle:released\n"
+	expected := "bootstrap-postgres:\nlifecycle:applying\nrollback-adoption:\nresume-schedules:\nlifecycle:released\n"
 	if operations != expected {
 		t.Fatalf("wrong failure recovery order: %q", operations)
 	}
@@ -82,7 +85,7 @@ func TestBootstrapMutationFailureRunsCompatibleRollbackBeforeRelease(t *testing.
 }
 func TestBootstrapFailedCompatibleRollbackDoesNotResumeOrRelease(t *testing.T) {
 	operations, err := bootstrapFailureFixture(t, true)
-	if operations != "bootstrap:\nlifecycle:applying\nrollback-adoption:\n" {
+	if operations != "bootstrap-postgres:\nlifecycle:applying\nrollback-adoption:\n" {
 		t.Fatalf("failed recovery reopened topology or schedules: %q", operations)
 	}
 	if !strings.Contains(err.Error(), "bootstrap_compatible_rollback_unconfirmed") {

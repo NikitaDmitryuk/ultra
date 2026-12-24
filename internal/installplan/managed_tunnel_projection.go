@@ -29,6 +29,8 @@ func ProjectLocalManagedTunnelRuntime(p *InstallPlan, raw []byte, role config.Ro
 	if json.Unmarshal(data, &local) != nil {
 		return nil, errors.New("invalid managed tunnel preservation envelope")
 	}
+	local.Features.SplitHTTPHost = p.Features.SplitHTTPHost
+	local.Features.SplitHTTPPath = p.Features.SplitHTTPPath
 	domain := local.Features.MainExitDomain
 	local.SourceValues = p.SourceValues
 	local.Features.MainExitDomain = ""
@@ -51,15 +53,16 @@ func validateManagedTunnelProjection(p *InstallPlan, previous *config.Spec, node
 	fail := func() error { return errors.New("managed tunnel preservation identity mismatch") }
 	domain := p.Features.MainExitDomain
 	if domain == "" || !validTunnelDomain(domain) || domain != strings.ToLower(domain) || net.ParseIP(domain) != nil ||
-		len(p.Exits) != 1 || p.Features.GenerateExitTLS || p.Features.Preset != "standard" ||
-		p.Features.Transport != string(config.TunnelTransportSplitHTTP) || p.Features.SplitHTTPHost != domain ||
-		previous.TunnelTLSProvision != config.TunnelTLSACME || previous.MimicPreset != "standard" ||
-		previous.TunnelTransport != config.TunnelTransportSplitHTTP || previous.SplithttpHost != domain ||
+		len(p.Exits) != 1 || p.Features.GenerateExitTLS ||
+		(p.Features.SplitHTTPHost != "" && p.Features.SplitHTTPHost != domain) ||
+		previous.TunnelTLSProvision != config.TunnelTLSACME ||
+		previous.SplithttpHost != domain ||
 		previous.SplitHTTPTLS.ServerName != domain || previous.SplitHTTPTLS.OmitSNI ||
-		(previous.SplitHTTPTLS.SNIMode != "" && previous.SplitHTTPTLS.SNIMode != "auto" && previous.SplitHTTPTLS.SNIMode != "send") ||
-		previous.Exit.PinnedPeerCertSHA256 != "" || p.Features.SplitHTTPPath != previous.SplithttpPath {
+		previous.Exit.PinnedPeerCertSHA256 != "" || (p.Features.SplitHTTPPath != "" && p.Features.SplitHTTPPath != previous.SplithttpPath) {
 		return fail()
 	}
+	p.Features.SplitHTTPHost = previous.SplithttpHost
+	p.Features.SplitHTTPPath = previous.SplithttpPath
 	ex := p.Exits[0]
 	if net.ParseIP(ex.SSHHost).To4() == nil || ex.DialAddr != ex.SSHHost || ex.Port == 80 ||
 		(ex.TunnelUUID != "" && ex.TunnelUUID != previous.Exit.TunnelUUID) {

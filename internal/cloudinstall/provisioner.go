@@ -15,14 +15,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/NikitaDmitryuk/ultra/internal/auth"
 	"github.com/NikitaDmitryuk/ultra/internal/cloud"
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/db"
 	"github.com/NikitaDmitryuk/ultra/internal/deployansible"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 	"github.com/NikitaDmitryuk/ultra/internal/install"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
+	"github.com/google/uuid"
 )
 
 type ExitConfigurer interface {
@@ -41,6 +42,20 @@ type Provisioner struct {
 	Apply                                func(context.Context) error
 	Refresh                              func(context.Context) error
 	RefreshQuota                         func(context.Context) error
+}
+
+func (p *Provisioner) GamingReady() bool {
+	if p == nil || p.Configurer == nil || p.API == nil || p.DB == nil || p.Bridge == nil || p.Routes == nil ||
+		!p.Bridge.PrimaryXHTTPIsPublished() {
+		return false
+	}
+	for _, path := range []string{"/etc/ultra-relay/ingress-fullchain.pem", "/etc/ultra-relay/ingress-privkey.pem"} {
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Provisioner) port() int {
@@ -109,7 +124,7 @@ func (p *Provisioner) Prepare(ctx context.Context, op *cloud.Operation) (cloud.C
 	if e != nil {
 		return cloud.CreateRequest{}, e
 	}
-	firewall, e := p.API.EnsureFirewall(ctx, op.ID, p.BridgeIP, p.port())
+	firewall, e := p.API.EnsureFirewall(ctx, op.ID, p.BridgeIP, p.port(), op.Offer.GamingEnabled)
 	if e != nil {
 		return cloud.CreateRequest{}, e
 	}
@@ -153,28 +168,24 @@ func (p *Provisioner) node(ctx context.Context, op *cloud.Operation, instance cl
 	return n, e
 }
 
-func (p *Provisioner) exitSpec(node exits.Node) config.Spec {
+func (p *Provisioner) exitSpec(node exits.Node, gaming ...bool) config.Spec {
+	gamingEnabled := len(gaming) > 0 && gaming[0]
 	spec := config.Spec{
+		GamingEnabled: gamingEnabled,
 		SchemaVersion: config.CurrentSpecSchemaVersion, Role: config.RoleExit,
-		ExitPing:    p.Bridge.ExitPing,
-		MimicPreset: p.Bridge.MimicPreset, ListenAddress: "0.0.0.0", VLESSPort: node.Port,
+		ExitPing:      p.Bridge.ExitPing,
+		ListenAddress: "0.0.0.0", VLESSPort: node.Port,
 		SplithttpHost: p.Bridge.SplithttpHost, SplithttpPath: p.Bridge.SplithttpPath,
-		SplitHTTPTLS: p.Bridge.SplitHTTPTLS, TunnelTransport: p.Bridge.TunnelTransport,
-		// The cloud worker provisions an IP exit with a pinned certificate;
+		SplitHTTPTLS: p.Bridge.SplitHTTPTLS, // The cloud worker provisions an IP exit with a pinned certificate;
 		// the bridge's static ACME domain is not owned by this instance.
 		TunnelTLSProvision: config.TunnelTLSSelfSigned,
 		Exit:               config.ExitTunnelSpec{TunnelUUID: node.TunnelUUID},
 		ExitCertPaths:      config.CertPaths{CertFile: "/etc/ultra-relay/fullchain.pem", KeyFile: "/etc/ultra-relay/privkey.pem"},
 	}
-	if p.Bridge.XrayWire != nil {
-		wire := *p.Bridge.XrayWire
-		wire.SniffingDestOverride = append([]string(nil), wire.SniffingDestOverride...)
-		spec.XrayWire = &wire
-	}
+
 	if p.Bridge.AntiCensor != nil {
 		anti := *p.Bridge.AntiCensor
 		anti.WARPProxy = false
-		anti.PublicXHTTPPort = 0
 		spec.AntiCensor = &anti
 	}
 	return spec
@@ -293,7 +304,7 @@ func (p *Provisioner) reconcileReinstallFirewall(
 		op.FirewallID == "" {
 		return errors.New("reinstall firewall inputs invalid")
 	}
-	firewall, err := p.API.EnsureFirewall(ctx, op.ID, bridgeIPv4, node.Port)
+	firewall, err := p.API.EnsureFirewall(ctx, op.ID, bridgeIPv4, node.Port, op.Offer.GamingEnabled)
 	if err != nil {
 		return err
 	}
@@ -333,7 +344,7 @@ func (p *Provisioner) Install(ctx context.Context, op *cloud.Operation, instance
 		defer release()
 		request = deployansible.ExitRequest{
 			Host: instance.IP, User: "root", Identity: p.Identity, KnownHosts: remote.KnownHosts,
-			BridgeIPv4: p.BridgeIP, Spec: p.exitSpec(node),
+			BridgeIPv4: p.BridgeIP, Spec: p.exitSpec(node, op.Offer.GamingEnabled),
 		}
 		binary, request, e = p.reinstallInputs(op, request)
 		if e != nil {
@@ -387,7 +398,7 @@ func (p *Provisioner) Install(ctx context.Context, op *cloud.Operation, instance
 	if !op.Reinstall {
 		request = deployansible.ExitRequest{
 			Host: instance.IP, User: "root", Identity: p.Identity, KnownHosts: remote.KnownHosts,
-			BridgeIPv4: p.BridgeIP, Spec: p.exitSpec(node),
+			BridgeIPv4: p.BridgeIP, Spec: p.exitSpec(node, op.Offer.GamingEnabled),
 		}
 	}
 	if e = request.Spec.Validate(); e != nil {
@@ -564,11 +575,8 @@ func (p *Provisioner) Verify(ctx context.Context, op *cloud.Operation, instance 
 	node.Enabled = true
 	spec := *p.Bridge
 	spec.Stats = nil
-	strategy, e := mimic.New(spec.MimicPreset)
-	if e != nil {
-		return e
-	}
-	data, e := config.BuildBridgeXRayJSON(&spec, nil, []exits.Node{node}, node.ID, strategy, "none")
+	users := verificationUsers(op, node)
+	data, e := config.BuildBridgeXRayJSON(&spec, users, []exits.Node{node}, node.ID, "none")
 	if e != nil {
 		return e
 	}
@@ -590,8 +598,22 @@ func (p *Provisioner) Verify(ctx context.Context, op *cloud.Operation, instance 
 	}
 	defer runner.Close() //nolint:errcheck
 	return verifyTunnelWithRetry(ctx, func(probeCtx context.Context) exits.Health {
+		if op.Offer.GamingEnabled {
+			return runner.ProbeGamingExit(probeCtx, node, spec.HealthTargets())
+		}
 		return runner.ProbeExit(probeCtx, node, spec.HealthTargets())
 	})
+}
+
+func verificationUsers(op *cloud.Operation, node exits.Node) []auth.User {
+	if !op.Offer.GamingEnabled {
+		return nil
+	}
+	exitID := node.ID
+	return []auth.User{{
+		UUID: uuid.NewString(), Kind: "vless", RoutePurpose: auth.RouteGaming,
+		FixedExit: true, PreferredExitID: &exitID, EffectiveExitID: node.ID,
+	}}
 }
 
 const (
@@ -732,14 +754,8 @@ func (p *Provisioner) Publish(ctx context.Context, op *cloud.Operation) error {
 	if _, e := repo.Update(ctx, op.ExitID, exits.UpdatePatch{Enabled: &enabled}); e != nil {
 		return e
 	}
-	published, e := p.Routes.IsPublished(ctx, op.Offer.Region.ID, op.ExitID)
-	if e != nil {
+	if e := p.Routes.PublishWithGaming(ctx, op.Offer.Region.ID, op.Offer.Region.City+", "+op.Offer.Region.Country, op.ExitID, op.Offer.GamingEnabled); e != nil {
 		return e
-	}
-	if !published {
-		if e := p.Routes.Publish(ctx, op.Offer.Region.ID, op.Offer.Region.City+", "+op.Offer.Region.Country, op.ExitID); e != nil {
-			return e
-		}
 	}
 	if e := p.Exits.Refresh(ctx); e != nil {
 		return e
@@ -752,24 +768,36 @@ func (p *Provisioner) Publish(ctx context.Context, op *cloud.Operation) error {
 // accepted the resulting runtime. A retry can therefore skip an apply whose
 // receipt was committed before the caller lost its response.
 func (p *Provisioner) ApplyRoute(ctx context.Context, op *cloud.Operation) error {
-	if applied, err := p.Routes.IsApplied(ctx, op.ExitID); err != nil {
+	applied, err := p.Routes.IsApplied(ctx, op.ExitID)
+	if err != nil {
 		return err
-	} else if applied {
-		return p.Refresh(ctx)
 	}
-	// A new budget has no provider observation yet. Applying it immediately
-	// would confirm a location whose credential still falls back for quota.
-	if p.RefreshQuota == nil {
-		return cloud.ErrUnavailable
+	if !applied {
+		// A new budget has no provider observation yet. Applying it immediately
+		// would confirm a location whose credential still falls back for quota.
+		if p.RefreshQuota == nil {
+			return cloud.ErrUnavailable
+		}
+		if err := p.RefreshQuota(ctx); err != nil {
+			return err
+		}
+		if err := p.Apply(ctx); err != nil {
+			return err
+		}
+		if err := p.Routes.Applied(ctx, op.ExitID); err != nil {
+			return err
+		}
 	}
-	if e := p.RefreshQuota(ctx); e != nil {
-		return e
-	}
-	if e := p.Apply(ctx); e != nil {
-		return e
-	}
-	if e := p.Routes.Applied(ctx, op.ExitID); e != nil {
-		return e
+	if op.Offer.GamingEnabled {
+		gaming, err := p.Routes.GamingOperationByExit(ctx, op.ExitID)
+		if err != nil {
+			return err
+		}
+		if gaming.State == db.GamingEnabling && gaming.Phase == db.GamingProvisioning {
+			if _, err := p.Routes.CompleteGaming(ctx, gaming.LocationID, gaming.Generation); err != nil {
+				return err
+			}
+		}
 	}
 	return p.Refresh(ctx)
 }

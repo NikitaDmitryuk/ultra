@@ -47,10 +47,13 @@ def verified_installer(path,expected=None):
    for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
   _installer_need(h.hexdigest()==expected,'exit_ping_installer_digest_changed')
  return str(p)
-def verify_current_installer():
+def verify_current_installer(expected_path=None,expected_sha=None):
  q=subprocess.run(['systemctl','show','--property=MainPID','--value','ultra-ansible-controller.service'],capture_output=True,text=True,timeout=5)
  _installer_need(q.returncode==0 and q.stdout.strip().isdigit() and int(q.stdout.strip())>1,'exit_ping_controller_process_unavailable')
  proc=Path('/proc')/q.stdout.strip();path=verified_installer(os.readlink(proc/'exe'))
+ if expected_path is not None:
+  _installer_need(path==expected_path,'exit_ping_controller_candidate_changed')
+  verified_installer(path,expected_sha)
  _installer_need((proc/'exe').samefile(path),'exit_ping_controller_executable_changed')
  argv=[part.decode() for part in (proc/'cmdline').read_bytes().split(b'\0') if part]
  _installer_need(len(argv)>=2 and argv[:2]==[path,'ansible-controller'],'exit_ping_controller_command_invalid')
@@ -68,4 +71,10 @@ def scoped_installer(binding):
  _installer_need(p.stat().st_size<=65536,'exit_ping_installer_record_invalid');r=json.loads(p.read_text())
  _installer_need(r.get('binding')==binding,'exit_ping_installer_binding_changed')
  return verified_installer(r.get('installer'),r.get('installer_sha256'))
+`
+
+const replacementPingCandidateAttestationProgram = replacementPingInstallerDefinitions + `import sys,json
+r=json.loads(sys.argv[1])
+architecture=verify_current_installer(r['installer'],r['installer_sha256'])
+print(json.dumps({'binding':r['binding'],'architecture':architecture,'verified':True}))
 `

@@ -6,7 +6,7 @@ UPDATE users SET name=$1 WHERE uuid=$2
 RETURNING uuid, name, kind, is_active, disabled_at,
   socks_username, socks_password, socks_port,
   leak_policy, leak_max_concurrent_ips, leak_max_unique_ips_24h,
-  preferred_exit_id, account_id;
+  preferred_exit_id, account_id, enrollment_source;
 
 -- name: DisableUser :execrows
 UPDATE users SET is_active=false, disabled_at=NOW() WHERE uuid=$1 AND is_active=true;
@@ -52,21 +52,21 @@ UPDATE user_leak_signals SET user_uuid=$2 WHERE user_uuid=$1;
 SELECT uuid, name, kind, is_active, disabled_at,
   socks_username, socks_password, socks_port,
   leak_policy, leak_max_concurrent_ips, leak_max_unique_ips_24h,
-  preferred_exit_id, account_id
+  preferred_exit_id, account_id, enrollment_source
 FROM users WHERE is_active=true ORDER BY created_at;
 
 -- name: ListAllUsers :many
 SELECT uuid, name, kind, is_active, disabled_at,
   socks_username, socks_password, socks_port,
   leak_policy, leak_max_concurrent_ips, leak_max_unique_ips_24h,
-  preferred_exit_id, account_id
+  preferred_exit_id, account_id, enrollment_source
 FROM users ORDER BY created_at;
 
 -- name: GetUser :one
 SELECT uuid, name, kind, is_active, disabled_at,
   socks_username, socks_password, socks_port,
   leak_policy, leak_max_concurrent_ips, leak_max_unique_ips_24h,
-  preferred_exit_id, account_id
+  preferred_exit_id, account_id, enrollment_source
 FROM users WHERE uuid=$1;
 
 -- name: SetUserPreferredExit :one
@@ -74,10 +74,13 @@ UPDATE users SET preferred_exit_id=$2 WHERE uuid=$1 AND is_active=true
 RETURNING uuid, name, kind, is_active, disabled_at,
   socks_username, socks_password, socks_port,
   leak_policy, leak_max_concurrent_ips, leak_max_unique_ips_24h,
-  preferred_exit_id, account_id;
+  preferred_exit_id, account_id, enrollment_source;
 
 -- name: MoveDailyRouteTrafficUserUUID :exec
 UPDATE daily_route_traffic SET user_uuid=$2 WHERE user_uuid=$1;
 
 -- name: MoveUserExitQuotasUUID :exec
 UPDATE user_exit_quotas SET user_uuid=$2 WHERE user_uuid=$1;
+
+-- name: GetUserEnrollmentSource :one
+SELECT enrollment_source FROM users WHERE uuid=$1;

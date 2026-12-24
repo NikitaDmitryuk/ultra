@@ -150,19 +150,40 @@ func TestPreservedPrimaryRoutesRetainExactTunnelIdentity(t *testing.T) {
 func TestPreservedPrimaryPlaybooksExcludePrimaryMutation(t *testing.T) {
 	// Parse the actual embedded playbooks, so adding a new unguarded primary
 	// task or provisioning role fails this regression test.
-	program := `import json,sys,yaml
-for name,text in json.load(sys.stdin).items():
- plays=yaml.safe_load(text)
- assert plays[0]['hosts']=='databases'
- assert plays[0]['tasks'][0]['ansible.builtin.import_tasks']=='tasks/preserved-primary-before.yml'
+	program := `import copy,json,sys,yaml
+preserve='ultra_preserve_primary | default(false) | bool'
+not_preserve='not ('+preserve+')'
+role_guards={'postgres':not_preserve+' and ultra_postgres is defined','database_import':not_preserve+" and ultra_database_import_dump | default('') | length > 0"}
+def primary_play(name,plays):
+ matches=[(i,play) for i,play in enumerate(plays) if play.get('name')=='Verify preserved primary before application mutation']
+ assert len(matches)==1, (name,matches)
+ index,primary=matches[0]
+ preflight={'name':'Reject unaccepted tunnel recovery before bootstrap mutations','hosts':'exits','gather_facts':False,'any_errors_fatal':True,'tasks':[{'name':'Verify managed tunnel recovery is absent','ultra_tunnel_tls_fence':{'action':'bootstrap-preflight','domain':"{{ ultra_tunnel_domain | default('') }}"}}]}
+ assert plays[:index]==([preflight] if name=='bootstrap.yml' else []), (name,plays[:index])
+ expected={'name':'Verify preserved primary before application mutation','hosts':'databases','gather_facts':False,'any_errors_fatal':True,'tasks':[
+  {'name':'Verify preserved primary','ansible.builtin.import_tasks':'tasks/preserved-primary-before.yml','when':preserve},
+  {'name':'Restore replica-state observation on the preserved primary','ansible.builtin.include_role':{'name':'postgres','tasks_from':'monitor'},'vars':{'postgres_monitor_database_name':'{{ ultra_preserved_primary_database }}','postgres_monitor_database_user':'{{ ultra_preserved_primary_user }}'},'when':preserve}]}
+ assert primary==expected, (name,primary)
+ return primary
+def validate(name,plays):
+ primary=primary_play(name,plays)
  standby=[role for play in plays for role in play.get('roles',[]) if isinstance(role,dict) and role.get('role')=='postgres_replica']
  assert len(standby)==1 and standby[0]['when']=='ultra_postgres_replica is defined', (name,standby)
  prerequisites=[task for play in plays for task in play.get('tasks',[]) if task.get('name')=='Observe preserved primary replica prerequisites without provisioning']
  assert len(prerequisites)==1, (name,prerequisites)
+ database_plays=[play for play in plays if play.get('name')=='Configure primary database']
+ assert len(database_plays)==1, (name,database_plays)
+ database=database_plays[0]
+ for section,task_name,guard in [
+  ('pre_tasks','Install client tools for archive validation',role_guards['database_import']),
+  ('pre_tasks','Check archive and existing database before provisioning',role_guards['database_import']),
+  ('post_tasks','Configure managed bridge replication observation after database import',role_guards['postgres'])]:
+  matches=[task for task in database.get(section,[]) if task.get('name')==task_name]
+  assert len(matches)==1 and matches[0].get('when')==guard, (name,section,task_name,matches)
  for play in plays:
   for role in play.get('roles',[]):
    if isinstance(role,dict) and role.get('role') in ('postgres','database_import'):
-    assert 'not (ultra_preserve_primary' in role.get('when',''), (name,role)
+     assert role.get('when')==role_guards[role['role']], (name,role)
    if isinstance(role,dict) and role.get('role') == 'postgres_replica':
     assert role.get('when') == 'ultra_postgres_replica is defined', (name,role)
   if play['name']=='Prepare primary replication slot and identity':
@@ -173,10 +194,38 @@ for name,text in json.load(sys.stdin).items():
      assert task['ansible.builtin.include_role'] == {'name':'postgres_replica','tasks_from':'preserved_primary'}
      assert task['when'] == 'ultra_preserve_primary | default(false) | bool'
     else:
-     assert 'not (ultra_preserve_primary' in task.get('when',''), (name,task)
-  monitor=[task for task in plays[0]['tasks'] if task.get('name')=='Restore replica-state observation on the preserved primary']
+     assert task.get('when')==not_preserve, (name,task)
+  monitor=[task for task in primary['tasks'] if task.get('name')=='Restore replica-state observation on the preserved primary']
   assert len(monitor)==1 and monitor[0]['when']=='ultra_preserve_primary | default(false) | bool', (name,monitor)
   assert monitor[0]['vars']=={'postgres_monitor_database_name':'{{ ultra_preserved_primary_database }}','postgres_monitor_database_user':'{{ ultra_preserved_primary_user }}'}, (name,monitor)
+for name,text in json.load(sys.stdin).items():
+ plays=yaml.safe_load(text)
+ validate(name,plays)
+ def rejected(label,mutate):
+  fixture=copy.deepcopy(plays)
+  mutate(fixture)
+  try:
+   validate(name,fixture)
+  except AssertionError:
+   return
+  raise AssertionError((name,label,'accepted'))
+ def gate(p):
+  return next(play for play in p if play.get('name')=='Verify preserved primary before application mutation')
+ def replication(p):
+  return next(play for play in p if play.get('name')=='Prepare primary replication slot and identity')
+ def postgres_role(p):
+  return next(role for play in p for role in play.get('roles',[]) if isinstance(role,dict) and role.get('role')=='postgres')
+ def database_preflight(p):
+  return next(task for play in p if play.get('name')=='Configure primary database' for task in play['pre_tasks'] if task.get('name')=='Check archive and existing database before provisioning')
+ rejected('extra play',lambda p:p.insert(0,{'name':'unexpected','hosts':'databases'}))
+ rejected('gate pre_tasks',lambda p:gate(p).update(pre_tasks=[{'name':'unexpected'}]))
+ rejected('gate disabled',lambda p:gate(p).update(when=False))
+ rejected('gate task changed',lambda p:gate(p)['tasks'][0].update(when=False))
+ rejected('role guard weakened',lambda p:postgres_role(p).update(when=postgres_role(p)['when']+' or true'))
+ rejected('task guard weakened',lambda p:replication(p)['tasks'][0].update(when=not_preserve+' or true'))
+ rejected('preflight guard weakened',lambda p:database_preflight(p).update(when=database_preflight(p)['when']+' or true'))
+ if name=='bootstrap.yml':
+  rejected('preflight changed',lambda p:p[0]['tasks'][0]['ultra_tunnel_tls_fence'].update(action='other'))
 `
 	payload := map[string]string{}
 	for _, name := range []string{"bootstrap.yml", "bootstrap-postgres.yml"} {

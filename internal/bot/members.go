@@ -14,9 +14,6 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db"
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
-	"golang.org/x/text/language"
-	"golang.org/x/text/language/display"
 )
 
 type relayCloudError struct{ Code string }
@@ -73,33 +70,39 @@ func (b *Bot) telegramJSON(ctx context.Context, method string, input, output any
 	}
 	data, e := json.Marshal(input)
 	if e != nil {
-		return e
+		return errors.New("invalid telegram request")
+	}
+	if b.api == nil {
+		return errors.New("telegram unavailable")
 	}
 	req, e := http.NewRequestWithContext(ctx, "POST", "https://api.telegram.org/bot"+b.botToken+"/"+method, bytes.NewReader(data))
 	if e != nil {
 		return errors.New("telegram unavailable")
 	}
 	req.Header.Set("Content-Type", "application/json")
-	response, e := b.api.Client.Do(req)
+	response, e := b.api.Do(req)
 	if e != nil {
 		return errors.New("telegram unavailable")
 	}
 	defer response.Body.Close() //nolint:errcheck
 	var envelope struct {
-		OK         bool                        `json:"ok"`
-		Code       int                         `json:"error_code"`
-		Parameters tgbotapi.ResponseParameters `json:"parameters"`
-		Result     json.RawMessage             `json:"result"`
+		OK         bool                       `json:"ok"`
+		Code       int                        `json:"error_code"`
+		Parameters telegramResponseParameters `json:"parameters"`
+		Result     json.RawMessage            `json:"result"`
 	}
-	if json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&envelope) != nil {
+	body, e := io.ReadAll(io.LimitReader(response.Body, (2<<20)+1))
+	if e != nil || len(body) > 2<<20 || json.Unmarshal(body, &envelope) != nil {
 		return errors.New("telegram unavailable")
 	}
 	if !envelope.OK {
-		return tgbotapi.Error{Code: envelope.Code, Message: "telegram request failed", ResponseParameters: envelope.Parameters}
+		return telegramAPIError{Code: envelope.Code, ResponseParameters: envelope.Parameters}
 	}
 	b.telegramLastSuccess.Store(time.Now().UnixNano())
 	if output != nil {
-		return json.Unmarshal(envelope.Result, output)
+		if json.Unmarshal(envelope.Result, output) != nil {
+			return errors.New("invalid telegram response")
+		}
 	}
 	return nil
 }
@@ -112,15 +115,15 @@ func allowedMember(status string, isMember bool) bool {
 	}
 	return false
 }
-func (b *Bot) handleMemberStart(ctx context.Context, msg *tgbotapi.Message, token string) {
+func (b *Bot) handleMemberStart(ctx context.Context, msg *telegramMessage, token string) {
 	if msg.Chat.Type != "private" || msg.From == nil {
 		return
 	}
 	if _, status, e := b.member(ctx, msg.From.ID); e == nil {
-		b.sendMemberButton(msg.Chat.ID)
+		b.sendMemberButton(ctx, msg.Chat.ID)
 		return
 	} else if status != 404 {
-		b.reply(msg.Chat.ID, "Сервис временно недоступен. Попробуйте ещё раз.")
+		b.reply(ctx, msg.Chat.ID, "Сервис временно недоступен. Попробуйте ещё раз.")
 		return
 	}
 	source := "invite"
@@ -131,7 +134,7 @@ func (b *Bot) handleMemberStart(ctx context.Context, msg *tgbotapi.Message, toke
 		proof = strings.TrimPrefix(token, "vpn_g_")
 		var group db.VPNGroup
 		if _, e := b.relayJSON(ctx, "GET", "/v1/enrollment/group", nil, &group); e != nil || !group.Enabled || group.Code != proof {
-			b.reply(msg.Chat.ID, "Регистрация по этой ссылке недоступна.")
+			b.reply(ctx, msg.Chat.ID, "Регистрация по этой ссылке недоступна.")
 			return
 		}
 		chatID = group.ChatID
@@ -142,11 +145,11 @@ func (b *Bot) handleMemberStart(ctx context.Context, msg *tgbotapi.Message, toke
 		c, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
 		if e := b.telegramJSON(c, "getChatMember", map[string]any{"chat_id": chatID, "user_id": msg.From.ID}, &member); e != nil {
-			b.reply(msg.Chat.ID, "Не удалось проверить участие в группе. Попробуйте ещё раз.")
+			b.reply(ctx, msg.Chat.ID, "Не удалось проверить участие в группе. Попробуйте ещё раз.")
 			return
 		}
 		if !allowedMember(member.Status, member.IsMember) {
-			b.reply(msg.Chat.ID, "Ссылка доступна только участникам разрешённой группы.")
+			b.reply(ctx, msg.Chat.ID, "Ссылка доступна только участникам разрешённой группы.")
 			return
 		}
 	}
@@ -159,26 +162,19 @@ func (b *Bot) handleMemberStart(ctx context.Context, msg *tgbotapi.Message, toke
 		&result,
 	)
 	if e != nil {
-		b.reply(msg.Chat.ID, "Приглашение недоступно или сервис временно не отвечает. Попробуйте ещё раз.")
+		b.reply(ctx, msg.Chat.ID, "Приглашение недоступно или сервис временно не отвечает. Попробуйте ещё раз.")
 		return
 	}
-	b.sendMemberButton(msg.Chat.ID)
+	b.sendMemberButton(ctx, msg.Chat.ID)
 }
-func (b *Bot) sendMemberButton(chatID int64) {
+func (b *Bot) sendMemberButton(ctx context.Context, chatID int64) {
 	if b.miniAppURL == "" {
-		b.reply(chatID, "Кабинет временно недоступен.")
+		b.reply(ctx, chatID, "Кабинет временно недоступен.")
 		return
 	}
-	msg := tgbotapi.NewMessage(chatID, "Ваш личный кабинет Ultra:")
+	msg := newTelegramMessage(chatID, "Ваш личный кабинет Ultra:")
 	msg.ReplyMarkup = webAppMarkup("Мой VPN", strings.TrimRight(b.miniAppURL, "/")+"/member")
-	sender := b.msgSender
-	if sender == nil && b.api != nil {
-		sender = b.api
-	}
-	if sender == nil {
-		return
-	}
-	if _, e := sender.Send(msg); e != nil {
+	if _, e := b.sendMessage(ctx, msg); e != nil {
 		b.log.Warn("member button delivery failed")
 	}
 }
@@ -548,7 +544,30 @@ func publicMemberTraffic(raw json.RawMessage) (map[string]any, error) {
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return nil, err
 	}
+	used := map[string]bool{}
+	for _, key := range []string{"day_routes", "hours"} {
+		if points, ok := result[key].([]any); ok {
+			for _, value := range points {
+				if p, ok := value.(map[string]any); ok {
+					tag, _ := p["tag"].(string)
+					used[tag] = true
+				}
+			}
+		}
+	}
+	tags := map[string]string{}
+	separate := map[string]bool{}
+	if limits, ok := result["limits"].([]any); ok {
+		for _, value := range limits {
+			if limit, ok := value.(map[string]any); ok {
+				if id, ok := limit["exit_id"].(string); ok && id != "" {
+					separate["to-exit-"+id] = true
+				}
+			}
+		}
+	}
 	if routes, ok := result["routes"].([]any); ok {
+		public := make([]any, 0, len(routes))
 		for _, value := range routes {
 			route, ok := value.(map[string]any)
 			if !ok {
@@ -557,25 +576,73 @@ func publicMemberTraffic(raw json.RawMessage) (map[string]any, error) {
 			tag, _ := route["tag"].(string)
 			scope, _ := route["pool_scope"].(string)
 			delete(route, "pool_scope")
+			delete(route, "group")
+			// Older relays do not identify the source of this budget.
+			delete(route, "monthly_bytes")
+			isExit := tag != "direct" && tag != "unknown" && tag != "block" && tag != ""
+			if isExit {
+				up, _ := route["uplink_bytes"].(float64)
+				down, _ := route["downlink_bytes"].(float64)
+				if !used[tag] && up == 0 && down == 0 {
+					continue
+				}
+				label := fmt.Sprintf("Выход %d", len(tags)+1)
+				tags[tag] = fmt.Sprintf("exit-%d", len(tags)+1)
+				route["tag"], route["name"] = tags[tag], label
+			}
 			switch {
 			case tag == "direct":
+				route["name"] = "Напрямую с bridge"
 				route["quota_kind"] = "direct"
+			case tag == "unknown":
+				route["name"] = "Выход не определён · прежняя статистика"
+			case tag == "block":
+				route["name"] = "Заблокировано"
 			case scope == "vultr":
 				route["quota_kind"] = "shared"
-			case strings.HasPrefix(tag, "to-exit-"):
+			case isExit && separate[tag]:
 				route["quota_kind"] = "separate"
 			}
-			if group, _ := route["group"].(string); strings.HasPrefix(group, "location:") {
-				parts := strings.SplitN(group, ":", 3)
-				if len(parts) == 3 {
-					if parts[1] == "US" {
-						route["name"] = "США"
-					} else if region, err := language.ParseRegion(parts[1]); err == nil {
-						route["name"] = display.Regions(language.Russian).Name(region)
+			public = append(public, route)
+		}
+		result["routes"] = public
+	}
+	for _, key := range []string{"day_routes", "hours"} {
+		if points, ok := result[key].([]any); ok {
+			for _, value := range points {
+				if p, ok := value.(map[string]any); ok {
+					if tag, ok := p["tag"].(string); ok && tag != "direct" && tag != "block" && tag != "unknown" {
+						p["tag"] = "unknown"
+						if tags[tag] != "" {
+							p["tag"] = tags[tag]
+						}
 					}
 				}
 			}
 		}
+	}
+	if limits, ok := result["limits"].([]any); ok {
+		public := make([]any, 0, len(limits))
+		for _, value := range limits {
+			limit, ok := value.(map[string]any)
+			if !ok {
+				continue
+			}
+			id, _ := limit["exit_id"].(string)
+			if id == "" {
+				continue
+			}
+			key := "to-exit-" + id
+			tag := tags[key]
+			if tag == "" {
+				tag = fmt.Sprintf("exit-%d", len(tags)+1)
+				tags[key] = tag
+			}
+			limit["exit_id"] = tag
+			limit["name"] = "Выход " + strings.TrimPrefix(tag, "exit-")
+			public = append(public, limit)
+		}
+		result["limits"] = public
 	}
 	if pools, ok := result["quota_pools"].([]any); ok {
 		for _, value := range pools {

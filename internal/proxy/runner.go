@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"os"
+	"os/exec"
 	"sync"
 	"time"
 
@@ -16,6 +20,7 @@ import (
 
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/stats"
 )
 
@@ -23,10 +28,47 @@ import (
 type Runner struct {
 	mu sync.Mutex
 
-	inst   *core.Instance
-	config *core.Config
-	status ReloadStatus
-	meter  *routeMeter
+	inst     *core.Instance
+	config   *core.Config
+	status   ReloadStatus
+	meter    *routeMeter
+	closeErr error
+}
+
+var validationSlot = make(chan struct{}, 1)
+
+func (r *Runner) closeCore(inst *core.Instance) error {
+	if inst == nil {
+		return nil
+	}
+	var handlers []*measuredOutbound
+	if manager, ok := inst.GetFeature(outbound.ManagerType()).(outbound.Manager); ok && manager != nil {
+		for _, handler := range manager.ListHandlers(context.Background()) {
+			if measured, ok := handler.(*measuredOutbound); ok {
+				handlers = append(handlers, measured)
+			}
+		}
+	}
+	drainErr := drainOutbounds(handlers)
+	err := errors.Join(drainErr, inst.Close())
+	if err != nil {
+		r.closeErr = errors.Join(r.closeErr, err)
+	}
+	return err
+}
+
+func drainOutbounds(handlers []*measuredOutbound) error {
+	for _, h := range handlers {
+		h.stopAdmission()
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, len(handlers))
+	for i, handler := range handlers {
+		wg.Add(1)
+		go func(i int, h *measuredOutbound) { defer wg.Done(); errs[i] = h.Close() }(i, handler)
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // ConfigureAccounting changes credential ownership without replacing the meter
@@ -34,6 +76,15 @@ type Runner struct {
 func (r *Runner) ConfigureAccounting(store *runtimestate.Store, users []auth.User) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.inst != nil {
+		manager, ok := r.inst.GetFeature(outbound.ManagerType()).(outbound.Manager)
+		if !ok || manager == nil {
+			return errors.New("missing outbound manager")
+		}
+		if err := requireTaggedOutbounds(manager); err != nil {
+			return err
+		}
+	}
 	if r.meter == nil {
 		r.meter = &routeMeter{}
 	}
@@ -72,11 +123,96 @@ func (r *Runner) ValidateJSON(data []byte) error {
 	if unchanged {
 		return nil
 	}
+	r.mu.Lock()
+	accounting := r.meter != nil
+	configured := false
+	if accounting {
+		r.meter.Lock()
+		configured = r.meter.configured
+		r.meter.Unlock()
+	}
+	r.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	select {
+	case validationSlot <- struct{}{}:
+		defer func() { <-validationSlot }()
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for validation: %w", ctx.Err())
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locate validation executable: %w", err)
+	}
+	mode := "none"
+	if accounting {
+		mode = "meter"
+	}
+	if configured {
+		mode = "configured"
+	}
+	cmd := exec.CommandContext(ctx, executable, "--internal-validate-xray", mode)
+	cmd.Env = []string{}
+	if assetDir, ok := os.LookupEnv("XRAY_LOCATION_ASSET"); ok {
+		cmd.Env = append(cmd.Env, "XRAY_LOCATION_ASSET="+assetDir)
+	}
+	cmd.Stdin = bytes.NewReader(data)
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("create validation response pipe: %w", err)
+	}
+	defer func() { _ = reader.Close() }()
+	cmd.ExtraFiles = []*os.File{writer}
+	err = cmd.Run()
+	_ = writer.Close()
+	if err != nil {
+		return fmt.Errorf("prepare configuration in isolated process: %w", err)
+	}
+	result, err := io.ReadAll(io.LimitReader(reader, 256))
+	if err != nil || string(result) != "ultra-xray-validation-v1\n" {
+		return errors.New("invalid validation subprocess response")
+	}
+	return nil
+}
+
+// RunValidationHelper handles the private subprocess protocol before normal CLI processing.
+func RunValidationHelper() bool {
+	if len(os.Args) != 3 || os.Args[1] != "--internal-validate-xray" {
+		return false
+	}
+	mode := os.Args[2]
+	if mode != "none" && mode != "meter" && mode != "configured" {
+		os.Exit(1)
+	}
+	data, err := io.ReadAll(io.LimitReader(os.Stdin, 16<<20+1))
+	if err != nil || len(data) > 16<<20 {
+		os.Exit(1)
+	}
+	cfg, err := loadCoreConfig(data)
+	if err != nil {
+		os.Exit(1)
+	}
 	prepared, err := core.New(cfg)
 	if err != nil {
-		return fmt.Errorf("prepare configuration: %w", err)
+		os.Exit(1)
 	}
-	return prepared.Close()
+	if mode != "none" {
+		meter := &routeMeter{configured: mode == "configured"}
+		err = attachRouteMeter(prepared, meter)
+	}
+	err = errors.Join(err, (&Runner{}).closeCore(prepared))
+	if err != nil {
+		os.Exit(1)
+	}
+	response := os.NewFile(3, "validation-response")
+	if response == nil {
+		os.Exit(1)
+	}
+	if _, err := fmt.Fprintln(response, "ultra-xray-validation-v1"); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+	return true
 }
 
 func loadCoreConfig(data []byte) (*core.Config, error) {
@@ -105,6 +241,9 @@ func loadCoreConfig(data []byte) (*core.Config, error) {
 func (r *Runner) ReloadReason(data []byte, reason string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closeErr != nil {
+		return fmt.Errorf("previous core close failed: %w", r.closeErr)
+	}
 	cfg, err := loadCoreConfig(data)
 	if err != nil {
 		return err
@@ -113,7 +252,7 @@ func (r *Runner) ReloadReason(data []byte, reason string) error {
 		r.status.Error = ""
 		return nil
 	}
-	if reason == "exit health selection" && r.inst != nil {
+	if isExitHealthSelectionReason(reason) && r.inst != nil {
 		if applied, routeErr := r.reloadHealthRouting(cfg); applied || routeErr != nil {
 			return routeErr
 		}
@@ -126,12 +265,13 @@ func (r *Runner) ReloadReason(data []byte, reason string) error {
 		r.meter = &routeMeter{}
 	}
 	if err = attachRouteMeter(next, r.meter); err != nil {
-		_ = next.Close()
-		return fmt.Errorf("prepare route counters: %w", err)
+		return errors.Join(fmt.Errorf("prepare route counters: %w", err), r.closeCore(next))
 	}
 	old := r.config
 	if r.inst != nil {
-		_ = r.inst.Close()
+		if err = r.closeCore(r.inst); err != nil {
+			return errors.Join(fmt.Errorf("close previous core: %w", err), r.closeCore(next))
+		}
 		r.inst = nil
 	}
 	r.status = ReloadStatus{
@@ -139,8 +279,11 @@ func (r *Runner) ReloadReason(data []byte, reason string) error {
 		RoutingCount: r.status.RoutingCount, RoutingAt: r.status.RoutingAt,
 	}
 	if err = next.Start(); err != nil {
-		_ = next.Close()
+		closeErr := r.closeCore(next)
 		r.status.Error = "start failed"
+		if closeErr != nil {
+			return errors.Join(fmt.Errorf("start: %w", err), closeErr)
+		}
 		if old != nil {
 			restored, restoreErr := core.New(old)
 			if restoreErr == nil {
@@ -151,7 +294,7 @@ func (r *Runner) ReloadReason(data []byte, reason string) error {
 			}
 			if restoreErr != nil {
 				if restored != nil {
-					_ = restored.Close()
+					restoreErr = errors.Join(restoreErr, r.closeCore(restored))
 				}
 				r.status.Error = "start and restore failed"
 				return fmt.Errorf("start: %w; restore: %v", err, restoreErr)
@@ -163,6 +306,15 @@ func (r *Runner) ReloadReason(data []byte, reason string) error {
 	r.inst = next
 	r.config = cfg
 	return nil
+}
+
+func isExitHealthSelectionReason(reason string) bool {
+	switch reason {
+	case "exit health selection", "gaming exit health selection":
+		return true
+	default:
+		return false
+	}
 }
 
 // Xray stores nested settings in TypedMessage.Value. Plain proto.Equal compares
@@ -209,11 +361,12 @@ func (r *Runner) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.inst == nil {
-		return nil
+		return r.closeErr
 	}
-	err := r.inst.Close()
-	r.inst = nil
-	return err
+	if err := r.closeCore(r.inst); err == nil {
+		r.inst = nil
+	}
+	return r.closeErr
 }
 
 // Shutdown is Close with context (for symmetry; xray closes synchronously).

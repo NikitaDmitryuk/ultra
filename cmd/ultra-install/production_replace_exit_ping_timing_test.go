@@ -12,6 +12,11 @@ import (
 )
 
 func TestReplacementPingPublicationRealRefreshSchedule(t *testing.T) {
+	wantCleanup := replacementPingPublicationWait + 2*replacementPingPublicationStopWait +
+		replacementPingExitWait + replacementPingExitStopWait + 30*time.Second
+	if got := replacementPingCleanupBudget(1); got != wantCleanup {
+		t.Fatalf("cleanup budget = %s, want %s", got, wantCleanup)
+	}
 	bot, err := os.ReadFile("../../internal/bot/subscription_cache.go")
 	if err != nil {
 		t.Fatal(err)
@@ -102,9 +107,11 @@ assert 95+3+15<120 # Independent recovery must have its own full restart/IO budg
 func TestReplacementPingCancelledQueuedWorkersCannotApply(t *testing.T) {
 	exit, _ := json.Marshal(replacementPingExitProgram)
 	publication, _ := json.Marshal(replacementPingPublicationProgram)
+	dispatch, _ := json.Marshal(replacementPingExitDispatch)
 	fixture := `import json,sys
 from pathlib import Path
 root=Path(sys.argv[3]);d=root/('a'*64);d.mkdir(mode=0o700)
+dispatch_source=json.loads(sys.argv[4])
 ns={'__name__':'fixture'};exec(json.loads(sys.argv[1]),ns)
 ns['regular']=lambda p:Path(p)
 (d/'request.json').write_text(json.dumps({'node':{}}));(d/'cancelled').write_text('cancelled')
@@ -121,8 +128,17 @@ failed=False
 try:ns['main']()
 except ValueError as e:failed=True;assert str(e)=='exit_ping_publication_cancelled'
 assert failed and not (d/'publication-publish-receipt.json').exists()
+# Stop may win before the retained SSH dispatcher starts. Run that actual
+# dispatcher after the fence and require it to leave no inputs or unit request.
+import io
+source=dispatch_source.replace('/var/lib/ultra-exit-ping',str(root)).replace('for p in [d,*d.parents]:','for p in [d]:').replace('for p in [base,*base.parents]:','for p in [base]:').replace('st_uid==0','st_uid==os.getuid()')
+sys.stdin=io.StringIO(json.dumps({'binding':'a'*64}))
+failed=False
+try:exec(source,{'__name__':'fixture'})
+except ValueError as e:failed=True;assert str(e)=='exit_ping_transaction_cancelled'
+assert failed and not (d/'worker.py').exists() and not (d/'candidate').exists()
 `
-	command := exec.Command("python3", "-c", fixture, string(exit), string(publication), t.TempDir())
+	command := exec.Command("python3", "-c", fixture, string(exit), string(publication), t.TempDir(), string(dispatch))
 	if out, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("cancelled worker fixture %v: %s", err, out)
 	}
@@ -204,15 +220,25 @@ unit[0]='inactive';assert ns['observe']('exit','update',binding,1)['verified']
 unit[1]='exit-code';receipt.write_text(json.dumps({'binding':binding,'state':'rolled_back'}))
 assert ns['observe']('exit','update',binding,1)['state']=='failed'
 assert ns['observe']('exit','rollback',binding,1)['verified']
-assert ns['observe']('exit','stop-update',binding,1)['verified']
+ns['stop_worker']('exit','update',binding)
+assert ns['observe']('exit','stop-update',binding,1)['verified'] and 'reason' not in ns['observe']('exit','stop-update',binding,1)
 receipt.write_text(json.dumps({'binding':'b'*64,'state':'rolled_back'}))
 assert ns['observe']('exit','rollback',binding,1)['state']=='failed'
+receipt.unlink()
+assert ns['observe']('exit','stop-update',binding,1)['reason']=='not_started'
+fd=ns['dispatch_lock'](receipt.parent,'update');ns['fcntl'].flock(fd,ns['fcntl'].LOCK_EX)
+assert ns['observe']('exit','stop-update',binding,1)['state']=='running'
+os.close(fd)
+(receipt.parent/'prior.json').touch()
+assert 'reason' not in ns['observe']('exit','stop-update',binding,1)
 publication=d/'publication'/binding/'publication-publish-receipt.json';publication.write_text(json.dumps({'binding':binding,'state':'applying'}));publication.chmod(0o600)
 assert ns['observe']('publication','publish',binding,2)['state']=='failed'
 publication.write_text(json.dumps({'binding':binding,'state':'rolled_back'}))
 assert ns['observe']('publication','disable',binding,2)['verified']
 ns['stop_worker']('exit','update',binding);assert (d/'exit'/binding/'cancelled').read_text()=='cancelled'
 ns['stop_worker']('publication','publish',binding);assert (d/'publication'/binding/'cancelled-publish').read_text()=='cancelled'
+ns['stop_worker']('publication','stage',binding);assert (d/'publication'/binding/'cancelled-stage').read_text()=='cancelled'
+unit[0]='inactive';assert ns['observe']('publication','stop-stage',binding,2)['verified']
 `
 	command := exec.Command("python3", "-c", fixture, string(program), t.TempDir())
 	if out, err := command.CombinedOutput(); err != nil {

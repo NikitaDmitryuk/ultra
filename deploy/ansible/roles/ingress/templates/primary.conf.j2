@@ -16,29 +16,60 @@ server {
     access_log off;
     error_log /var/log/nginx/ultra-vpn-error.log crit;
     root /var/www/ultra-site;
+    error_page 400 404 405 =200 /index.html;
+    error_page 418 =200 /index.html;
+    # Native XHTTP uses GET and POST. HEAD remains available to static pages,
+    # while browser preflight and other verbs use the regular-site fallback.
+    if ($request_method !~ ^(GET|POST|HEAD)$) { return 418; }
     location ^~ {{ ultra_ingress.path }}/ {
-        grpc_pass grpc://127.0.0.1:{{ ultra_ingress.backend_port }};
-        grpc_set_header Host $host;
-        grpc_set_header X-Forwarded-For $remote_addr;
-        grpc_set_header X-Ultra-Proxy 1;
-        grpc_set_header X-Real-IP $remote_addr;
-        grpc_set_header Forwarded "";
-        grpc_read_timeout 3600s;
-        grpc_send_timeout 3600s;
-        grpc_socket_keepalive on;
+        if ($request_method = HEAD) { return 418; }
+        proxy_pass http://127.0.0.1:{{ (ultra_ingress.backend_port | int) + 1 }};
+        proxy_intercept_errors on;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_pass_header Date;
+        proxy_pass_header Server;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Ultra-Proxy 1;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Forwarded "";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_socket_keepalive on;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
         client_body_timeout 3600s;
         client_max_body_size 0;
     }
     location = {{ ultra_ingress.path }} {
-        grpc_pass grpc://127.0.0.1:{{ ultra_ingress.backend_port }};
-        grpc_set_header X-Forwarded-For $remote_addr;
-        grpc_set_header X-Ultra-Proxy 1;
-        grpc_set_header X-Real-IP $remote_addr;
-        grpc_set_header Forwarded "";
-        grpc_read_timeout 3600s;
-        grpc_send_timeout 3600s;
+        if ($request_method = HEAD) { return 418; }
+        proxy_pass http://127.0.0.1:{{ (ultra_ingress.backend_port | int) + 1 }};
+        proxy_intercept_errors on;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_pass_header Date;
+        proxy_pass_header Server;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Ultra-Proxy 1;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Forwarded "";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_cache off;
         client_body_timeout 3600s;
         client_max_body_size 0;
     }
-    location / { try_files $uri $uri/ =404; }
+    location / {
+        proxy_pass http://127.0.0.1:{{ (ultra_ingress.backend_port | int) + 2 }};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        proxy_pass_header Date;
+        proxy_pass_header Server;
+        proxy_read_timeout 10s;
+    }
 }

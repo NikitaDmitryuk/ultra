@@ -69,6 +69,48 @@ count.write_text(str(int(count.read_text())+1 if count.exists() else 1))
 	}
 }
 
+func TestLegacyControllerPreflightFreshAttempt(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python unavailable")
+	}
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	executable := filepath.Join(root, "ansible")
+	script := "#!" + python + "\n" + `import json,pathlib,sys
+variables=json.loads((pathlib.Path(sys.argv[-1][1:]).parent/'variables.json').read_text())
+result=pathlib.Path(variables['ultra_result_file'])
+marker=pathlib.Path(variables['fixture_marker'])
+if not marker.exists():
+    marker.write_text('failed')
+    sys.exit(1)
+result.write_text(json.dumps({'verified': True}))
+result.chmod(0o600)
+`
+	if err := os.WriteFile(executable, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(root, "attempt")
+	vars := map[string]any{"ultra_lock_directory": root, "fixture_marker": filepath.Join(root, "marker")}
+	inventory := map[string]any{"all": map[string]any{}}
+	if _, err := RunLocal(context.Background(), "preflight-legacy-controller", inventory, vars, stage, python, executable); err == nil {
+		t.Fatal("failed preflight accepted")
+	}
+	if _, err := RetryFrozenBootstrap(context.Background(), stage, python, executable); err == nil {
+		t.Fatal("frozen preflight retry accepted")
+	}
+	stage = filepath.Join(root, "new-attempt")
+	receipt, err := RunLocal(context.Background(), "preflight-legacy-controller", inventory, vars, stage, python, executable)
+	if err != nil || receipt.State != "succeeded" || receipt.Result.Values["verified"] != true {
+		t.Fatalf("fresh preflight failed: %v %#v", err, receipt)
+	}
+	if _, err := RetryFrozenBootstrap(context.Background(), stage, python, executable); err == nil {
+		t.Fatal("successful frozen preflight retry accepted")
+	}
+}
+
 func TestOperationLeaseCannotBeReusedAfterRelease(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Chmod(root, 0700); err != nil {

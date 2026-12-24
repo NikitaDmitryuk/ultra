@@ -134,6 +134,21 @@ func (q *Queries) GetAlertState(ctx context.Context, dedupeKey string) (AlertSta
 	return i, err
 }
 
+const markMemberNotificationSent = `-- name: MarkMemberNotificationSent :exec
+UPDATE vpn_member_notifications SET sent_at=NOW()
+WHERE member_id=$1 AND admin_id=$2
+`
+
+type MarkMemberNotificationSentParams struct {
+	MemberID int64 `json:"member_id"`
+	AdminID  int64 `json:"admin_id"`
+}
+
+func (q *Queries) MarkMemberNotificationSent(ctx context.Context, arg MarkMemberNotificationSentParams) error {
+	_, err := q.db.Exec(ctx, markMemberNotificationSent, arg.MemberID, arg.AdminID)
+	return err
+}
+
 const markNotificationSent = `-- name: MarkNotificationSent :exec
 UPDATE notifications SET sent_at=NOW() WHERE id=$1
 `

@@ -14,6 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/NikitaDmitryuk/ultra/internal/config"
+	"github.com/NikitaDmitryuk/ultra/internal/db"
 )
 
 //go:embed embed/miniapp
@@ -22,13 +25,30 @@ var miniappFS embed.FS
 func (b *Bot) registerMiniAppRoutes(mux *http.ServeMux) {
 	b.memberRoutes(mux)
 	b.cloudRoutes(mux)
+	b.diagnosticRoutes(mux)
 	// Serve static frontend files embedded in the binary.
 	sub, _ := fs.Sub(miniappFS, "embed/miniapp")
 	files := http.FileServer(http.FS(sub))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, config.LandingHTML())
+			return
+		}
+		if r.URL.Path == "/index.html" || r.URL.Path == "/member.html" {
+			http.NotFound(w, r)
+			return
+		}
 		files.ServeHTTP(w, r)
 	}))
+	mux.HandleFunc("GET /app", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		page, _ := miniappFS.ReadFile("embed/miniapp/index.html")
+		_, _ = w.Write(page)
+	})
 	mux.HandleFunc("GET /happ", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -82,6 +102,12 @@ const initDataHeader = "X-Telegram-Init-Data"
 
 type apiContext struct {
 	user TelegramUser
+}
+
+type leakSummaryRepo interface {
+	CountConcurrentIPs(context.Context, string, time.Duration) (int, error)
+	CountUniqueIPs(context.Context, string, time.Duration) (int, error)
+	RecentUserLeakSignals(context.Context, string, int) ([]db.LeakSignal, error)
 }
 
 func (b *Bot) mustAdmin(w http.ResponseWriter, r *http.Request) (apiContext, bool) {
@@ -406,6 +432,16 @@ func (b *Bot) handleUserTrafficTimeline(w http.ResponseWriter, r *http.Request) 
 	if bucket == "" {
 		bucket = defaultTrafficBucketForWindow(window)
 	}
+	// Older clients requested five-minute buckets, but traffic is stored hourly.
+	if bucket == "5m" {
+		bucket = "1h"
+	}
+	switch bucket {
+	case "1h", "6h", "1d":
+	default:
+		http.Error(w, "bad bucket", http.StatusBadRequest)
+		return
+	}
 	points, err := b.teleRepo.TrafficTimelineByBuckets(r.Context(), uuid, window, bucket)
 	if err != nil {
 		b.log.Error("load traffic timeline", "uuid", uuid, "err", err)
@@ -461,7 +497,11 @@ func (b *Bot) handleUserLeak(w http.ResponseWriter, r *http.Request) {
 	if _, ok := b.mustAdmin(w, r); !ok {
 		return
 	}
-	if b.teleRepo == nil {
+	repo := b.leakRepo
+	if repo == nil {
+		repo = b.teleRepo
+	}
+	if repo == nil {
 		http.Error(w, "db backend is disabled", http.StatusNotImplemented)
 		return
 	}
@@ -470,12 +510,12 @@ func (b *Bot) handleUserLeak(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "uuid required", http.StatusBadRequest)
 		return
 	}
-	concurrent, err := b.teleRepo.CountConcurrentIPs(r.Context(), uuid, time.Minute)
+	concurrent, err := repo.CountConcurrentIPs(r.Context(), uuid, time.Minute)
 	if err != nil {
 		http.Error(w, "control unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	unique24h, err := b.teleRepo.CountUniqueIPs(r.Context(), uuid, 24*time.Hour)
+	unique24h, err := repo.CountUniqueIPs(r.Context(), uuid, 24*time.Hour)
 	if err != nil {
 		http.Error(w, "control unavailable", http.StatusServiceUnavailable)
 		return
@@ -486,7 +526,7 @@ func (b *Bot) handleUserLeak(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	signals, err := b.teleRepo.RecentUserLeakSignals(r.Context(), uuid, limit)
+	signals, err := repo.RecentUserLeakSignals(r.Context(), uuid, limit)
 	if err != nil {
 		http.Error(w, "control unavailable", http.StatusServiceUnavailable)
 		return
@@ -502,6 +542,7 @@ func (b *Bot) handleUserLeak(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *Bot) handleGetUserConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if _, ok := b.mustAdmin(w, r); !ok {
 		return
 	}
@@ -516,7 +557,7 @@ func (b *Bot) handleGetUserConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := b.adminGet(r.Context(), path)
 	if err != nil {
-		b.log.Error("admin GET /client", "uuid", uuid, "err", err)
+		b.log.Error("admin client export unavailable")
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
@@ -959,8 +1000,6 @@ func defaultBucketForWindow(window time.Duration) string {
 
 func defaultTrafficBucketForWindow(window time.Duration) string {
 	switch {
-	case window <= time.Hour:
-		return "5m"
 	case window <= 24*time.Hour:
 		return "1h"
 	case window <= 7*24*time.Hour:

@@ -11,6 +11,21 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const acknowledgeMemberRevision = `-- name: AcknowledgeMemberRevision :exec
+UPDATE users SET member_pending=false WHERE uuid=$1 AND member_revision=$2 AND is_active=$3
+`
+
+type AcknowledgeMemberRevisionParams struct {
+	Uuid           pgtype.UUID `json:"uuid"`
+	MemberRevision int64       `json:"member_revision"`
+	IsActive       bool        `json:"is_active"`
+}
+
+func (q *Queries) AcknowledgeMemberRevision(ctx context.Context, arg AcknowledgeMemberRevisionParams) error {
+	_, err := q.db.Exec(ctx, acknowledgeMemberRevision, arg.Uuid, arg.MemberRevision, arg.IsActive)
+	return err
+}
+
 const cancelVPNInvite = `-- name: CancelVPNInvite :execrows
 UPDATE vpn_invites SET cancelled_at=NOW() WHERE id=$1 AND used_at IS NULL AND cancelled_at IS NULL
 `
@@ -55,6 +70,35 @@ func (q *Queries) GetMember(ctx context.Context, telegramID pgtype.Int8) (GetMem
 	return i, err
 }
 
+const getPendingMemberRevisions = `-- name: GetPendingMemberRevisions :many
+SELECT uuid,member_revision FROM users WHERE member_pending
+`
+
+type GetPendingMemberRevisionsRow struct {
+	Uuid           pgtype.UUID `json:"uuid"`
+	MemberRevision int64       `json:"member_revision"`
+}
+
+func (q *Queries) GetPendingMemberRevisions(ctx context.Context) ([]GetPendingMemberRevisionsRow, error) {
+	rows, err := q.db.Query(ctx, getPendingMemberRevisions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GetPendingMemberRevisionsRow
+	for rows.Next() {
+		var i GetPendingMemberRevisionsRow
+		if err := rows.Scan(&i.Uuid, &i.MemberRevision); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getVPNGroup = `-- name: GetVPNGroup :one
 SELECT chat_id, title, code, enabled FROM vpn_group WHERE singleton=true
 `
@@ -76,6 +120,21 @@ func (q *Queries) GetVPNGroup(ctx context.Context) (GetVPNGroupRow, error) {
 		&i.Enabled,
 	)
 	return i, err
+}
+
+const insertMemberAudit = `-- name: InsertMemberAudit :exec
+INSERT INTO vpn_member_audit(actor,member_id,action) VALUES($1,$2,$3)
+`
+
+type InsertMemberAuditParams struct {
+	Actor    int64       `json:"actor"`
+	MemberID pgtype.Int8 `json:"member_id"`
+	Action   string      `json:"action"`
+}
+
+func (q *Queries) InsertMemberAudit(ctx context.Context, arg InsertMemberAuditParams) error {
+	_, err := q.db.Exec(ctx, insertMemberAudit, arg.Actor, arg.MemberID, arg.Action)
+	return err
 }
 
 const listMembers = `-- name: ListMembers :many
@@ -112,6 +171,112 @@ func (q *Queries) ListMembers(ctx context.Context) ([]ListMembersRow, error) {
 			&i.EnrolledAt,
 			&i.MemberPending,
 			&i.PreferredExitID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMembershipInvites = `-- name: ListMembershipInvites :many
+SELECT i.id,i.recipient,i.created_by,i.created_at,i.expires_at,i.used_at,i.cancelled_at,
+ COALESCE(NULLIF(u.name,''),i.recipient_name)::text AS recipient_name
+FROM vpn_invites AS i LEFT JOIN users AS u ON u.telegram_id=i.recipient
+ORDER BY i.id DESC LIMIT 200
+`
+
+type ListMembershipInvitesRow struct {
+	ID            int64              `json:"id"`
+	Recipient     int64              `json:"recipient"`
+	CreatedBy     int64              `json:"created_by"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	ExpiresAt     pgtype.Timestamptz `json:"expires_at"`
+	UsedAt        pgtype.Timestamptz `json:"used_at"`
+	CancelledAt   pgtype.Timestamptz `json:"cancelled_at"`
+	RecipientName string             `json:"recipient_name"`
+}
+
+func (q *Queries) ListMembershipInvites(ctx context.Context) ([]ListMembershipInvitesRow, error) {
+	rows, err := q.db.Query(ctx, listMembershipInvites)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListMembershipInvitesRow
+	for rows.Next() {
+		var i ListMembershipInvitesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Recipient,
+			&i.CreatedBy,
+			&i.CreatedAt,
+			&i.ExpiresAt,
+			&i.UsedAt,
+			&i.CancelledAt,
+			&i.RecipientName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMembershipRows = `-- name: ListMembershipRows :many
+SELECT users.uuid, COALESCE(users.telegram_id,0)::bigint AS telegram_id,
+ users.name, users.is_active, COALESCE(users.enrollment_source,'')::text AS source,
+ users.enrolled_at, users.member_pending, users.preferred_exit_id,
+ COALESCE((SELECT row_to_json(reissue_status)::text FROM
+   (SELECT id AS operation_id,member_id,status,error_code,created_at,finished_at
+    FROM member_subscription_reissues WHERE member_id=users.telegram_id
+    ORDER BY created_at DESC,id DESC LIMIT 1) reissue_status),'')::text AS subscription_reissue,
+ (SELECT MAX(t.updated_at) FROM monthly_traffic AS t
+  WHERE t.user_uuid=users.uuid AND t.uplink_bytes+t.downlink_bytes>0)::timestamptz AS last_traffic_at
+FROM users
+WHERE enrollment_source IS NOT NULL AND ($1::bigint IS NULL OR telegram_id=$1)
+ORDER BY enrolled_at
+`
+
+type ListMembershipRowsRow struct {
+	Uuid                pgtype.UUID        `json:"uuid"`
+	TelegramID          int64              `json:"telegram_id"`
+	Name                string             `json:"name"`
+	IsActive            bool               `json:"is_active"`
+	Source              string             `json:"source"`
+	EnrolledAt          pgtype.Timestamptz `json:"enrolled_at"`
+	MemberPending       bool               `json:"member_pending"`
+	PreferredExitID     pgtype.UUID        `json:"preferred_exit_id"`
+	SubscriptionReissue string             `json:"subscription_reissue"`
+	LastTrafficAt       pgtype.Timestamptz `json:"last_traffic_at"`
+}
+
+func (q *Queries) ListMembershipRows(ctx context.Context, telegramID pgtype.Int8) ([]ListMembershipRowsRow, error) {
+	rows, err := q.db.Query(ctx, listMembershipRows, telegramID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListMembershipRowsRow
+	for rows.Next() {
+		var i ListMembershipRowsRow
+		if err := rows.Scan(
+			&i.Uuid,
+			&i.TelegramID,
+			&i.Name,
+			&i.IsActive,
+			&i.Source,
+			&i.EnrolledAt,
+			&i.MemberPending,
+			&i.PreferredExitID,
+			&i.SubscriptionReissue,
+			&i.LastTrafficAt,
 		); err != nil {
 			return nil, err
 		}

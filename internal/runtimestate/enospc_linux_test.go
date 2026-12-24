@@ -42,6 +42,14 @@ func TestKernelENOSPCPreservesJournalAndPreventsReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	state = &Store{db: database, credits: map[string]int64{}, now: func() time.Time { return *now }}
+	snapshot, err := state.LoadSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.snapshotConfirmedAt = snapshot.ConfirmedAt
+	if err = state.loadQuotaExits(); err != nil {
+		t.Fatal(err)
+	}
 	original, err := syscall.Dup(int(file.Fd()))
 	if err != nil {
 		t.Fatal(err)

@@ -85,6 +85,9 @@ func ansibleAutomationStatusAttempt(ctx context.Context, p *installplan.InstallP
 	defer runtimeRelease()
 	clone := *p
 	clone.Exits = nil
+	if err := admitStatusDirectSSH(&clone); err != nil {
+		return err
+	}
 	inventory, err := bootstrapInventory(&clone, directory)
 	if err != nil {
 		return err
@@ -112,6 +115,20 @@ func ansibleAutomationStatusAttempt(ctx context.Context, p *installplan.InstallP
 		return errors.New("automation_not_ready")
 	}
 	return nil
+}
+
+func admitStatusDirectSSH(p *installplan.InstallPlan) error {
+	if p.SSH.ManualUpdateDirectInterface == "" && p.SSH.ManualUpdateDirectSource == "" {
+		return nil
+	}
+	if p.Automation == nil {
+		return errors.New("production_direct_ssh_release_required")
+	}
+	manifest, err := verifyAutomationRelease(p.Automation.ReleaseDir, p.Automation.Version)
+	if err != nil {
+		return err
+	}
+	return admitProductionDirectSSH(p, manifest)
 }
 
 func transientAutomationStatusFailure(err error) bool {

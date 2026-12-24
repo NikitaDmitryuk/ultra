@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/auth"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/xtls/xray-core/core"
 )
 
@@ -46,14 +45,14 @@ func TestExitPingValidation(t *testing.T) {
 }
 
 func TestExitPingRoutesRespectRestrictions(t *testing.T) {
-	strategy, _ := mimic.New("apijson")
+
 	s := &Spec{Role: RoleBridge, DevMode: true, VLESSPort: 443, PublicHost: "198.51.100.7", ExitPing: true, SplitRouting: BoolPtr(false)}
 	users := []auth.User{
 		{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee", EffectiveExitID: auth.BlockedExit},
 		{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ef", EffectiveExitID: "alternate"},
 		{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653f0", ServiceTargets: []string{"https://example.com/"}},
 	}
-	data, err := BuildBridgeXRayJSON(s, users, nil, "", strategy, "error")
+	data, err := BuildBridgeXRayJSON(s, users, nil, "", "error")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,11 +77,12 @@ func TestExitPingRoutesRespectRestrictions(t *testing.T) {
 	}
 	for _, warp := range []bool{false, true} {
 		s.Role = RoleExit
+		s.GamingEnabled = true
 		s.Exit.TunnelUUID = users[0].UUID
 		s.ExitCertPaths.CertFile, s.ExitCertPaths.KeyFile = testCertificate(t)
 		s.AntiCensor = &AntiCensorSpec{WARPProxy: warp}
 		for _, port := range []int{0, 19123} {
-			data, err = BuildExitXRayJSONWithPingPort(s, strategy, "error", port)
+			data, err = BuildExitXRayJSONWithPingPort(s, "error", port)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,12 +100,24 @@ func TestExitPingRoutesRespectRestrictions(t *testing.T) {
 			if rules[0].(map[string]any)["outboundTag"] != tag {
 				t.Fatal("probe falls through to ordinary/WARP route")
 			}
+			if port > 0 {
+				inboundTags, ok := rules[0].(map[string]any)["inboundTag"].([]any)
+				if !ok || len(inboundTags) != 2 || inboundTags[1] != fixedXrayProfile().ExitInboundTunnelTag+"-gaming" {
+					t.Fatalf("gaming probe is not allowed to responder: %#v", rules[0])
+				}
+			}
 		}
 	}
 }
 
 func TestHappExitPingObservatory(t *testing.T) {
-	s := &Spec{Role: RoleBridge, DevMode: true, ExitPing: true, HappExitPing: true, HappProviderID: "test"}
+	s := &Spec{
+		Role: RoleBridge, DevMode: true, ExitPing: true, HappExitPing: true, HappProviderID: "test",
+		SubscriptionBridges: []SubscriptionBridge{
+			{ID: "primary", Host: "primary.example.com", Port: 443, ServerName: "primary.example.com", Path: "/vpn"},
+			{ID: "reserve", Host: "reserve.example.com", Port: 443, ServerName: "reserve.example.com", Path: "/vpn"},
+		},
+	}
 	profile, err := BuildHappProfile(s, auth.User{UUID: "2784871e-d8a9-4e1f-b831-3d86aa8653ee"}, "Auto")
 	if err != nil {
 		t.Fatal(err)

@@ -93,7 +93,16 @@ async function api(path, method = "GET", body) {
     }
     throw e;
   }
-  return r.status === 204 ? null : r.json();
+  if (r.status === 204) return null;
+  if (!changesState) return r.json();
+  try {
+    return await r.json();
+  } catch (error) {
+    const unknown = new Error("Ответ не удалось прочитать. Результат действия неизвестен.");
+    unknown.resultUnknown = true;
+    unknown.actionId = actionId;
+    throw unknown;
+  }
 }
 function notice(t) {
   const n = document.querySelector("#notice");
@@ -122,11 +131,39 @@ function showActionError(error, dialogError) {
     dialogError.hidden = false;
   } else notice(message);
 }
-function button(id, fn) {
+let unknownActions = [];
+let pageHidden = false;
+const unknownWarning = document.createElement("div");
+unknownWarning.id = "unknown-actions";
+unknownWarning.setAttribute("role", "alert");
+unknownWarning.hidden = true;
+document.querySelector("#notice").insertAdjacentElement("afterend", unknownWarning);
+function renderUnknownActions() {
+  if (pageHidden) return;
+  unknownWarning.hidden = unknownActions.length === 0;
+  if (!unknownActions.length) {
+    unknownWarning.innerHTML = "";
+    return;
+  }
+  const ids = unknownActions.filter(Boolean);
+  unknownWarning.innerHTML = `<p>Результат действия неизвестен (${unknownActions.length}). Не повторяйте действие, пока не проверите состояние.${ids.length ? ` Коды обращения: ${esc(ids.join(", "))}.` : ""}</p><button type="button" data-refresh>Обновить состояние</button><button type="button" data-ack>Я проверил — обновить состояние</button>`;
+  unknownWarning.querySelector("[data-refresh]").onclick = () => location.reload();
+  unknownWarning.querySelector("[data-ack]").onclick = () => location.reload();
+}
+function reportUnknown(error) {
+  const actionId = typeof error.actionId === "string" && /^[A-Za-z0-9-]{1,100}$/.test(error.actionId) ? error.actionId : null;
+  unknownActions.push(actionId);
+  renderUnknownActions();
+}
+function button(id, fn, disabledAfter = () => false) {
   const el = document.getElementById(id);
   if (el)
     el.onclick = async () => {
       if (el.disabled) return;
+      const hideVersion = pageHideVersion;
+      const dialogVersion = modalVersion;
+      const version = viewVersion;
+      const startedInDialog = dialog.open && dialog.contains(el);
       const label = typeof el.textContent === "string" ? el.textContent : "";
       let outcomeUnknown = false;
       el.disabled = true;
@@ -136,26 +173,36 @@ function button(id, fn) {
         await fn();
       } catch (e) {
         outcomeUnknown = e.resultUnknown === true;
-        if (dialog.open) {
+        if (outcomeUnknown) {
+          reportUnknown(e);
+          return;
+        }
+        if (hideVersion !== pageHideVersion || version !== viewVersion) return;
+        if (startedInDialog && dialog.open && dialogVersion === modalVersion && dialog.contains(el)) {
           const error = document.getElementById("dialog-error");
           showActionError(e, error);
-        } else showActionError(e);
+        } else if (dialogVersion === modalVersion && !startedInDialog && !dialog.open) showActionError(e);
       } finally {
         el.removeAttribute?.("aria-busy");
         if (el.isConnected !== false && !outcomeUnknown) {
           el.textContent = label;
-          el.disabled = false;
+          el.disabled = disabledAfter();
         } else if (el.isConnected !== false && outcomeUnknown) {
           el.textContent = "Проверьте результат";
         }
       }
     };
 }
+let modalVersion = 0;
+let pageHideVersion = 0;
 function modal(html) {
+  modalVersion++;
+  document.querySelector("#notice").insertAdjacentElement("afterend", unknownWarning);
   dialog.innerHTML =
     '<p id="dialog-error" class="bad" role="alert" hidden></p>' +
     html +
     '<button class="btn secondary" id="close-dialog">Закрыть</button>';
+  dialog.appendChild(unknownWarning);
   document.querySelector("#close-dialog").onclick = () => dialog.close();
   dialog.showModal();
 }
@@ -165,11 +212,12 @@ function confirm(title, text, label, action) {
   );
   button("confirm-action", async () => {
     const control = document.getElementById("confirm-action");
+    const dialogVersion = modalVersion;
     control.textContent = "Отправляем…";
     document.getElementById("dialog-error").hidden = true;
     try {
       await action();
-      if (dialog.open && document.getElementById("confirm-action") === control)
+      if (dialog.open && dialogVersion === modalVersion && document.getElementById("confirm-action") === control)
         dialog.close();
     } finally {
       control.textContent = label;
@@ -177,12 +225,18 @@ function confirm(title, text, label, action) {
   });
 }
 async function copy(text) {
+  const hideVersion = pageHideVersion, dialogVersion = modalVersion, version = viewVersion;
+  const wasOpen = dialog.open;
+  const current = () => hideVersion === pageHideVersion && dialogVersion === modalVersion && version === viewVersion && (!wasOpen || dialog.open);
   try {
     await navigator.clipboard.writeText(text);
+    if (!current()) return false;
     notice("Ссылка скопирована");
   } catch {
+    if (!current()) return false;
     modal(`<h2>Скопируйте ссылку</h2><p class="secret">${esc(text)}</p>`);
   }
+  return true;
 }
 function openExternal(url) {
   const u = new URL(url);
@@ -266,9 +320,12 @@ async function self() {
   );
   async function getSubscription() {
     if (!subscriptionRequest) {
+      const hideVersion = pageHideVersion;
+      const current = () => hideVersion === pageHideVersion && version === viewVersion;
       const request = (async () => {
         if (subscription) {
           const state = await api("/api/self");
+          if (!current()) return null;
           const owner = state.member;
           if (!state.registered || !owner?.active || owner.pending) {
             subscription = null;
@@ -279,8 +336,11 @@ async function self() {
             subscriptionOwner = owner.uuid;
           }
         }
-        if (!subscription)
-          subscription = await api("/api/self/subscription", "POST", {});
+        if (!subscription) {
+          const result = await api("/api/self/subscription", "POST", {});
+          if (!current()) return null;
+          subscription = result;
+        }
         return subscription;
       })();
       subscriptionRequest = request;
@@ -291,15 +351,19 @@ async function self() {
     return subscriptionRequest;
   }
   button("connect", async () => {
+    const hideVersion = pageHideVersion;
     const result = await getSubscription();
+    if (!result || hideVersion !== pageHideVersion || version !== viewVersion) return;
     openExternal(result.import_url);
     if (result.rotated)
       notice("Старая ссылка подписки отозвана. Подключена новая ссылка.");
   });
   button("copy-sub", async () => {
+    const hideVersion = pageHideVersion;
     const result = await getSubscription();
-    await copy(result.url);
-    if (result.rotated)
+    if (!result || hideVersion !== pageHideVersion || version !== viewVersion) return;
+    const copied = await copy(result.url);
+    if (copied && result.rotated)
       notice("Старая ссылка подписки отозвана. Скопирована новая ссылка.");
   });
   await Promise.all([
@@ -486,8 +550,9 @@ function person(m) {
   currentPerson = m.telegram_id;
   clearTimeout(refreshTimer);
   const reissuePending = m.subscription_reissue?.status === "pending";
-  app.innerHTML = `<button class="back-link" id="back-people">← Люди</button><div class="person-heading"><h1>${esc(m.name)}</h1><small>ID ${m.telegram_id} · ${esc(groupLabel(m).split(" · проверка")[0])}</small></div><div class="row wrap person-status">${status(m)}<small>${esc(usage(m))}</small></div>${reissuePending ? '<p class="muted" role="status" aria-live="polite">Запрос принят. Подписка перевыпускается. Не запускайте операцию повторно.</p>' : m.subscription_reissue?.status === "failed" ? '<p class="bad" role="status">Перевыпуск не завершился. Проверьте состояние подписки перед повтором.</p>' : m.subscription_reissue?.status === "succeeded" ? '<p class="muted" role="status">Перевыпуск завершён. Пользователю доступна новая подписка.</p>' : ""}<section id="person-traffic" aria-live="polite">Загружаем статистику…</section><div class="card person-controls"><h2>Управление доступом</h2><button class="btn ${m.active ? "danger" : ""}" id="toggle-access" ${m.pending || reissuePending ? "disabled" : ""}>${m.active ? "Отключить" : "Включить"} доступ</button><button class="btn secondary" id="reset-access" ${m.pending || reissuePending || !m.active ? "disabled" : ""}>${reissuePending ? "Перевыпуск выполняется…" : "Аварийно перевыпустить подписку"}</button></div>`;
+  app.innerHTML = `<button class="back-link" id="back-people">← Люди</button><div class="person-heading"><h1>${esc(m.name)}</h1><small>ID ${m.telegram_id} · ${esc(groupLabel(m).split(" · проверка")[0])}</small></div><div class="row wrap person-status">${status(m)}<small>${esc(usage(m))}</small></div>${reissuePending ? '<p class="muted" role="status" aria-live="polite">Запрос принят. Подписка перевыпускается. Не запускайте операцию повторно.</p>' : m.subscription_reissue?.status === "failed" ? '<p class="bad" role="status">Перевыпуск не завершился. Проверьте состояние подписки перед повтором.</p>' : m.subscription_reissue?.status === "succeeded" ? '<p class="muted" role="status">Перевыпуск завершён. Пользователю доступна новая подписка.</p>' : ""}<section id="person-traffic" aria-live="polite">Загружаем статистику владельца…</section><p class="muted">Статистика выше относится к Telegram-аккаунту. Следующая карточка показывает активность VPN-доступа.</p><section id="person-activity" aria-live="polite">Загружаем активность VPN-доступа…</section><div class="card person-controls"><h2>Управление доступом</h2><button class="btn ${m.active ? "danger" : ""}" id="toggle-access" ${m.pending || reissuePending ? "disabled" : ""}>${m.active ? "Отключить" : "Включить"} доступ</button><button class="btn secondary" id="reset-access" ${m.pending || reissuePending || !m.active ? "disabled" : ""}>${reissuePending ? "Перевыпуск выполняется…" : "Аварийно перевыпустить подписку"}</button></div>`;
   loadPersonTraffic(m.telegram_id);
+  loadPersonActivity(m.uuid, viewVersion);
   button("back-people", people);
   async function act(action) {
     const version = viewVersion;
@@ -550,6 +615,22 @@ function person(m) {
     refreshTimer = setTimeout(poll, 5000);
   }
 }
+async function loadPersonActivity(uuid, version) {
+  const target = document.querySelector("#person-activity");
+  if (!uuid) {
+    target.innerHTML = '<div class="card empty-state"><h2>Активность VPN-доступа</h2><p>Для участника не найден идентификатор доступа.</p></div>';
+    return;
+  }
+  try {
+    const data = await api(`/api/users/${encodeURIComponent(uuid)}/leak`);
+    if (version !== viewVersion || currentPerson === null) return;
+    target.innerHTML = renderActivityCard(data);
+  } catch {
+    if (version !== viewVersion || currentPerson === null) return;
+    target.innerHTML = panelError("Активность VPN-доступа", "retry-person-activity");
+    button("retry-person-activity", () => loadPersonActivity(uuid, version));
+  }
+}
 async function invites() {
   const version = ++viewVersion;
   const [group, list] = await Promise.all([
@@ -577,10 +658,13 @@ async function invites() {
       `Пригласить Telegram ID ${value}? Административных прав приглашение не даёт.`,
       "Выдать приглашение",
       async () => {
+        const hideVersion = pageHideVersion, version = viewVersion, dialogVersion = modalVersion;
+        const confirmation = document.getElementById("confirm-action");
         const r = await api("/api/enrollment/invites", "POST", {
           recipient: Number(value),
         });
-        await copy(r.url);
+        if (hideVersion !== pageHideVersion || version !== viewVersion || dialogVersion !== modalVersion || !dialog.open || confirmation !== document.getElementById("confirm-action")) return;
+        if (!await copy(r.url)) return;
         notice("Приглашение выдано и скопировано");
         await invites();
       },
@@ -725,6 +809,7 @@ function scheduleReplicaRefresh(version) {
 }
 async function service(preserveOperations = false) {
   clearTimeout(replicaRefreshTimer);
+  clearTimeout(locationRefreshTimer);
   const version = ++viewVersion;
   clearTimeout(refreshTimer);
   let ops = [],
@@ -744,6 +829,10 @@ async function service(preserveOperations = false) {
   try {
     replicas = await api("/api/cloud/replicas");
   } catch {}
+  let locations = null;
+  try {
+    locations = await api("/api/cloud/locations");
+  } catch {}
   if (version !== viewVersion) return;
   const operationsHTML = cloudOperationsHTML(ops, unavailable, capacity);
   if (preserveOperations) {
@@ -755,6 +844,7 @@ async function service(preserveOperations = false) {
       capacitySection.innerHTML = serverCapacityHTML(capacity);
     const replicaSection = app.querySelector("#bridge-replicas");
     if (replicaSection) replicaSection.innerHTML = bridgeReplicasHTML(replicas);
+    renderGamingLocations(locations);
     scheduleReplicaRefresh(version);
     loadCloudAccount();
     bindCloudOperationControls();
@@ -763,7 +853,8 @@ async function service(preserveOperations = false) {
       refreshTimer = setTimeout(() => refreshOperationCards(version), 5000);
     return;
   }
-  app.innerHTML = `<p class="eyebrow">ИНФРАСТРУКТУРА</p><h1>Сервис</h1><div class="section-tabs"><button class="active" id="servers-view">Серверы</button><button id="diagnostics-view">Диагностика</button></div><p class="muted">Управление через Vultr · не более 5 VPS</p><p class="muted">Проверка HTTPS выполняется с bridge через exit. Подключение вашего устройства проверьте в Happ: откройте сайт с включённым VPN.</p><section id="cloud-account" aria-live="polite"></section><section id="cloud-operations">${operationsHTML}</section><section id="server-capacity">${capacity ? serverCapacityHTML(capacity) : "<p>Состояние выходов временно недоступно</p>"}</section><h2>Копии базы данных</h2><p class="muted">Основная БД на отдельном database. Физическая standby-копия на bridge, асинхронная; переключение и восстановление — вручную.</p><section id="bridge-replicas" aria-live="polite">${bridgeReplicasHTML(replicas)}</section><p class="muted">Узлы, настроенные вручную, обслуживаются через локальный установщик. Они продолжают участвовать в маршрутах.</p><button class="btn secondary" id="refresh-service">Обновить</button>`;
+  app.innerHTML = `<p class="eyebrow">ИНФРАСТРУКТУРА</p><h1>Сервис</h1><div class="section-tabs"><button class="active" id="servers-view">Серверы</button><button id="diagnostics-view">Диагностика</button></div><p class="muted">Управление через Vultr · не более 5 VPS</p><p class="muted">Проверка HTTPS выполняется с bridge через exit. Подключение вашего устройства проверьте в Happ: откройте сайт с включённым VPN.</p><section id="cloud-account" aria-live="polite"></section><section id="cloud-operations">${operationsHTML}</section><section id="server-capacity">${capacity ? serverCapacityHTML(capacity) : "<p>Состояние выходов временно недоступно</p>"}</section><section id="cloud-locations" aria-live="polite"></section><h2>Копии базы данных</h2><p class="muted">Основная БД на отдельном database. Физическая standby-копия на bridge, асинхронная; переключение и восстановление — вручную.</p><section id="bridge-replicas" aria-live="polite">${bridgeReplicasHTML(replicas)}</section><p class="muted">Узлы, настроенные вручную, обслуживаются через локальный установщик. Они продолжают участвовать в маршрутах.</p><button class="btn secondary" id="refresh-service">Обновить</button>`;
+  renderGamingLocations(locations);
   button("diagnostics-view", diagnostics);
   loadCloudAccount();
   bindCloudOperationControls();
@@ -775,23 +866,165 @@ async function service(preserveOperations = false) {
       refreshOperationCards(version);
     }, 5000);
 }
-async function serverOffer(replace) {
+const gamingStateLabels = {
+  enabling: "Игровой профиль включается",
+  enabled: "Игровой профиль включён",
+  disabling: "Игровой профиль отключается",
+  disabled: "Игровой профиль отключён",
+  cleanup_pending: "Отключён · ожидается безопасная очистка",
+  failed: "Не удалось применить изменение",
+};
+function gamingLocationState(g) {
+  if (g?.state === "cleanup_pending") return "cleanup_pending";
+  if (g?.state === "failed") return "failed";
+  if (g?.applied_generation === g?.generation) return g.desired_enabled ? "enabled" : "disabled";
+  return g?.desired_enabled ? "enabling" : "disabling";
+}
+function gamingLocationsHTML(result) {
+  if (!result || !Array.isArray(result.locations))
+    return '<p class="muted">Состояние игровых профилей временно недоступно</p>';
+  if (!result.locations.length) return '<p class="muted">Нет доступных локаций</p>';
+  return result.locations.map((loc) => {
+    const gaming = loc.gaming || {};
+    if (!Number.isSafeInteger(gaming.generation) || gaming.generation < 0 ||
+        !Number.isSafeInteger(gaming.applied_generation) || gaming.applied_generation < 0)
+      return `<article class="card"><h2>${esc(loc.name)}</h2><p class="muted">Изменение Gaming недоступно: номер версии состояния невозможно безопасно обработать в браузере. Обратитесь к администратору.</p></article>`;
+    const state = gamingLocationState(gaming);
+    const label = gamingStateLabels[state] || "Состояние игрового профиля уточняется";
+    const active = state === "enabled" || state === "enabling";
+    const stable = state === "enabled" || state === "disabled";
+    const supported = loc.gaming_toggle_supported === true;
+    const buttonHTML = stable && loc.ordinary_applied && supported
+      ? `<button class="btn secondary" data-gaming-location="${esc(loc.location_id)}" data-gaming-next="${!active}" data-gaming-generation="${gaming.generation}">${active ? "Отключить Gaming" : "Включить Gaming"}</button>`
+      : "";
+    const retryHTML = (state === "failed" || state === "cleanup_pending") && supported
+      ? `<button class="btn secondary" data-gaming-retry="${esc(loc.location_id)}" data-gaming-generation="${gaming.generation}" data-gaming-desired="${gaming.desired_enabled === true}">Повторить применение</button>`
+      : "";
+    const ordinary = loc.ordinary_applied ? "Обычный профиль применён" : "Ожидается подтверждение обычного профиля";
+    const unsupported = !supported ? '<p class="muted">Изменение игрового профиля для этой локации недоступно.</p>' : "";
+    return `<article class="card"><div class="row"><h2>${esc(loc.name)}</h2><span class="badge ${state === "enabled" ? "good" : state === "failed" ? "bad" : "wait"}">${esc(label)}</span></div><p class="muted">${esc(ordinary)}</p>${unsupported}${buttonHTML}${retryHTML}</article>`;
+  }).join("");
+}
+let gamingLocationRequest = 0;
+const unknownGamingLocations = new Set();
+function renderGamingLocations(result) {
+  const section = app.querySelector("#cloud-locations");
+  if (!section) return;
+  gamingLocationRequest++;
+  section.innerHTML = `<h2>Игровой профиль по локациям</h2><p class="muted">Gaming можно менять только после подтверждения обычного профиля. Изменение не создаёт и не заменяет сервер.</p>${gamingLocationsHTML(result)}`;
+  bindGamingLocationControls();
+  if (!result || result.locations?.some((loc) => !["enabled", "disabled"].includes(gamingLocationState(loc.gaming))))
+    scheduleLocationRefresh(viewVersion);
+}
+function scheduleLocationRefresh(version) {
+  clearTimeout(locationRefreshTimer);
+  locationRefreshTimer = setTimeout(async () => {
+    if (version !== viewVersion || currentTab !== "service") return;
+    const request = ++gamingLocationRequest;
+    let result;
+    try { result = await api("/api/cloud/locations"); } catch {
+      if (version === viewVersion && currentTab === "service" && request === gamingLocationRequest) scheduleLocationRefresh(version);
+      return;
+    }
+    if (version !== viewVersion || currentTab !== "service" || request !== gamingLocationRequest) return;
+    renderGamingLocations(result);
+  }, 5000);
+}
+async function updateGamingLocation(path, body, errorMessage) {
+  if (unknownGamingLocations.has(path)) throw new Error("Проверьте состояние перед повтором действия.");
+  const version = viewVersion;
+  const section = app.querySelector("#cloud-locations");
+  clearTimeout(locationRefreshTimer);
+  const request = ++gamingLocationRequest;
+  const current = () => version === viewVersion && currentTab === "service" &&
+    section === app.querySelector("#cloud-locations") && request === gamingLocationRequest;
+  try {
+    await api(path, "POST", body);
+  } catch (error) {
+    if (current()) scheduleLocationRefresh(version);
+    if (error.resultUnknown) {
+      unknownGamingLocations.add(path);
+      bindGamingLocationControls();
+      throw error;
+    }
+    throw new Error(errorMessage);
+  }
+  if (!current()) {
+    if (version === viewVersion && currentTab === "service" && section === app.querySelector("#cloud-locations"))
+      scheduleLocationRefresh(version);
+    return;
+  }
+  let result = null;
+  try { result = await api("/api/cloud/locations"); } catch {}
+  if (current()) renderGamingLocations(result);
+}
+function bindGamingLocationControls() {
+  app.querySelectorAll("[data-gaming-location]").forEach((el) => {
+    const path = `/api/cloud/locations/${encodeURIComponent(el.dataset.gamingLocation)}/gaming`;
+    el.disabled = unknownGamingLocations.has(path);
+    el.onclick = () => {
+      if (unknownGamingLocations.has(path)) return;
+      const enabled = el.dataset.gamingNext === "true";
+      confirm(
+        enabled ? "Включить Gaming?" : "Отключить Gaming?",
+        enabled
+          ? "Игровой профиль будет применён к этой локации после серверного подтверждения. Существующий обычный профиль останется включён."
+          : "Игровой профиль будет отключён в этой локации. Обычный профиль останется включён; очистка выполняется безопасно после подтверждения."
+          ,
+        enabled ? "Включить Gaming" : "Отключить Gaming",
+        async () => {
+          await updateGamingLocation(`/api/cloud/locations/${encodeURIComponent(el.dataset.gamingLocation)}/gaming`, {
+              enabled,
+              expected_generation: Number(el.dataset.gamingGeneration),
+            }, "Не удалось подтвердить изменение. Обновите состояние локации перед повтором.");
+        },
+      );
+    };
+  });
+  app.querySelectorAll("[data-gaming-retry]").forEach((el) => {
+    const path = `/api/cloud/locations/${encodeURIComponent(el.dataset.gamingRetry)}/gaming`;
+    el.disabled = unknownGamingLocations.has(path);
+    el.onclick = () => !unknownGamingLocations.has(path) && confirm(
+      "Повторить применение Gaming?",
+      "Повторим применение текущего желаемого состояния этой локации. Обычный профиль останется включён.",
+      "Повторить",
+      async () => {
+        await updateGamingLocation(`/api/cloud/locations/${encodeURIComponent(el.dataset.gamingRetry)}/gaming`, {
+            enabled: el.dataset.gamingDesired === "true",
+            expected_generation: Number(el.dataset.gamingGeneration),
+          }, "Не удалось подтвердить повтор. Обновите состояние локации перед новым действием.");
+      },
+    );
+  });
+}
+async function serverOffer(replace, gamingEnabled = false, current = () => true) {
+  const version = viewVersion, hideVersion = pageHideVersion, dialogVersion = modalVersion;
+  const wasOpen = dialog.open;
   const c = await api("/api/cloud/catalog");
+  if (!current() || version !== viewVersion || hideVersion !== pageHideVersion || dialogVersion !== modalVersion || (wasOpen && !dialog.open)) return;
+  const gamingReady = c.gaming_ready === true;
   modal(
-    `<h2>${replace ? "Сменить регион" : "Новый exit Vultr"}</h2><label for="region">Регион</label><select id="region">${c.regions.map((r) => `<option value="${esc(r.id)}" ${r.id === "fra" ? "selected" : ""}>${esc(r.city)} · ${esc(r.country)}</option>`).join("")}</select><p>Тариф: 1 vCPU, 1 ГБ RAM, 25 ГБ SSD. Наличие и региональную цену проверим перед подтверждением.</p><button class="btn" id="quote">Проверить цену</button>`,
+    `<h2>${replace ? "Сменить регион" : "Новый exit Vultr"}</h2><label for="region">Регион</label><select id="region">${c.regions.map((r) => `<option value="${esc(r.id)}" ${r.id === "fra" ? "selected" : ""}>${esc(r.city)} · ${esc(r.country)}</option>`).join("")}</select><label class="check-row"><input id="gaming-enabled" type="checkbox" ${gamingEnabled ? "checked" : ""} ${gamingReady ? "" : "disabled"}>🎮 Поддерживать игровой профиль</label><p class="muted">${gamingReady ? "Обычный профиль будет включён в любом случае. Игровой профиль использует Hysteria 2." : "Gaming пока недоступен: серверная поддержка маршрута ещё не готова."}</p><p>Тариф: 1 vCPU, 1 ГБ RAM, 25 ГБ SSD. Наличие и региональную цену проверим перед подтверждением.</p><button class="btn" id="quote">Проверить цену</button>`,
   );
   button("quote", async () => {
+    const version = viewVersion, hideVersion = pageHideVersion, dialogVersion = modalVersion;
+    const control = document.getElementById("quote");
     const offer = await api("/api/cloud/offers", "POST", {
       region: document.querySelector("#region").value,
       plan: "vc2-1c-1gb",
       replace_id: replace,
+      gaming_enabled: document.querySelector("#gaming-enabled").checked,
     });
+    if (version !== viewVersion || hideVersion !== pageHideVersion || dialogVersion !== modalVersion || !dialog.open || document.getElementById("quote") !== control) return;
     dialog.close();
     modal(
-      `<h2>Подтвердите покупку</h2><p>${esc(offer.region.city)} · ${esc(offer.plan.id)}</p><p><strong>$${offer.price.monthly_cost}/месяц · $${offer.price.hourly_cost}/час</strong></p><p>Трафик тарифа: ${offer.plan.bandwidth} ГБ. Квота начисляется по правилам Vultr; налоги и перерасход оплачиваются отдельно.</p><p class="muted">Предложение действует 5 минут. ${replace ? "Новый сервер занимает дополнительный слот; старый удалим только после проверки и переключения." : ""}</p><button class="btn" id="buy">Подтвердить создание платного VPS</button>`,
+      `<h2>Подтвердите покупку</h2><p>${esc(offer.region.city)} · ${esc(offer.plan.id)}</p><p>${offer.gaming_enabled ? "🎮 Игровой профиль будет включён после проверки узла" : "Обычный профиль"}</p><p><strong>$${offer.price.monthly_cost}/месяц · $${offer.price.hourly_cost}/час</strong></p><p>Трафик тарифа: ${offer.plan.bandwidth} ГБ. Квота начисляется по правилам Vultr; налоги и перерасход оплачиваются отдельно.</p><p class="muted">Предложение действует 5 минут. ${replace ? "Новый сервер занимает дополнительный слот; старый удалим только после проверки и переключения." : ""}</p><button class="btn" id="buy">Подтвердить создание платного VPS</button>`,
     );
     button("buy", async () => {
+      const version = viewVersion, hideVersion = pageHideVersion, dialogVersion = modalVersion;
+      const control = document.getElementById("buy");
       await api(`/api/cloud/offers/${offer.id}/confirm`, "POST", {});
+      if (version !== viewVersion || hideVersion !== pageHideVersion || dialogVersion !== modalVersion || !dialog.open || document.getElementById("buy") !== control) return;
       dialog.close();
       await service(true);
     });
@@ -843,12 +1076,24 @@ async function tab(name) {
   }
 })();
 dialog.addEventListener("close", () => {
-  if (!dialog.open) dialog.innerHTML = "";
+  if (!dialog.open) {
+    modalVersion++;
+    document.querySelector("#notice").insertAdjacentElement("afterend", unknownWarning);
+    dialog.innerHTML = "";
+  }
 });
 window.addEventListener("pagehide", () => {
+  pageHidden = true;
+  pageHideVersion++;
+  modalVersion++;
   subscription = null;
+  subscriptionRequest = null;
+  if (dialog.open) dialog.close();
   dialog.innerHTML = "";
-  clearTimeout(refreshTimer);
+});
+window.addEventListener("pageshow", () => {
+  pageHidden = false;
+  renderUnknownActions();
 });
 
 async function operationEvents(id) {
@@ -963,21 +1208,11 @@ function filterDeletedCloudExits(ops, capacity) {
 
 function personTrafficData(t, period, tag = "") {
   const points = (period === "day" ? t.hours : t.day_routes) || [];
-  const rawRoutes = (t.routes || [])
-    .filter((r) => r.tag && r.tag !== "unknown" && r.tag !== "block")
+  const routes = (t.routes || [])
+    .filter((r) => r.tag && r.tag !== "block")
     .sort((a, b) => a.tag.localeCompare(b.tag));
-  const groups = new Map(), tags = new Map();
-  for (const route of rawRoutes) {
-    const key = route.tag === "direct" ? "direct" : route.group || route.tag;
-    if (!groups.has(key)) groups.set(key, { ...route });
-    tags.set(route.tag, groups.get(key).tag);
-  }
-  const routes = [...groups.values()];
-  // Map both old and replacement exit points to one displayed direction. Never
-  // alter source tags, stored counters or the per-exit quota list.
-  const selected = points
-    .filter((p) => tags.has(p.tag) && (!tag || tags.get(p.tag) === tag))
-    .map((p) => ({ ...p, tag: tags.get(p.tag) }));
+  const tags = new Set(routes.map((r) => r.tag));
+  const selected = points.filter((p) => tags.has(p.tag) && (!tag || p.tag === tag));
   const today = t.today || new Date().toISOString().slice(0, 10),
     month = t.month || today.slice(0, 7);
   const count =
@@ -1034,15 +1269,47 @@ function renderTrafficChart(target, t, period = "month", tag = "") {
         0,
       );
   const groups = d.buckets.map((b) => d.selected.filter((p) => p.bucket === b)),
-    peak = Math.max(1, ...groups.map(sum)),
-    total = sum(d.selected);
-  const down = d.selected.reduce(
+    peak = Math.max(1, ...groups.map(sum));
+  const unknown = d.routes.find((r) => r.tag === "unknown");
+  const unknownPoints = d.selected.filter((p) => p.tag === "unknown");
+  const undated = (direction) => period === "month" && unknown && (!tag || tag === "unknown")
+    ? Math.max(0, (Number(unknown[direction]) || 0) - unknownPoints.reduce((n, p) => n + (Number(p[direction]) || 0), 0))
+    : 0;
+  const undatedUp = undated("uplink_bytes"), undatedDown = undated("downlink_bytes");
+  const total = sum(d.selected) + undatedUp + undatedDown;
+  const down = undatedDown + d.selected.reduce(
     (n, p) => n + (Number(p.downlink_bytes) || 0),
     0,
   );
-  const routeName = (r) => (r.tag === "direct" ? "Напрямую с bridge" : r.name);
-  const routeOption = (r) =>
-    routeName(r) + (quotaKindLabel(r) ? " · " + quotaKindLabel(r) : "");
+  const nameCount = new Map();
+  for (const r of d.routes) nameCount.set(r.name, (nameCount.get(r.name) || 0) + 1);
+  const routeName = (r) => {
+    if (r.tag === "direct") return "Напрямую с bridge";
+    return (nameCount.get(r.name) > 1 && r.tag.startsWith("to-exit-"))
+      ? `${r.name} · ${r.tag.slice(8, 16)}`
+      : r.name;
+  };
+  const routeOption = (r) => {
+    const status = r.kind === "deleted" ? "Удалён" : r.enabled === false ? "Выключен" : quotaKindLabel(r);
+    return routeName(r) + (status ? " · " + status : "");
+  };
+  const summaryRows = (routes) => routes.filter((r) => !tag || r.tag === tag).map((r) => {
+    const color = colors[d.routes.indexOf(r) % colors.length];
+    const points = d.selected.filter((p) => p.tag === r.tag);
+    const received = points.reduce((n, p) => n + (Number(p.downlink_bytes) || 0), 0) + (r.tag === "unknown" ? undatedDown : 0);
+    const legacy = r.tag === "unknown" ? undatedUp + undatedDown : 0;
+    const value = sum(points) + legacy;
+    const shared = r.quota_kind === "shared" || r.pool_scope === "vultr";
+    const separate = r.quota_kind === "separate" || (t.limits || []).some(
+      (l) => l.exit_id && (r.tag === `to-exit-${l.exit_id}` || r.tag === l.exit_id),
+    );
+    const quota = !shared && separate && r.monthly_bytes > 0
+      ? ` · Квота хостинга ${bytes(r.monthly_bytes)}/мес.`
+      : shared ? " · Общая квота" : "";
+    return `<div class="route-row"><span><i style="background:${color}"></i>${esc(routeOption(r))}</span><strong>${bytes(value)}</strong><small>↓ ${bytes(received)} · ↑ ${bytes(value - received)}${quota}${legacy ? ` · Без даты: ${bytes(legacy)}` : ""}</small></div>`;
+  }).join("");
+  const activeRows = summaryRows(d.routes.filter((r) => r.kind !== "deleted"));
+  const deletedRows = summaryRows(d.routes.filter((r) => r.kind === "deleted"));
   target.innerHTML = `<div class="card usage-panel"><div class="row"><h2>Трафик по направлениям</h2><div class="period-switch" role="group" aria-label="Период"><button data-period="day" aria-pressed="${period === "day"}">День</button><button data-period="month" aria-pressed="${period === "month"}">Месяц</button></div></div><small>${esc(period === "day" ? d.today : d.month)} · UTC</small><div class="usage-total">${bytes(total)}</div><div class="usage-directions"><span>↓ ${bytes(down)} получено</span><span>↑ ${bytes(total - down)} отправлено</span></div><label>Направление<select id="traffic-route"><option value="">Все направления</option>${d.routes.map((r) => `<option value="${esc(r.tag)}" ${tag === r.tag ? "selected" : ""}>${esc(routeOption(r))}</option>`).join("")}</select></label><div class="chart-scale"><span>${bytes(peak === 1 && total === 0 ? 0 : peak)}</span><span>0</span></div><div class="usage-chart" aria-label="${period === "day" ? "Потребление по часам" : "Потребление по дням"}">${groups
     .map(
       (points, i) =>
@@ -1057,16 +1324,7 @@ function renderTrafficChart(target, t, period = "month", tag = "") {
     )
     .join(
       "",
-    )}</div><div class="chart-axis"><span>${period === "day" ? "00:00" : "1"}</span><span>${period === "day" ? "12:00" : "15"}</span><span>${period === "day" ? "23:00" : d.buckets.length}</span></div><p class="chart-selection" id="chart-selection">${total ? "Выберите столбец для подробностей" : "Трафика за этот период пока нет"}</p><div class="route-summary">${d.routes
-    .filter((r) => !tag || r.tag === tag)
-    .map((r) => {
-      const j = d.routes.indexOf(r),
-        value = sum(d.selected.filter((p) => p.tag === r.tag));
-      return `<div class="route-row"><span><i style="background:${colors[j % colors.length]}"></i>${esc(routeName(r))}${quotaKindLabel(r) ? ` <span class="badge">${esc(quotaKindLabel(r))}</span>` : ""}</span><strong>${bytes(value)}</strong><small>${total ? Math.round((value / total) * 100) : 0}%</small></div>`;
-    })
-    .join(
-      "",
-    )}</div></div>${trafficQuotasHTML(t)}`;
+    )}</div><div class="chart-axis"><span>${period === "day" ? "00:00" : "1"}</span><span>${period === "day" ? "12:00" : "15"}</span><span>${period === "day" ? "23:00" : d.buckets.length}</span></div><p class="chart-selection" id="chart-selection">${total ? "Выберите столбец для подробностей" : "Трафика за этот период пока нет"}</p><div class="route-summary">${activeRows}${deletedRows ? `<h3>Удалённые серверы</h3>${deletedRows}` : ""}</div></div>${trafficQuotasHTML(t)}`;
   target
     .querySelectorAll("[data-period]")
     .forEach(
@@ -1159,7 +1417,20 @@ function serverStateLabel(o, capacity) {
   return phases[o.phase] || "Создание сервера";
 }
 function cloudOperationDetailsHTML(o) {
-  return `<p class="muted">${esc(serverBillingLabel(o))}</p>${o.error ? `<p class="bad">${esc(o.error_message || o.error)}</p>` : ""}${o.state === "ready" && !o.serves_subscription_ingress ? `<button class="btn secondary" data-replace="${esc(o.id)}">Сменить регион</button>` : ""}${o.state === "failed" && o.phase === "verify" && o.exit_id === o.id && !o.serves_subscription_ingress ? `<button class="btn secondary" data-action="reinstall" data-op="${esc(o.id)}">Переустановить на этом VPS</button>` : ""}${o.state === "failed" ? `<button class="btn secondary" data-action="retry" data-op="${esc(o.id)}">Продолжить этап</button>` : ""}${o.serves_subscription_ingress ? "<p>Обслуживает подписки · перед удалением или заменой перенесите HTTPS-вход</p>" : o.instance_id ? `<button class="btn danger" data-action="delete" data-op="${esc(o.id)}">Удалить сервер</button>` : o.phase === "prepare" ? `<button class="btn secondary" data-action="cancel" data-op="${esc(o.id)}">Отменить создание</button>` : ""}`;
+  return `<p class="muted">${esc(serverBillingLabel(o))}</p>${o.error ? `<p class="bad">${esc(o.error_message || o.error)}</p>` : ""}${o.state === "ready" && !o.serves_subscription_ingress ? `<button class="btn secondary" data-replace="${esc(o.id)}" data-exit-id="${esc(o.exit_id || "")}">Сменить регион</button>` : ""}${o.state === "failed" && o.phase === "verify" && o.exit_id === o.id && !o.serves_subscription_ingress ? `<button class="btn secondary" data-action="reinstall" data-op="${esc(o.id)}">Переустановить на этом VPS</button>` : ""}${o.state === "failed" ? `<button class="btn secondary" data-action="retry" data-op="${esc(o.id)}">Продолжить этап</button>` : ""}${o.serves_subscription_ingress ? "<p>Обслуживает подписки · перед удалением или заменой перенесите HTTPS-вход</p>" : o.instance_id ? `<button class="btn danger" data-action="delete" data-op="${esc(o.id)}">Удалить сервер</button>` : o.phase === "prepare" ? `<button class="btn secondary" data-action="cancel" data-op="${esc(o.id)}">Отменить создание</button>` : ""}`;
+}
+
+let replacementRequest = 0;
+async function replaceServer(id, exitID) {
+  const version = viewVersion;
+  const request = ++replacementRequest;
+  const current = () => version === viewVersion && currentTab === "service" && request === replacementRequest;
+  const result = await api("/api/cloud/locations");
+  if (!current()) return;
+  const matches = result?.locations?.filter((loc) => loc.exit_id === exitID) || [];
+  if (!exitID || matches.length !== 1 || typeof matches[0].gaming?.desired_enabled !== "boolean" || !Number.isSafeInteger(matches[0].gaming?.generation) || matches[0].gaming.generation < 0)
+    throw new Error("Не удалось определить актуальное состояние Gaming");
+  await serverOffer(id, matches[0].gaming.desired_enabled, current);
 }
 
 function bindCloudOperationControls() {
@@ -1173,7 +1444,7 @@ function bindCloudOperationControls() {
   document.querySelectorAll("[data-replace]").forEach(
     (el) =>
       (el.onclick = () =>
-        serverOffer(el.dataset.replace).catch((e) => notice(e.message))),
+        replaceServer(el.dataset.replace, el.dataset.exitId).catch((e) => notice(e.message))),
   );
   document.querySelectorAll("[data-op]").forEach(
     (el) =>

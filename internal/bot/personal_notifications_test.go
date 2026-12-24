@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/NikitaDmitryuk/ultra/internal/db"
-	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
 )
 
 func TestPersonalNotificationSelfOnlyStrictPreferences(t *testing.T) {
@@ -125,7 +124,7 @@ func TestPersonalNotificationDeliveryCurrentTokenBlockedAndRecheck(t *testing.T)
 				}
 			}))
 			defer relay.Close()
-			api := &tgbotapi.BotAPI{Client: &http.Client{Transport: reliabilityRoundTrip(func(r *http.Request) (*http.Response, error) {
+			api := &http.Client{Transport: reliabilityRoundTrip(func(r *http.Request) (*http.Response, error) {
 				sends++
 				var body map[string]any
 				if e := json.NewDecoder(r.Body).Decode(&body); e != nil {
@@ -147,7 +146,7 @@ func TestPersonalNotificationDeliveryCurrentTokenBlockedAndRecheck(t *testing.T)
 					response = `{"ok":false,"error_code":403}`
 				}
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(response)), Header: make(http.Header)}, nil
-			})}}
+			})}
 			b := &Bot{
 				api:         api,
 				botToken:    "synthetic",

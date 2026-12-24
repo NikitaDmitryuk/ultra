@@ -1,16 +1,15 @@
-# TLS между узлами bridge и exit (splithttp)
+# TLS между узлами bridge и exit (XHTTP)
 
 Сегмент **bridge** → **exit** использует VLESS/XHTTP/TLS. Для новой установки
 задайте `MAIN_EXIT_DOMAIN=tunnel.example.com`: DNS A этого имени указывает на
 `MAIN_EXIT_IP`, bridge подключается к явному IP exit, передавая это имя в TLS SNI
 и HTTP Host. Используется проверка публичного CA и имени, без `allowInsecure`
-и без pin leaf-сертификата. Публичные варианты Happ VLESS/XHTTP/TLS и
-VLESS/TCP/REALITY на bridge от этой настройки не меняются.
+и без pin leaf-сертификата. Клиентский ingress использует XHTTP/TLS.
 
-Канонический `install.config` больше не принимает `PRESET`. В управляемом
-режиме не добавляются придуманные Steam/API заголовки; XHTTP использует
-детерминированный путь `/ultra-xhttp` или явно заданный `SPLITHTTP_PATH`.
-Padding и остальные настройки XHTTP сохраняются.
+Канонический `install.config` не содержит отдельного блока Xray connection
+settings. Транспорт, режим, ALPN, TLS fingerprint и XMUX фиксирует renderer;
+оператор задаёт только инфраструктуру и необходимые endpoint identity. В
+управляемом режиме не добавляются придуманные Steam/API заголовки.
 
 ## Управляемый сертификат отдельного exit
 
@@ -37,59 +36,36 @@ Certbot hook проверяет цепочку CA, имя, срок и соот�
 перезапускает relay после продления. Приватный ключ между серверами не передаётся.
 Клиенты проверяют CA/hostname, поэтому продление не требует распространения pin.
 
-## Upgrade существующей установки
+Автоматический повтор неудачного deploy-hook в этой версии не предусмотрен:
+после ошибки `nginx -t`, reload или restart необходимо проверить фактически
+применённую пару и состояние обоих сервисов, а не полагаться на успешную выдачу
+ACME. Если relay должен работать, но неактивен после ошибки, требуется явное
+восстановление оператором.
 
-Штатный `upgrade` поддерживает сохранение прежнего managed ACME TLS только для
-schema 2 с прямым ingress, managed DNS и одним статическим exit. Runtime adoption,
-`REUSE_BRIDGE_SPEC=true` и forward-only для этого сценария запрещены. Не используйте
-bootstrap для обновления действующей установки.
+Экспериментальные `ultra-tunnel-tls-reconcile.service` и `.timer` не входят
+в поставку. Перед bootstrap или применением managed TLS fence проверяется
+отсутствие этих units (включая загруженные), неизвестного hook, процессов
+reconciliation и остатков `pending`, `.candidate-*`, `.retired-*` в
+`/var/lib/ultra-tunnel-tls`. Ручное обновление exit также проверяет эти признаки
+до подготовки и перед переключением. Обнаруженное состояние не удаляется и не принимается
+за штатное. Перед выкладкой на ранее использованный exit оператор должен
+подтвердить отсутствие экспериментальной версии; при наличии признаков не
+запускать bootstrap или обновление. В отдельном согласованном обслуживании
+проверить `systemctl list-units --all` и `systemctl list-unit-files` для обоих
+units, активность certbot, точные байты hook, состояние каталога и соответствие
+канонической пары текущей live-генерации, а также состояние nginx и relay.
+Не удалять pending, не менять hook и не снимать marker `blocked` до выяснения
+исхода транзакции. Проверка предполагает отсутствие параллельной установки
+другой версии или ручного изменения TLS; неизвестный хост не считается чистым.
 
-До активации проверяются прежний домен, Host/SNI, полный TLS-объект, CA/hostname
-политика без leaf pin, transport/path/порт, адрес и tunnel identity exit, точные
-пути `/etc/ultra-relay/fullchain.pem` и `privkey.pem`. Изменение или отсутствие
-доказательства идентичности отклоняется до runtime mutation. Неявное удаление
-`MAIN_EXIT_DOMAIN` тоже не переводит установленный ACME в другой TLS-режим.
+## Обновление существующей установки
 
-На exit root-only `control.lock` и `pair.lock` в `/var/lib/ultra-tunnel-tls`
-согласуют runtime с certbot hook. Fence принимает только известные байты hook
-и packaged units certbot без overrides, сохраняет request-bound journal перед
-изменениями и маскирует service/timer на диске. Уже начатое управляемое продление
-сначала завершается обычным образом; после drain устанавливается durable marker
-`blocked`. Неизвестные renewal процессы, hooks, units или чужой marker блокируют
-продолжение. Известный прежний hook временно заменяется атомарно под общим lock.
-
-Приватный checkpoint на exit сохраняет точные байты и metadata пары, согласованную
-генерацию live/archive, renewal config, ACME account, HTTP-01 vhost/webroot и vendor
-units. Копии пары проверяются OpenSSL по ключу, публичному CA, имени и сроку.
-Наружу передаются только digest/признаки готовности. Journal связывает checkpoint
-с точным runtime request и release manifest конкретной activation generation;
-native transport повторно проверяет binding, marker, masks и неизменность пары/hook
-под обоими locks перед подготовкой или изменением runtime.
-
-Apply сохраняет исходные TLS-поля, включая неизвестные установщику, и не выдаёт
-новый сертификат. Fleet rollback сначала восстанавливает runtime, затем совместимые
-бинарники и проверяет payload; лишь после этого снимается fence. При отсутствии
-канонического cert/key rollback допускает восстановление из того же локального
-checkpoint после проверки всей остальной renewal closure и остановки exit relay.
-Принимаются только отсутствующие либо точные прежние файлы: чужие bytes, metadata,
-symlinks или drift renewal state не перезаписываются. Crash между восстановлением
-двух файлов безопасно повторяется в той же генерации.
-
-Fence переживает сбой контроллера и reboot. Ошибка prepare сохраняет fence и fleet
-reservation для точного retry той же операции; не создавайте новый operation вместо
-продолжения старого. При прерванном rollback отдельная compensation inspection
-связана с той же failed activation generation и допускает отсутствующую пару
-только по её frozen checkpoint; обычная inspection остаётся строгой. После
-полного восстановления и reset поколения installer заново строго проверяет
-фактическую пару до следующей подготовки/активации. После принятия релиза либо
-полного rollback освобождение
-возвращает исходные bytes hook и прежнюю активность timer. Завершённое освобождение
-повторяется по receipt даже если уже произошло следующее штатное продление.
-
-Этот контракт относится к in-place upgrade/rollback на сохранившемся exit.
-Потеря узла, переустановка ОС и восстановление ACME account/сертификата на новом
-сервере не покрываются локальным checkpoint. При утрате или невозможности доказать
-host-local состояние операция останавливается; bootstrap не является обходом.
+Команды `upgrade` и её прежнего автоматического ACME upgrade/rollback больше нет.
+Для обновления компонентов используйте [ручное обновление](../docs/manual-update.md)
+с учётом его ограничений: активация и откат bridge сейчас закрыты fail-closed.
+Оно не подтверждает прежний контракт сохранения managed ACME при upgrade.
+Bootstrap не является способом обновления действующей установки или обходом
+неподтверждённого host-local состояния сертификата.
 
 Ниже описаны низкоуровневые форматы ранее созданных specs; они не выбираются
 параметром `PRESET` в канонической конфигурации.
@@ -108,8 +84,11 @@ host-local состояние операция останавливается; b
 
 ## Согласование SNI, сертификата и Host
 
-- В сгенерированной конфигурации ядра для splithttp задаются **`serverName` / uTLS fingerprint** и HTTP **`host`** (из пресета mimic).
-- Сторона front проверяет сертификат сервера в соответствии с `splithttp_tls.server_name` (если пусто — подставляется host пресета).
+- Renderer задаёт фиксированные Xray transport options; generated role spec
+  сохраняет только endpoint Host/SNI/path/certificate identity. Поле
+  `splithttp` в Xray JSON — внутренний network enum pinned core, не пользовательский
+  selector. `mimic_preset` удалён и decoder его отклоняет.
+- Сторона front проверяет сертификат сервера в соответствии с `splithttp_tls.server_name`.
 - **Рекомендация:** имя в сертификате back (SAN/CN) и `splithttp_tls.server_name` должны быть согласованы: либо **свой домен** на back с валидным публичным сертификатом, либо режим `self_signed` с пониманием ограничений.
 
 ## ACME и только IP
@@ -124,8 +103,8 @@ CN/SNI должны совпасть с тем, что ожидает front (о�
 openssl req -x509 -newkey rsa:2048 \
   -keyout /etc/ultra-relay/privkey.pem \
   -out /etc/ultra-relay/fullchain.pem \
-  -days 3650 -nodes -subj "/CN=splithttp.invalid" \
-  -addext "subjectAltName=DNS:splithttp.invalid"
+  -days 3650 -nodes -subj "/CN=tunnel.example.invalid" \
+  -addext "subjectAltName=DNS:tunnel.example.invalid"
 ```
 
 Нужен **SAN** (не только CN): иначе при проверке имени хоста Go 1.23+ выдаёт `certificate relies on legacy Common Name field, use SANs instead`.

@@ -31,9 +31,6 @@ MAIN_EXIT_DOMAIN=tunnel.example.com
 TUNNEL_PORT=24443
 # Listener VLESS на bridge. При управляемом HTTPS ingress порт 443 занят Nginx.
 VLESS_PORT=24443
-# Проверенная цель REALITY для клиентского fallback и её SNI. Укажите реальный допустимый host:443.
-REALITY_DEST=origin.example.net:443
-REALITY_SNI=origin.example.net
 # false — чистая установка без переноса runtime; true — сохранить конфигурацию существующего bridge.
 # По умолчанию парсер выбирает true, поэтому для новой установки значение указано явно.
 REUSE_BRIDGE_SPEC=false
@@ -62,8 +59,6 @@ BOT_PUBLIC_URL=https://sync.example.com
 # HTTP path публичного XHTTP/TLS ingress. Для чистой установки обязателен; в примере /connect.
 PUBLIC_XHTTP_PATH=/connect
 # Ответчик до exit через VPN; включайте публикацию только после приёмки Happ.
-EXIT_PING_ENABLE=false
-HAPP_EXIT_PING_ENABLE=false
 HAPP_PROVIDER_ID=
 # Email для ACME/Let's Encrypt сертификатов.
 ACME_EMAIL=operator@example.com

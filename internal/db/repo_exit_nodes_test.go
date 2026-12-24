@@ -20,6 +20,16 @@ import (
 
 func openTestDB(t *testing.T) *DB {
 	t.Helper()
+	database, err := Open(context.Background(), testSchemaDSN(t))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(database.Close)
+	return database
+}
+
+func testSchemaDSN(t *testing.T) string {
+	t.Helper()
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		t.Skip("DATABASE_URL not set")
@@ -55,12 +65,7 @@ func openTestDB(t *testing.T) *DB {
 	} else {
 		dsn += " search_path='" + schema + "'"
 	}
-	database, err := Open(ctx, dsn)
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
-	t.Cleanup(database.Close)
-	return database
+	return dsn
 }
 
 func TestExitNodeRepoUpdateEnabled(t *testing.T) {
@@ -217,6 +222,9 @@ func TestDeleteExitPreservesLateAccountingAndReplacementIdentity(t *testing.T) {
 	}
 	us, err := repo.Add(ctx, exits.AddParams{Name: "us", Address: "203.0.113.11", Port: 51001})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := NewQuotaRepo(database).EnsureStaticBudgets(ctx, []StaticBudgetNode{{Address: us.Address, Budget: &StaticBudget{MonthlyBytes: 1 << 20}}}); err != nil {
 		t.Fatal(err)
 	}
 	owner := uuid.NewString()

@@ -233,7 +233,7 @@ class SafeJournal:
         self._degraded = False
         return True
 
-LOCAL_OPERATIONS = {'bootstrap-recovery-tools', 'retain-artifacts', 'resume-schedules', 'rollback-adoption', 'reserve-rolledback-bootstrap', 'resume-adoption', 'lifecycle', 'prepare-controller', 'status-automation', 'resume-automation', 'configure-bot', 'configure-exit-operator', 'inspect-bootstrap', 'bootstrap', 'bootstrap-postgres', 'bootstrap-exit', 'bootstrap-bridge', 'bootstrap-automation', 'verify-bootstrap-automation', 'adopt', 'adopt-topology', 'ingress', 'reconcile', 'restore', 'restore-database', 'restore-peer', 'domain-cutover', 'backend-domain'}
+LOCAL_OPERATIONS = {'bootstrap-recovery-tools', 'retain-artifacts', 'resume-schedules', 'rollback-adoption', 'reserve-rolledback-bootstrap', 'resume-adoption', 'lifecycle', 'prepare-controller', 'preflight-legacy-controller', 'status-automation', 'resume-automation', 'configure-bot', 'configure-exit-operator', 'inspect-bootstrap', 'bootstrap', 'bootstrap-postgres', 'bootstrap-exit', 'bootstrap-bridge', 'bootstrap-automation', 'verify-bootstrap-automation', 'adopt', 'adopt-topology', 'ingress', 'reconcile', 'restore', 'restore-database', 'restore-peer', 'domain-cutover', 'backend-domain'}
 OPERATIONS = {'configure-exit'} | LOCAL_OPERATIONS
 
 # Operation identities and authorization stay distinct even when implementation
@@ -241,6 +241,7 @@ OPERATIONS = {'configure-exit'} | LOCAL_OPERATIONS
 PLAYBOOKS = {operation: operation for operation in OPERATIONS}
 PLAYBOOKS.update({'configure-exit-operator': 'configure-exit',
                  'domain-cutover': 'ingress'})
+GAMING_EXIT_PLAYBOOK = 'configure-exit-gaming.yml'
 
 
 def operation_playbook(operation):
@@ -263,7 +264,7 @@ def bootstrap_ca_name(inventory, alias):
     if (not isinstance(domain, str) or spec.get('role') != 'exit'
             or spec.get('tunnel_tls_provision') != 'acme_letsencrypt'
             or spec.get('splithttp_host') != domain or tls.get('server_name') != domain
-            or tls.get('omit_sni') or tls.get('sni_mode') == 'omit'):
+            or 'omit_sni' in tls or 'sni_mode' in tls):
         raise ValueError('invalid_bootstrap_ca_policy')
     return domain
 
@@ -413,7 +414,7 @@ EXECUTION_ROOT = Path('/var/lib/ultra-ansible')
 if os.geteuid() != 0 and not TEST_EXECUTION_NAMESPACE:
     EXECUTION_ROOT = Path(pwd.getpwuid(os.geteuid()).pw_dir) / '.local/state/ultra-ansible'
 READ_ONLY_OPERATIONS = frozenset({
-    'inspect-bootstrap', 'status-automation',
+    'inspect-bootstrap', 'preflight-legacy-controller', 'status-automation',
 })
 
 
@@ -601,12 +602,14 @@ def execute(directory, executable, bundle, diagnostics_root=None, execution_root
         raise ValueError('invalid_execution_timeout')
     if hashlib.sha256(raw).hexdigest() != job['request_sha256']:
         raise ValueError('request_changed')
+    playbook = operation_playbook(job['operation'])
     if job['operation'] in LOCAL_OPERATIONS:
         inventory = request['inventory']
         variables = request['variables']
         variables['ultra_result_file'] = str(directory / 'result.json')
     else:
-        if request['spec']['role'] != 'exit':
+        gaming = request.get('gaming')
+        if gaming is None and request['spec']['role'] != 'exit':
             raise ValueError('exit_spec_required')
         import ipaddress
         import shlex
@@ -620,15 +623,22 @@ def execute(directory, executable, bundle, diagnostics_root=None, execution_root
         for filename in ('identity', 'known_hosts'):
             if hashlib.sha256(load_private(directory / filename, raw=True)).hexdigest() != job[filename + '_sha256']:
                 raise ValueError('ssh_identity_changed')
+        ssh_pin_args = '-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o IdentitiesOnly=yes -o UserKnownHostsFile='
+        ssh_pin_args += shlex.quote(str(directory / 'known_hosts'))
+        if gaming is not None:
+            ssh_pin_args += ' -o GlobalKnownHostsFile=/dev/null'
         inventory = {'all': {'children': {'exits': {'hosts': {'exit': {
             'ansible_host': request['host'], 'ansible_port': request.get('port', 22) or 22, 'ansible_user': request['user'],
             'ansible_ssh_private_key_file': str(directory / 'identity'),
             'ansible_ssh_args': '-F /dev/null -C -o ControlMaster=no -o ControlPath=none',
-            'ansible_ssh_common_args': '-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o IdentitiesOnly=yes -o UserKnownHostsFile=' + shlex.quote(str(directory / 'known_hosts')),
+            'ansible_ssh_common_args': ssh_pin_args,
         }}}}}}
         variables = {'ultra_spec': request['spec'], 'ultra_bridge_ipv4': request['bridge_ipv4'],
                      'ultra_relay_source': str(directory / 'ultra-relay'),
                      'ultra_relay_sha256': job['binary_sha256'], 'ultra_result_file': str(directory / 'result.json')}
+        if gaming is not None:
+            playbook = GAMING_EXIT_PLAYBOOK
+            variables['ultra_exit_gaming'] = gaming
         binary = directory / 'ultra-relay'
         if binary.is_symlink() or hashlib.sha256(binary.read_bytes()).hexdigest() != job['binary_sha256']:
             raise ValueError('binary_changed')
@@ -666,7 +676,7 @@ def execute(directory, executable, bundle, diagnostics_root=None, execution_root
     try:
         exit_code = run_playbook([
             str(executable), '-i', str(directory / 'inventory.yml'),
-            str(Path(bundle) / 'playbooks' / operation_playbook(job['operation'])),
+            str(Path(bundle) / 'playbooks' / playbook),
             '--extra-vars', '@' + str(directory / 'variables.yml'),
         ], bundle, environment, timeout=timeout)
         if exit_code:
@@ -693,6 +703,8 @@ def execute(directory, executable, bundle, diagnostics_root=None, execution_root
                 raise ValueError('invalid_certificate_pin')
             if job['operation'] in ('bootstrap-postgres', 'bootstrap-exit', 'bootstrap-bridge') and result.get('verified') is not True:
                 raise ValueError('invalid_bootstrap_component_acknowledgement')
+            if job['operation'] == 'preflight-legacy-controller' and result != {'verified': True}:
+                raise ValueError('invalid_legacy_controller_preflight_acknowledgement')
             if job['operation'] == 'bootstrap-exit' and result.get('exit_host') != variables.get('ultra_bootstrap_exit_host'):
                 raise ValueError('invalid_bootstrap_exit_identity')
             state.update(state='succeeded', result=result)

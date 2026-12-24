@@ -37,7 +37,7 @@ func WithOperationLock(ctx context.Context, directory string) (context.Context, 
 		return ctx, nil, fenceErr
 	}
 	defer admission()
-	lock, err := controllerLock(filepath.Join(directory, "infrastructure.lock"))
+	lock, err := localInfrastructureLock(directory)
 	if err != nil {
 		return ctx, nil, err
 	}
@@ -141,6 +141,7 @@ func runLocal(
 		"resume-adoption":              true,
 		"lifecycle":                    true,
 		"prepare-controller":           true,
+		"preflight-legacy-controller":  true,
 		"inspect-bootstrap":            true,
 		"status-automation":            true,
 		"resume-automation":            true,
@@ -196,8 +197,11 @@ func runLocal(
 		if !lease.active.Load() || lease.directory != lockDirectory {
 			return localDispatchFailure("operation_lease_mismatch", errors.New("operation lease directory mismatch"))
 		}
+		if err := localLifecycleAdmission(lockDirectory); err != nil {
+			return localDispatchFailure("lifecycle_admission_refused", err)
+		}
 	} else {
-		lock, err := controllerLock(filepath.Join(lockDirectory, "infrastructure.lock"))
+		lock, err := localInfrastructureLock(lockDirectory)
 		if err != nil {
 			return localDispatchFailure("infrastructure_lock_busy", err)
 		}
@@ -221,6 +225,10 @@ func runLocal(
 		if err != nil {
 			return localDispatchFailure("bootstrap_exporter_unpinned", err)
 		}
+	}
+	export, err = releaseAssetExporter(variables, export)
+	if err != nil {
+		return localDispatchFailure("release_bundle_unavailable", err)
 	}
 	if receipt, cached, cacheErr := collectedRetentionResult(operation, directory, raw, id); cached {
 		return receipt, cacheErr

@@ -123,9 +123,9 @@ def clients():
     processes=[]
     for index,uid in enumerate(users):
         profile=api('/v1/users/'+uid+'/client');file=root/('client-'+str(index)+'.json');file.write_text(json.dumps(profile));file.chmod(0o600)
-        # Test the published TLS profile when installed, else the published REALITY profile.
         names=[entry['id'] for entry in profile.get('profiles',[])]
-        selected='primary_xhttp_tls' if 'primary_xhttp_tls' in names else 'fast_tcp_reality'
+        if 'primary_xhttp_tls' not in names:raise ValueError('published_xhttp_tls_profile_required')
+        selected='primary_xhttp_tls'
         port=19808+index*2
         log=(root/('client-'+str(index)+'.log')).open('ab')
         processes.append(subprocess.Popen(['/usr/local/bin/ultra-acceptance-client','-config',str(file),'-profile',selected,'-socks','127.0.0.1:'+str(port),'-http','127.0.0.1:'+str(port+1)],stdout=log,stderr=log));log.close()

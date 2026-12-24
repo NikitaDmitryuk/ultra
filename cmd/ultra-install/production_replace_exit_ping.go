@@ -32,18 +32,17 @@ type replacementPingRoute struct {
 }
 
 type replacementPingRollout struct {
-	Binding                  string                 `json:"binding"`
-	BinarySHA256             string                 `json:"binary_sha256"`
-	Nodes                    []replacementPingRoute `json:"nodes"`
-	BotEnabled               bool                   `json:"bot_enabled"`
-	Installer                string                 `json:"installer"`
-	InstallerSHA256          string                 `json:"installer_sha256"`
-	ControllerLayoutVerified bool                   `json:"controller_layout_verified"`
-	ControllerArchitecture   string                 `json:"controller_architecture"`
+	Binding            string                 `json:"binding"`
+	BinarySHA256       string                 `json:"binary_sha256"`
+	Nodes              []replacementPingRoute `json:"nodes"`
+	BotEnabled         bool                   `json:"bot_enabled"`
+	Installer          string                 `json:"installer"`
+	InstallerSHA256    string                 `json:"installer_sha256"`
+	BridgeArchitecture string                 `json:"bridge_architecture"`
 }
 
-func validateReplacementPingControllerAttestation(rollout replacementPingRollout) error {
-	if !rollout.ControllerLayoutVerified || rollout.ControllerArchitecture != "linux-amd64" {
+func validateReplacementPingBridgeArchitecture(rollout replacementPingRollout) error {
+	if rollout.BridgeArchitecture != "linux-amd64" {
 		return errors.New("replacement_exit_ping_bridge_architecture_unverified")
 	}
 	return nil
@@ -68,42 +67,13 @@ func replacementPingRequested(p *installplan.InstallPlan) bool {
 	return p.Features.HappExitPing != nil && *p.Features.HappExitPing
 }
 
-func resolveReplacementPingPolicy(p *installplan.InstallPlan, installedExit, installedPublication bool) error {
-	if p.Features.HappExitPing == nil {
-		if installedPublication {
-			return errors.New("replacement_exit_ping_explicit_publication_policy_required")
+func checkReplacementPingRecovery(state string) error {
+	for _, name := range []string{"exit-ping-publication-pending.json", "exit-ping-publication-confirmed.json"} {
+		if _, err := os.Lstat(filepath.Join(state, name)); err == nil || !os.IsNotExist(err) {
+			return errors.New("replacement_exit_ping_recovery_required")
 		}
-		return nil
-	}
-	if !*p.Features.HappExitPing {
-		return nil
-	}
-	if p.Features.ExitPing == nil {
-		value := installedExit
-		p.Features.ExitPing = &value
-	}
-	if p.Features.HappProviderID == nil || *p.Features.HappProviderID == "" {
-		return errors.New("replacement_exit_ping_explicit_provider_required")
 	}
 	return nil
-}
-
-func observeReplacementPingPolicy(ctx context.Context, p *installplan.InstallPlan) error {
-	if p.Features.HappExitPing != nil && (!*p.Features.HappExitPing || (p.Features.ExitPing != nil && p.Features.HappProviderID != nil)) {
-		return nil
-	}
-	raw, err := retainedRemote(ctx, p, p.Bridge.SSHHost, p.BridgeSSHIdentity(), false, replacementPingPolicyProgram, nil)
-	if err != nil {
-		return errors.New("replacement_exit_ping_existing_policy_unavailable")
-	}
-	var policy struct {
-		ExitPing     bool `json:"exit_ping"`
-		HappExitPing bool `json:"happ_exit_ping"`
-	}
-	if json.Unmarshal(raw, &policy) != nil {
-		return errors.New("replacement_exit_ping_existing_policy_invalid")
-	}
-	return resolveReplacementPingPolicy(p, policy.ExitPing, policy.HappExitPing)
 }
 
 func planReplacementPing(
@@ -112,7 +82,7 @@ func planReplacementPing(
 	binding, binarySHA string,
 ) (*replacementPingRollout, error) {
 	if !replacementPingRequested(p) {
-		return nil, nil
+		return nil, errors.New("replacement_exit_ping_required")
 	}
 	if p.Features.ExitPing == nil || !*p.Features.ExitPing || len(before.PingRoutes) == 0 {
 		return nil, errors.New("replacement_exit_ping_coverage_required")
@@ -165,7 +135,7 @@ func classifyLiveExitRoutes(p *installplan.InstallPlan, routes []replacementPing
 
 func captureReplacementPing(ctx context.Context, p *installplan.InstallPlan, rollout *replacementPingRollout, state string) error {
 	if rollout == nil {
-		return nil
+		return errors.New("replacement_exit_ping_required")
 	}
 	if err := prepareReplacementPingInstaller(p, rollout); err != nil {
 		return err
@@ -183,7 +153,7 @@ func captureReplacementPing(ctx context.Context, p *installplan.InstallPlan, rol
 	if json.Unmarshal(raw, &captured) != nil {
 		return errors.New("replacement_exit_ping_capture_invalid")
 	}
-	if err := validateReplacementPingControllerAttestation(captured); err != nil {
+	if err := validateReplacementPingBridgeArchitecture(captured); err != nil {
 		return err
 	}
 	if captured.Binding != rollout.Binding || captured.BinarySHA256 != rollout.BinarySHA256 ||
@@ -209,9 +179,24 @@ func finishReplacementPing(
 	rollout *replacementPingRollout,
 	state string,
 	verify func(context.Context) error,
+	finalize func() error,
 ) (result error) {
 	if rollout == nil {
-		return nil
+		return errors.New("replacement_exit_ping_required")
+	}
+	rawAttestation, err := retainedRemote(ctx, p, p.Bridge.SSHHost, p.BridgeSSHIdentity(), false,
+		replacementPingCandidateAttestationProgram, []string{string(mustReplacementJSON(rollout))})
+	if err != nil {
+		return fmt.Errorf("replacement_exit_ping_candidate_attestation_failed: %w", err)
+	}
+	var attestation struct {
+		Binding      string `json:"binding"`
+		Architecture string `json:"architecture"`
+		Verified     bool   `json:"verified"`
+	}
+	if retainedReconcileUniqueJSON(rawAttestation) != nil || json.Unmarshal(rawAttestation, &attestation) != nil ||
+		!attestation.Verified || attestation.Binding != rollout.Binding || attestation.Architecture != "linux-amd64" {
+		return errors.New("replacement_exit_ping_candidate_attestation_invalid")
 	}
 	program := "import base64\nworker=base64.b64decode(" + fmt.Sprintf(
 		"%q",
@@ -223,30 +208,63 @@ func finishReplacementPing(
 		"%q",
 		base64.StdEncoding.EncodeToString([]byte(replacementPingPublicationProgram)),
 	) + ").decode()\nstatus_program=base64.b64decode(" + fmt.Sprintf("%q", base64.StdEncoding.EncodeToString([]byte(replacementPingUnitStatusProgram))) + ").decode()\n" + replacementPingBridgeProgram
+	return finishReplacementPingTransaction(ctx, rollout, state, verify,
+		func(ctx context.Context, mode string, index int) ([]byte, error) {
+			return runReplacementPingOperation(ctx, p, rollout, program, mode, index)
+		},
+		func(ctx context.Context) error {
+			_, err := retainedMutation(ctx, p, p.Bridge.SSHHost, p.BridgeSSHIdentity(), false,
+				replacementPingReleaseProgram, []string{rollout.Binding})
+			return err
+		}, finalize)
+}
+
+func finishReplacementPingTransaction(
+	ctx context.Context,
+	rollout *replacementPingRollout,
+	state string,
+	verify func(context.Context) error,
+	operation func(context.Context, string, int) ([]byte, error),
+	release func(context.Context) error,
+	finalize func() error,
+) (result error) {
 	var attempted []int
+	var receiptWritten, committed bool
+	// Stage may acquire the lease or start a worker even if its reply is lost.
+	// Fence takeover before submitting any remote mutation.
+	if err := replaceUpgradeMetadata(filepath.Join(state, "exit-ping-publication-pending.json"), mustReplacementJSON(map[string]string{"binding": rollout.Binding})); err != nil {
+		return err
+	}
 	defer func() {
-		if result == nil {
+		if result == nil || committed {
 			return
 		}
-		cleanup, cancel := context.WithTimeout(
-			context.WithoutCancel(ctx),
-			time.Duration(
-				len(attempted),
-			)*(replacementPingExitWait+replacementPingExitStopWait)+replacementPingPublicationWait+replacementPingPublicationStopWait+30*time.Second,
-		)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), replacementPingCleanupBudget(len(attempted)))
 		defer cancel()
-		if _, err := runReplacementPingOperation(cleanup, p, rollout, program, "disable", 0); err != nil {
-			result = errors.Join(result, errors.New("replacement_exit_ping_disable_unverified"))
+		cleanupErr := releaseReplacementPingAfterRollback(
+			attempted,
+			func(mode string, index int) error {
+				_, err := operation(cleanup, mode, index)
+				return err
+			},
+			func() error {
+				return release(cleanup)
+			},
+		)
+		if cleanupErr != nil {
+			result = errors.Join(result, cleanupErr)
 			return
 		}
-		for i := len(attempted) - 1; i >= 0; i-- {
-			if _, err := runReplacementPingOperation(cleanup, p, rollout, program, "rollback", attempted[i]); err != nil {
-				result = errors.Join(result, errors.New("replacement_exit_ping_rollback_unverified"))
-				return
+		if receiptWritten {
+			if err := removeProductionReplacementJournal(filepath.Join(state, "exit-ping-publication-confirmed.json")); err != nil {
+				result = errors.Join(result, err)
 			}
 		}
+		if err := removeProductionReplacementJournal(filepath.Join(state, "exit-ping-publication-pending.json")); err != nil {
+			result = errors.Join(result, err)
+		}
 	}()
-	if _, err := runReplacementPingOperation(ctx, p, rollout, program, "stage", 0); err != nil {
+	if _, err := operation(ctx, "stage", 0); err != nil {
 		return fmt.Errorf("replacement_exit_ping_staging_failed: %w", err)
 	}
 	if err := verify(ctx); err != nil {
@@ -257,20 +275,19 @@ func finishReplacementPing(
 			continue
 		}
 		attempted = append(attempted, i)
-		if _, err := runReplacementPingOperation(ctx, p, rollout, program, "update", i); err != nil {
+		if _, err := operation(ctx, "update", i); err != nil {
 			return fmt.Errorf("replacement_exit_ping_update_failed: %w", err)
 		}
 	}
 	for i := range rollout.Nodes {
-		if _, err := retainedMutation(ctx, p, p.Bridge.SSHHost, p.BridgeSSHIdentity(), false, program,
-			[]string{string(mustReplacementJSON(rollout)), "probe", fmt.Sprint(i)}); err != nil {
+		if _, err := operation(ctx, "probe", i); err != nil {
 			return fmt.Errorf("replacement_exit_ping_probe_failed: %w", err)
 		}
 	}
 	if err := verify(ctx); err != nil {
 		return err
 	}
-	raw, err := runReplacementPingOperation(ctx, p, rollout, program, "publish", 0)
+	raw, err := operation(ctx, "publish", 0)
 	if err != nil {
 		return fmt.Errorf("replacement_exit_ping_publication_failed: %w", err)
 	}
@@ -283,5 +300,57 @@ func finishReplacementPing(
 		receipt.Count != len(rollout.Nodes) {
 		return errors.New("replacement_exit_ping_rollout_receipt_invalid")
 	}
-	return replaceUpgradeMetadata(filepath.Join(state, "exit-ping-completed.json"), raw)
+	if err := finalize(); err != nil {
+		return err
+	}
+	receiptWritten = true // A failed metadata write may still have renamed the file.
+	if err := replaceUpgradeMetadata(filepath.Join(state, "exit-ping-publication-confirmed.json"), raw); err != nil {
+		return err
+	}
+	// Once release is requested, it may already have opened admission even
+	// if the reply is lost. Rolling back at that point would be unfenced.
+	committed = true
+	commit, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := release(commit); err != nil {
+		return fmt.Errorf("replacement_exit_ping_lease_release_unverified: %w", err)
+	}
+	if err := replaceUpgradeMetadata(filepath.Join(state, "exit-ping-completed.json"), raw); err != nil {
+		return err
+	}
+	return removeProductionReplacementJournal(filepath.Join(state, "exit-ping-publication-pending.json"))
+}
+
+func replacementPingCleanupBudget(attempted int) time.Duration {
+	return time.Duration(attempted)*(replacementPingExitWait+replacementPingExitStopWait) +
+		replacementPingPublicationWait + 2*replacementPingPublicationStopWait + 30*time.Second
+}
+
+// releaseReplacementPingAfterRollback reopens topology admission only after
+// every publication and retained-exit rollback is verified. An uncertain
+// cleanup deliberately keeps the durable lifecycle lease in place.
+func releaseReplacementPingAfterRollback(
+	attempted []int,
+	cleanup func(mode string, index int) error,
+	release func() error,
+) error {
+	if err := cleanup("stop-stage", 0); err != nil {
+		return errors.New("replacement_exit_ping_stage_stop_unverified")
+	}
+	if err := cleanup("disable", 0); err != nil {
+		return errors.New("replacement_exit_ping_disable_unverified")
+	}
+	var rollbackErr error
+	for i := len(attempted) - 1; i >= 0; i-- {
+		if err := cleanup("rollback", attempted[i]); err != nil {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("replacement_exit_ping_rollback_unverified: index=%d", attempted[i]))
+		}
+	}
+	if rollbackErr != nil {
+		return rollbackErr
+	}
+	if err := release(); err != nil {
+		return errors.New("replacement_exit_ping_lease_release_unverified")
+	}
+	return nil
 }

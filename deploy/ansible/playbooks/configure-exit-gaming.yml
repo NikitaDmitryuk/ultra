@@ -1,0 +1,23 @@
+---
+- name: Toggle Gaming on a pinned exit
+  hosts: exits
+  gather_facts: false
+  any_errors_fatal: true
+  serial: 1
+  tasks:
+    - name: Apply Gaming to the installed exit
+      ultra_configure_exit_gaming:
+        enabled: "{{ ultra_exit_gaming.enabled }}"
+        port: "{{ ultra_exit_gaming.port }}"
+        bridge_ipv4: "{{ ultra_bridge_ipv4 }}"
+        tunnel_uuid_sha256: "{{ ultra_exit_gaming.tunnel_uuid_sha256 }}"
+        cert_pin: "{{ ultra_exit_gaming.cert_pin }}"
+      register: exit_gaming
+      no_log: true
+    - name: Record the verified exit certificate identity
+      ansible.builtin.copy:
+        content: "{{ {'cert_pin': exit_gaming.cert_pin} | to_json(preprocess_unsafe=False) }}"
+        dest: "{{ ultra_result_file }}"
+        mode: "0600"
+      delegate_to: localhost
+      no_log: true

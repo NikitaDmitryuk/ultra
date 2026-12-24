@@ -1,13 +1,32 @@
 package installplan
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
 
+func TestManagedTunnelRejectsExplicitGRPCTransport(t *testing.T) {
+	var p InstallPlan
+	if err := json.Unmarshal([]byte(`{"features":{"transport":"grpc"}}`), &p); err == nil ||
+		!strings.Contains(err.Error(), "no longer configurable") {
+		t.Fatalf("retired transport selector must fail at decoding: %v", err)
+	}
+}
+
+func TestRetiredXrayTuningFieldsRejectedAtPlanBoundary(t *testing.T) {
+	for _, field := range []string{"anti_censor_profile", "disable_fragment", "splithttp_padding", "splithttp_max_chunk_kb"} {
+		input := `{"features":{"` + field + `":true}}`
+		var plan InstallPlan
+		if err := json.Unmarshal([]byte(input), &plan); err == nil {
+			t.Errorf("retired feature field %q accepted", field)
+		}
+	}
+}
+
 func TestAutomationVersionBoundary(t *testing.T) {
 	legacy := LegacyValuesToPlan(
-		map[string]string{"BRIDGE_IP": "192.0.2.1", "MAIN_EXIT_IP": "192.0.2.2", "REALITY_DEST": "example.com:443"},
+		map[string]string{"BRIDGE_IP": "192.0.2.1", "MAIN_EXIT_IP": "192.0.2.2"},
 	)
 	if legacy.SchemaVersion != CurrentSchemaVersion || !legacy.FullAutomation() {
 		t.Fatal("canonical role mapping must use schema 2")
@@ -49,7 +68,7 @@ func TestAutomationVersionBoundary(t *testing.T) {
 }
 
 func TestCleanAutomationRequiresExplicitStaticBudgets(t *testing.T) {
-	p := LegacyValuesToPlan(map[string]string{"BRIDGE_IP": "192.0.2.1", "MAIN_EXIT_IP": "192.0.2.2", "REALITY_DEST": "example.com:443"})
+	p := LegacyValuesToPlan(map[string]string{"BRIDGE_IP": "192.0.2.1", "MAIN_EXIT_IP": "192.0.2.2"})
 	p.Bridge.ReuseSpec = false
 	p.SchemaVersion = 2
 	p.Bot.Enabled = true

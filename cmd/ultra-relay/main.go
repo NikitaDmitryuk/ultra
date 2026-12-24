@@ -4,9 +4,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -20,13 +22,17 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/exitping"
 	"github.com/NikitaDmitryuk/ultra/internal/exits"
 	"github.com/NikitaDmitryuk/ultra/internal/loglevel"
-	"github.com/NikitaDmitryuk/ultra/internal/mimic"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 
 	_ "github.com/xtls/xray-core/main/distro/all"
+	_ "github.com/xtls/xray-core/proxy/hysteria"
+	_ "github.com/xtls/xray-core/transport/internet/hysteria"
 )
 
+const bridgeCheckpointReceipt = "ultra-relay: final bridge checkpoint complete (manual-update-v1)"
+
 func main() {
+	proxy.RunValidationHelper()
 	capabilities := flag.Bool("capabilities", false, "print supported durable-state capabilities and exit")
 	// A managed unit requires this named capability. Older binaries reject the
 	// unknown flag rather than silently recalculating independent exit quotas.
@@ -60,7 +66,7 @@ func main() {
 	)
 	flag.Parse()
 	if *capabilities {
-		fmt.Println(`["service-access-v1","provider-pool-quota-v1","lifecycle-gate-v1"]`)
+		fmt.Println(`["service-access-v1","provider-pool-quota-v1","lifecycle-gate-v1","manual-update-checkpoint-v1"]`)
 		return
 	}
 	if *staticBudgetsOnly && (*monitorOnly || *cacheOnly || *drainOnly || *checkOnly || *transportPath != "") {
@@ -140,17 +146,15 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		if err := drainJournal(ctx, spec, *runtimeState); err != nil {
-			log.Error("journal drain failed; keep relay stopped and retain the journal")
+			log.Error(
+				"journal drain failed; keep relay stopped and retain the journal",
+				"deadline_exceeded",
+				errors.Is(err, context.DeadlineExceeded),
+			)
 			os.Exit(1)
 		}
 		log.Info("journal drained and committed; retain the state file for compatible upgrades")
 		return
-	}
-
-	strat, err := mimic.New(spec.MimicPreset)
-	if err != nil {
-		log.Error("mimic preset", "err", err)
-		os.Exit(1)
 	}
 
 	if *checkOnly {
@@ -162,9 +166,9 @@ func main() {
 		}
 		var data []byte
 		if spec.Role == config.RoleBridge {
-			data, err = config.BuildBridgeXRayJSON(spec, nil, nil, "", strat, xrayLogLevel)
+			data, err = config.BuildBridgeXRayJSON(spec, nil, nil, "", xrayLogLevel)
 		} else {
-			data, err = config.BuildExitXRayJSON(spec, strat, xrayLogLevel)
+			data, err = config.BuildExitXRayJSON(spec, xrayLogLevel)
 		}
 		if err == nil {
 			_, err = core.LoadConfig("json", bytes.NewReader(data))
@@ -180,15 +184,42 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	var exitLandingServer *http.Server
+	var exitLandingDone chan error
+	var exitAdmissionServer *http.Server
+	var exitAdmissionDone chan error
 
 	switch spec.Role {
 	case config.RoleBridge:
-		if err := runBridge(ctx, spec, *specPath, *runtimeState, *adminToken, runner, strat, xrayLogLevel, log, bridgeOptions{CacheOnly: *cacheOnly}); err != nil {
+		checkpointed := false
+		if err := runBridge(ctx, spec, *specPath, *runtimeState, *adminToken, runner, xrayLogLevel, log, bridgeOptions{CacheOnly: *cacheOnly, checkpointed: &checkpointed}); err != nil {
 			log.Error("bridge stopped", "err", err)
 			os.Exit(1)
 		}
+		if checkpointed && ctx.Err() != nil && os.Getenv("INVOCATION_ID") != "" {
+			// Always emit to systemd's stderr stream, even with logging disabled.
+			if _, err := fmt.Fprintln(os.Stderr, bridgeCheckpointReceipt); err != nil {
+				os.Exit(1)
+			}
+		}
+		return
 
 	case config.RoleExit:
+		landingServer, landingListener, landingErr := makeLandingServer(spec.VLESSPort + 2)
+		if landingErr != nil {
+			log.Error("landing listener unavailable")
+			os.Exit(1)
+		}
+		exitLandingServer = landingServer
+		exitLandingDone = make(chan error, 1)
+		go func() {
+			err := landingServer.Serve(landingListener)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("landing listener failed", "code", "landing_listener_failed")
+				stop()
+			}
+			exitLandingDone <- err
+		}()
 		pingPort := 0
 		if spec.ExitPing {
 			responder, pingErr := exitping.Start()
@@ -199,7 +230,7 @@ func main() {
 				pingPort = responder.Port()
 			}
 		}
-		b, err := config.BuildExitXRayJSONWithPingPort(spec, strat, xrayLogLevel, pingPort)
+		b, err := config.BuildExitXRayJSONWithPingPort(spec, xrayLogLevel, pingPort)
 		if err != nil {
 			log.Error("build exit config", "err", err)
 			os.Exit(1)
@@ -207,6 +238,25 @@ func main() {
 		if err := runner.StartJSON(b); err != nil {
 			log.Error("start xray", "err", err)
 			os.Exit(1)
+		}
+		_, admissionServer, admissionListener, admissionErr := makeXHTTPAdmission(spec)
+		if admissionErr != nil {
+			log.Error("XHTTP admission listener unavailable")
+			_ = runner.Close()
+			_ = landingServer.Close()
+			os.Exit(1)
+		}
+		if admissionServer != nil {
+			exitAdmissionServer = admissionServer
+			exitAdmissionDone = make(chan error, 1)
+			go func() {
+				err := admissionServer.Serve(admissionListener)
+				if err != nil && !errors.Is(err, http.ErrServerClosed) {
+					log.Error("XHTTP admission listener failed", "code", "xhttp_admission_listener_failed")
+					stop()
+				}
+				exitAdmissionDone <- err
+			}()
 		}
 		log.Info("exit node xray started")
 
@@ -216,8 +266,30 @@ func main() {
 	}
 
 	<-ctx.Done()
+	if exitAdmissionServer != nil {
+		_ = exitAdmissionServer.Close()
+		if err := <-exitAdmissionDone; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("XHTTP admission listener shutdown failed", "code", "xhttp_admission_listener_shutdown_failed")
+		}
+	}
+	if exitLandingServer != nil {
+		_ = exitLandingServer.Close()
+		if err := <-exitLandingDone; err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("landing listener shutdown failed", "code", "landing_listener_shutdown_failed")
+		}
+	}
 	log.Info("shutting down")
-	_ = runner.Close()
+	if err := closeExitRunner(runner); err != nil {
+		log.Error("exit stopped", "err", err)
+		os.Exit(1)
+	}
+}
+
+func closeExitRunner(runner interface{ Close() error }) error {
+	if err := runner.Close(); err != nil {
+		return fmt.Errorf("close exit runner: %w", err)
+	}
+	return nil
 }
 
 func applyEffectiveUserExits(users []auth.User, enabled []exits.Node, activeID string, health map[string]exits.Health) []auth.User {

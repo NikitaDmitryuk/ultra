@@ -34,7 +34,7 @@ func TestAcceptanceUserAgentCaptureIsBoundedAndContainsOnlyAgent(t *testing.T) {
 	}
 }
 
-const acceptanceBody = `[{"remarks":"Auto","outbounds":[{"protocol":"blackhole","tag":"block"},{"protocol":"vless","settings":{"vnext":[{"address":"bridge.test","port":443,"users":[{"id":"fixture"}]}]},"streamSettings":{"network":"xhttp","security":"tls"}},{"protocol":"vless","settings":{"vnext":[{"address":"bridge.test","port":24443,"users":[{"id":"fixture"}]}]},"streamSettings":{"network":"tcp","security":"reality"}}]}]`
+const acceptanceBody = `[{"remarks":"Auto","outbounds":[{"protocol":"blackhole","tag":"block"},{"protocol":"vless","settings":{"address":"bridge.test","port":443,"id":"fixture"},"streamSettings":{"network":"xhttp","security":"tls"}},{"protocol":"vless","settings":{"address":"reserve.test","port":24443,"id":"fixture"},"streamSettings":{"network":"xhttp","security":"tls"}}]}]`
 
 func TestAcceptanceUsesAuthorisedPreviewAndNeverOfflineCache(t *testing.T) {
 	token := base64.RawURLEncoding.EncodeToString(make([]byte, 32))

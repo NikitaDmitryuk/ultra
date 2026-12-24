@@ -14,6 +14,10 @@ import (
 // not become an accepted baseline merely because an SSH inspection read them.
 const legacyRelayUnitSHA = "c5d05f7fd4be75d65061f4a04df4b1936059601c4aa3349659b81d075dc60cee"
 
+// This exact unit was shipped immediately before the resource-limited unit.
+// It remains an accepted managed baseline for upgrade and typed reinstall.
+const previousManagedRelayUnitSHA = "22814726911fc15d6bf437a92adcd92fe6268acf2a6a00a3623562416a86d815"
+
 func prepareAdoptionBaseline(p *installplan.InstallPlan, inventory map[string]any, inspection map[string]bootstrapInspection) error {
 	if !p.AdoptRuntime {
 		return nil
@@ -53,6 +57,7 @@ func prepareAdoptionBaseline(p *installplan.InstallPlan, inventory map[string]an
 	vars["ultra_adoption_topology_sha256"] = inspection["bridge"].TopologySHA
 	vars["ultra_adoption_database"] = p.Database.Name
 	vars["ultra_previous_relay_unit_sha256"] = legacyRelayUnitSHA
+	vars["ultra_compatible_relay_unit_sha256s"] = []string{previousManagedRelayUnitSHA}
 	return nil
 }
 

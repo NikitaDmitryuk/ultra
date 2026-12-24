@@ -76,6 +76,9 @@ func runAutomationCommand(action string, args []string) {
 		return
 	}
 	p := readDeploymentForOperationOrExit(*plan, *configPath, action == "status")
+	if action == "bootstrap" {
+		exitOnErr("exit ping policy", installplan.RequireExitPing(p))
+	}
 	if *preservePrimary {
 		if err := authorizePreservedPrimaryBootstrap(p); err != nil {
 			exitOnErr("preserved primary authorization", err)
@@ -133,7 +136,7 @@ func runAutomationCommand(action string, args []string) {
 			return
 		}
 	}
-	applyPlanN(p, "human")
+	applyPlanN(p, "human", *stageExitPing)
 }
 
 func verifyProductionCandidateRelease(releaseDir, sourceCommit, version, manifestSHA, executable string) (*automationRelease, error) {
@@ -157,7 +160,7 @@ func verifyProductionCandidateRelease(releaseDir, sourceCommit, version, manifes
 		return nil, errors.New("candidate manifest digest mismatch")
 	}
 	manifest, err := verifyAutomationRelease(releaseDir, version)
-	if err != nil || manifest.SourceCommit != sourceCommit || len(manifest.Assets) != 14 {
+	if err != nil || manifest.SourceCommit != sourceCommit || len(manifest.Assets) != 15 {
 		return nil, errors.New("candidate manifest identity or assets invalid")
 	}
 	allowed := map[string]bool{"release-manifest.json": true, "candidate.json": true}
@@ -265,6 +268,7 @@ func verifyAutomationRelease(releaseDir, expectedVersion string) (*automationRel
 			"ultra-ansible-runtime-linux-amd64.tar.gz",
 			"ultra-ansible-runtime-linux-arm64.tar.gz",
 			"mobile-bootstrap.sh",
+			"ssh-direct-socket.py",
 			"checksums.txt",
 		)
 	}

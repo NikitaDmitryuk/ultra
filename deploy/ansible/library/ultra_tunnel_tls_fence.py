@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import selectors
 import shlex
 import stat
 import subprocess
@@ -26,6 +27,12 @@ import time
 STATE = '/var/lib/ultra-tunnel-tls'
 HOOK = '/etc/letsencrypt/renewal-hooks/deploy/ultra-tunnel'
 UNITS = ('certbot.service', 'certbot.timer')
+RECOVERY_UNITS = ('ultra-tunnel-tls-reconcile.service', 'ultra-tunnel-tls-reconcile.timer')
+UNIT_FILE_STATES = frozenset(('enabled', 'enabled-runtime', 'linked', 'linked-runtime', 'alias',
+                              'masked', 'masked-runtime', 'static', 'disabled', 'indirect',
+                              'generated', 'transient', 'bad'))
+UNIT_FILE_PRESETS = frozenset(('enabled', 'disabled', 'ignored', '-'))
+UNIT_FILE_LIST_COMMAND = ['/usr/bin/systemctl', 'list-unit-files', '--no-legend', '--no-pager', '--plain']
 HOOK_FENCE = b'''# The root-only lock is provisioned with the hook. Hold it through both moves
 # and service restart; an installer snapshot must observe one complete pair.
 exec 9<>/var/lib/ultra-tunnel-tls/pair.lock
@@ -61,6 +68,9 @@ install -o ultra-relay -g ultra-relay -m 0600 "$lineage/fullchain.pem" "$stage/f
 install -o ultra-relay -g ultra-relay -m 0600 "$lineage/privkey.pem" "$stage/privkey.pem"
 mv -f "$stage/fullchain.pem" /etc/ultra-relay/fullchain.pem
 mv -f "$stage/privkey.pem" /etc/ultra-relay/privkey.pem
+# The same pair terminates the public Exit TLS connection in Nginx.
+nginx -t
+systemctl reload nginx.service
 # Xray loads the pair once. No leaf pin is distributed: clients verify CA + name.
 if [ "${ULTRA_TUNNEL_BOOTSTRAP:-}" != 1 ] && systemctl is-active --quiet ultra-relay.service; then
     systemctl restart ultra-relay.service
@@ -98,16 +108,40 @@ class Fence:
         self.runner = runner or self.command
         self.sleeper = sleeper
         self.process_check = process_check or self.owned_processes
+        self.bootstrap_process_check = process_check or (lambda: self.owned_processes(allow_managed=False))
 
     def path(self, name):
         return self.root / name.lstrip('/')
 
     @staticmethod
     def command(argv):
-        result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
-        if result.returncode or len(result.stdout) > 65536:
-            raise ValueError('tunnel_fence_command_failed')
-        return result.stdout.decode()
+        limit = 8 * 1024 * 1024 if argv == UNIT_FILE_LIST_COMMAND else 65536
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 30
+        data = bytearray()
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise ValueError('tunnel_fence_command_failed')
+                    chunk = os.read(process.stdout.fileno(), min(65536, limit + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                    if len(data) > limit:
+                        raise ValueError('tunnel_fence_command_failed')
+            if process.wait(timeout=max(0, deadline - time.monotonic())):
+                raise ValueError('tunnel_fence_command_failed')
+            return data.decode()
+        except (subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+            raise ValueError('tunnel_fence_command_failed') from exc
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            process.stdout.close()
 
     def parents(self, path, relay=False):
         for parent in (path.parent, *path.parent.parents):
@@ -168,10 +202,10 @@ class Fence:
             os.close(fd)
 
     @contextlib.contextmanager
-    def lock(self, name):
+    def lock(self, name, create=True):
         path = self.path(STATE + '/' + name)
         self.parents(path)
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fd = os.open(path, os.O_RDWR | (os.O_CREAT if create else 0) | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_nlink != 1:
@@ -230,7 +264,7 @@ class Fence:
         value['source'] = fragment
         return value
 
-    def owned_processes(self):
+    def owned_processes(self, allow_managed=True):
         # A second/manual certbot invocation is outside the managed timer's
         # ownership. Do not print argv, which could contain ACME credentials.
         for process in self.path('/proc').iterdir():
@@ -239,10 +273,68 @@ class Fence:
             try:
                 argv = (process / 'cmdline').read_bytes().split(b'\0')
                 relevant = any(token.rsplit(b'/', 1)[-1] == b'certbot' or token == HOOK.encode() for token in argv)
-                if relevant and (process / 'cgroup').read_bytes() != b'0::/system.slice/certbot.service\n':
+                group = (process / 'cgroup').read_bytes()
+                if b'/ultra-tunnel-tls-reconcile.service' in group:
+                    raise ValueError('tunnel_fence_recovery_process_present')
+                if relevant and (not allow_managed or group != b'0::/system.slice/certbot.service\n'):
                     raise ValueError('tunnel_fence_unmanaged_renewal')
             except (FileNotFoundError, ProcessLookupError):
                 continue
+
+    def reject_recovery(self):
+        # This release does not own the experimental reconciliation state.
+        # Never stop, remove or adopt it, even if systemd reports it inactive.
+        state = self.path(STATE)
+        if os.path.lexists(state):
+            self.ensure_state(create=False)
+            if any(p.name == 'pending' or p.name.startswith(('.candidate-', '.retired-'))
+                   for p in state.iterdir()):
+                raise ValueError('tunnel_fence_recovery_state_present')
+        for name in RECOVERY_UNITS:
+            # Check on-disk definitions as well as the running manager (a
+            # deleted unit can still be loaded, and an installed one unloaded).
+            for directory in ('/etc/systemd/system', '/run/systemd/system', '/usr/lib/systemd/system', '/lib/systemd/system'):
+                if any(os.path.lexists(self.path(directory + '/' + name + suffix)) for suffix in ('', '.d')):
+                    raise ValueError('tunnel_fence_recovery_unit_present')
+        argv = ['/usr/bin/systemctl', 'list-units', '--no-legend', '--no-pager', '--plain', '--all']
+        if self.runner(argv + ['--', *RECOVERY_UNITS]).strip():
+            raise ValueError('tunnel_fence_recovery_unit_present')
+        output = self.runner(UNIT_FILE_LIST_COMMAND)
+        rows = output.splitlines()
+        if not rows:
+            raise ValueError('tunnel_fence_unit_unverified')
+        for row in rows:
+            fields = row.split()
+            if (len(fields) not in (2, 3)
+                    or not re.fullmatch(r'[^\s/]+\.[A-Za-z]+', fields[0])
+                    or fields[1] not in UNIT_FILE_STATES
+                    or (len(fields) == 3 and fields[2] not in UNIT_FILE_PRESETS)):
+                raise ValueError('tunnel_fence_unit_unverified')
+            if fields[0] in RECOVERY_UNITS:
+                raise ValueError('tunnel_fence_recovery_unit_present')
+
+    def bootstrap_preflight(self, domain):
+        if domain and not valid_domain(domain):
+            raise ValueError('tunnel_fence_request_invalid')
+        self.reject_recovery()
+        if os.path.lexists(self.path(STATE + '/blocked')):
+            raise ValueError('tunnel_fence_foreign_marker')
+        if os.path.lexists(self.path(STATE + '/journal.json')) and self.journal()['state'] != 'released':
+            raise ValueError('tunnel_fence_request_unbound')
+        if os.path.lexists(self.path(HOOK)):
+            if not domain:
+                raise ValueError('tunnel_fence_hook_unverified')
+            self.hook((hook_bytes(domain),))
+        self.bootstrap_process_check()
+        if os.path.lexists(self.path(HOOK)):
+            with self.lock('pair.lock', create=False):
+                self.reject_recovery()
+                self.hook((hook_bytes(domain),))
+                if os.path.lexists(self.path(STATE + '/blocked')):
+                    raise ValueError('tunnel_fence_foreign_marker')
+        # No reconciliation producer is installed; a concurrent installation
+        # of another version is outside this read-only preflight's authority.
+        return {'verified': True}
 
     def save(self, value):
         self.atomic(STATE + '/journal.json', json.dumps(value, sort_keys=True).encode())
@@ -342,6 +434,7 @@ class Fence:
 
     def closure(self, domain, fence_state=None, pair_images=None):
         """Read the bounded private renewal closure; never return it remotely."""
+        self.reject_recovery()
         pair = ('/etc/ultra-relay/fullchain.pem', '/etc/ultra-relay/privkey.pem')
         images = {name: pair_images[name] if pair_images is not None else self.image(name, relay=True, private=True) for name in pair}
         # Certbot merges global configuration and executes all global hooks.
@@ -368,15 +461,17 @@ class Fence:
                     raise ValueError('tunnel_preservation_global_config_unverified')
         spec = json.loads(base64.b64decode(self.image('/etc/ultra-relay/spec.json', relay=True)['data']))
         tls = spec.get('splithttp_tls', {})
+        anti_censor = spec.get('anti_censor') or {}
         if (spec.get('role') != 'exit' or spec.get('tunnel_tls_provision') != 'acme_letsencrypt'
-                or spec.get('mimic_preset') != 'standard' or spec.get('tunnel_transport') != 'splithttp'
-                or spec.get('splithttp_host') != domain or tls.get('server_name') != domain or tls.get('omit_sni', False)
-                or tls.get('sni_mode', '') not in ('', 'auto', 'send')
+                or any(key in spec for key in ('tunnel_transport', 'xray_wire', 'tunnel_xmux'))
+                or any(key in tls for key in ('alpn', 'fingerprint', 'sni_mode', 'omit_sni'))
+                or any(key in anti_censor for key in ('profile', 'fragment', 'splithttp_padding', 'splithttp_max_chunk_kb'))
+                or spec.get('splithttp_host') != domain or tls.get('server_name') != domain
                 or spec.get('exit', {}).get('pinned_peer_cert_sha256')
                 or spec.get('exit_cert') != {'cert_file': pair[0], 'key_file': pair[1]}
                 or type(spec.get('vless_port')) is not int or not 1 <= spec['vless_port'] <= 65535 or spec['vless_port'] == 80):
             raise ValueError('tunnel_preservation_spec_identity_unverified')
-        identity = {key: spec.get(key) for key in ('role', 'tunnel_tls_provision', 'mimic_preset', 'tunnel_transport',
+        identity = {key: spec.get(key) for key in ('role', 'tunnel_tls_provision',
                                                   'splithttp_host', 'splithttp_path', 'splithttp_tls', 'exit_cert', 'vless_port', 'exit')}
         renewal_name = '/etc/letsencrypt/renewal/' + domain + '.conf'
         images[renewal_name] = self.image(renewal_name)
@@ -585,15 +680,18 @@ class Fence:
         legacy_hook = hook_bytes(request['domain'], legacy=True)
         if sha(candidate_hook) != hook_sha256:
             raise ValueError('tunnel_fence_hook_unverified')
+        self.reject_recovery()
         # Reject unrecognized hooks before even provisioning lock metadata on a
         # legacy host. Recheck after taking the control lock below.
         if self.read(HOOK) not in (candidate_hook, legacy_hook):
             raise ValueError('tunnel_fence_hook_unverified')
+        self.process_check()
         binding = sha((request_json + '\n' + hook_sha256).encode())
         if action == 'inspect':
             return self.inspect(request, binding, candidate_hook, legacy_hook)
         self.ensure_state(create=action == 'acquire')
         with self.lock('control.lock'):
+            self.reject_recovery()
             value = self.journal()
             if value and value['binding'] != binding:
                 if value['state'] != 'released' or action != 'acquire':
@@ -663,6 +761,7 @@ class Fence:
                     raise ValueError('tunnel_fence_renewal_not_drained')
                 with self.lock('pair.lock'):
                     self.drained(value)
+                    self.reject_recovery()
                     # Known legacy hooks are replaced only after their managed
                     # renewal has fully drained. Retry accepts either exact
                     # before/candidate bytes around this atomic write.
@@ -710,6 +809,7 @@ class Fence:
                 # excluded. This restores bytes on rollback and keeps the fence
                 # primitive independent of release acceptance policy.
                 with self.lock('pair.lock'):
+                    self.reject_recovery()
                     original_hook = legacy_hook if value['legacy_hook'] else candidate_hook
                     if self.hook((legacy_hook, candidate_hook)) != original_hook:
                         self.atomic(HOOK, original_hook, mode=0o700)
@@ -737,14 +837,19 @@ class Fence:
 def main():
     from ansible.module_utils.basic import AnsibleModule
     module = AnsibleModule(argument_spec={
-        'action': {'type': 'str', 'choices': ['inspect', 'inspect-compensation', 'acquire', 'status', 'release', 'capture', 'verify', 'check-restore', 'restore'], 'required': True},
-        'request_json': {'type': 'str', 'required': True, 'no_log': True},
-        'hook_sha256': {'type': 'str', 'required': True},
+        'action': {'type': 'str', 'choices': ['bootstrap-preflight', 'inspect', 'inspect-compensation', 'acquire', 'status', 'release', 'capture', 'verify', 'check-restore', 'restore'], 'required': True},
+        'domain': {'type': 'str'},
+        'request_json': {'type': 'str', 'no_log': True},
+        'hook_sha256': {'type': 'str'},
         'require_checkpoint': {'type': 'bool', 'default': False},
-    }, supports_check_mode=False)
+    }, required_if=[('action', action, ['request_json', 'hook_sha256']) for action in
+                    ('inspect', 'inspect-compensation', 'acquire', 'status', 'release', 'capture', 'verify', 'check-restore', 'restore')],
+       supports_check_mode=False)
     try:
         if os.geteuid() != 0:
             raise ValueError('tunnel_fence_root_required')
+        if module.params['action'] == 'bootstrap-preflight':
+            module.exit_json(changed=False, **Fence().bootstrap_preflight(module.params['domain']))
         result = Fence().execute(module.params['action'], module.params['request_json'], module.params['hook_sha256'],
                                  require_checkpoint=module.params['require_checkpoint'])
         module.exit_json(changed=module.params['action'] not in ('inspect', 'inspect-compensation', 'status', 'verify', 'check-restore'), **result)

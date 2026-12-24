@@ -102,3 +102,12 @@ func TestBandwidthMissingAPIUsesConfirmedOutage(t *testing.T) {
 		t.Fatal(err, r.saved)
 	}
 }
+
+// The bandwidth-refresh cadence is a deliberate cost control on 1-2 vCPU
+// nodes: provider GETs are not free. Guards against accidental tightening.
+// specs/001 US3.
+func TestQuotaRefreshInterval(t *testing.T) {
+	if quotaRefreshInterval < 5*time.Minute {
+		t.Fatal("quota refresh interval tightened below 5m:", quotaRefreshInterval)
+	}
+}

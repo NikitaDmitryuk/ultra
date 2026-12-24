@@ -6,8 +6,32 @@ import (
 	"net"
 	"testing"
 
+	clog "github.com/xtls/xray-core/common/log"
 	_ "github.com/xtls/xray-core/main/distro/all"
 )
+
+func TestValidateJSONPreservesActiveGlobalLogger(t *testing.T) {
+	var r Runner
+	active := []byte(`{"log":{"loglevel":"error"},"outbounds":[{"protocol":"freedom","tag":"direct"}]}`)
+	candidate := []byte(`{"log":{"loglevel":"debug"},"outbounds":[{"protocol":"freedom","tag":"direct"}]}`)
+	if err := r.StartJSON(active); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	severity := clog.GetSeverity()
+	if err := r.ValidateJSON(candidate); err != nil {
+		t.Fatal(err)
+	}
+	if got := clog.GetSeverity(); got != severity {
+		t.Fatalf("validation replaced active global logger: %v -> %v", severity, got)
+	}
+	if err := r.Reload(active); err != nil {
+		t.Fatal(err)
+	}
+	if got := clog.GetSeverity(); got != severity {
+		t.Fatal("unchanged reload retained candidate logger")
+	}
+}
 
 func TestRunnerMinimalVLESS(t *testing.T) {
 	const cfg = `{
@@ -125,7 +149,7 @@ func TestRunnerRestoresAfterListenerFailure(t *testing.T) {
 
 func TestRunnerEquivalentXHTTPHeaders(t *testing.T) {
 	data := []byte(
-		`{"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":1,"users":[{"id":"2784871e-d8a9-4e1f-b831-3d86aa8653ee","encryption":"none"}]}]},"streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{"path":"/test","headers":{"User-Agent":"test","Accept":"text/plain","X-Test":"test","Origin":"https://example.com"}}}}]}`,
+		`{"outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"127.0.0.1","port":1,"id":"2784871e-d8a9-4e1f-b831-3d86aa8653ee","encryption":"none"},"streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{"path":"/test","headers":{"User-Agent":"test","Accept":"text/plain","X-Test":"test","Origin":"https://example.com"}}}}]}`,
 	)
 	var r Runner
 	if err := r.StartJSON(data); err != nil {

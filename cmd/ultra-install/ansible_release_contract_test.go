@@ -26,6 +26,7 @@ func TestAnsibleReleaseRequiresCompleteCrossArchitectureBundle(t *testing.T) {
 		"ultra-ansible-runtime-linux-amd64.tar.gz",
 		"ultra-ansible-runtime-linux-arm64.tar.gz",
 		"mobile-bootstrap.sh",
+		"ssh-direct-socket.py",
 		"checksums.txt",
 	}
 	assets := make([]map[string]any, 0, len(names))

@@ -105,7 +105,7 @@ func validateAutomation(p *InstallPlan) error {
 			return errors.New("ingress forward_host must be pinned node IP")
 		}
 		ports := []*int{&i.BackendPort, &i.GatewayPort, &i.StatusPort, &i.ExperimentalPort, &i.StagingPort}
-		defaults := []int{18080, 18081, 18082, 5543, 18443}
+		defaults := []int{19080, 18081, 18082, 5543, 18443}
 		seen := map[int]bool{}
 		for n, port := range ports {
 			if *port == 0 {

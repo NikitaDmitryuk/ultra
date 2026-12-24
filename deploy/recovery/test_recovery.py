@@ -11,6 +11,14 @@ from unittest import mock
 import recovery
 
 class RecoveryTests(unittest.TestCase):
+    def test_age_recipient_validation_accepts_legacy_and_post_quantum_formats(self):
+        legacy = "age1" + "a" * 58
+        post_quantum = "age1pq1" + "a" * 1952
+        self.assertTrue(recovery.valid_recipient(legacy))
+        self.assertTrue(recovery.valid_recipient(post_quantum))
+        for invalid in ("", "age1short", "AGE1" + "a" * 60, "age1" + "a" * 60 + "\n", "age1" + "a" * 4093):
+            self.assertFalse(recovery.valid_recipient(invalid), invalid)
+
     def test_diagnostics_exports_only_confirmed_destinations_without_private_config(self):
         config={'source':'bridge','diagnostic_status':True,'independent':False,
                 'recipient':'private-config-marker','identity_file':'private-path',

@@ -12,7 +12,7 @@ m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class CutoverTests(unittest.TestCase):
     def old(self):
-        return {'reality':{'private_key':'unchanged-fixture'},'primary_xhttp':{'host':'192.0.2.1','server_name':'old.example.com','port':443,'path':'/connect','backend_port':18080,'fingerprint':'firefox'},'subscription_bridges':[{'id':'tls','security':'tls','host':'192.0.2.1','server_name':'old.example.com','port':443,'path':'/connect','fingerprint':'firefox'},{'id':'reserve','security':'reality','host':'192.0.2.1','public_key':'unchanged'}]}
+        return {'primary_xhttp':{'host':'192.0.2.1','server_name':'old.example.com','port':443,'path':'/connect','backend_port':18080},'subscription_bridges':[{'id':'tls','host':'192.0.2.1','server_name':'old.example.com','port':443,'path':'/connect'}]}
     def target(self):return {'domain':'edge.example.com','email':'ops@example.com','forward_host':'',
         'public_host':'edge.example.com','path':'/connect',
         'backend_port':18080,'gateway_port':18081,'staging_port':18443,'status_port':18082,'experimental_port':18444}
@@ -20,9 +20,6 @@ class CutoverTests(unittest.TestCase):
     def test_candidate_changes_only_owned_publication(self):
         old=self.old();before=copy.deepcopy(old);new=m.candidate_spec(old,self.target())
         self.assertEqual(old,before)
-        self.assertEqual(new['reality'],old['reality'])
-        self.assertEqual(new['subscription_bridges'][1],old['subscription_bridges'][1])
-        self.assertEqual(new['primary_xhttp']['fingerprint'],'firefox')
         self.assertEqual(new['subscription_bridges'][0]['server_name'],'edge.example.com')
         new['subscription_bridges'][0]['host']='foreign.example.com'
         with self.assertRaisesRegex(ValueError,'unknown_tls'):m.candidate_spec(new,self.target())

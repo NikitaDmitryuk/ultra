@@ -306,8 +306,14 @@ def deliver(config, destination, source, encrypted, snapshot):
         ssh(config, destination, command, stdin=stream, stdout=subprocess.DEVNULL)
 
 
+def valid_recipient(recipient):
+    # age 1.4 defaults to post-quantum recipients, which are about 2 KiB;
+    # retain support for legacy ~60-character X25519 recipients as well.
+    return isinstance(recipient, str) and re.fullmatch(r'age1[a-z0-9]{50,4092}', recipient) is not None
+
+
 def encrypt(bundle, output, recipient):
-    if not re.fullmatch(r'age1[a-z0-9]{50,100}', recipient):
+    if not valid_recipient(recipient):
         raise ValueError('age public recipient required')
     run(['age', '-r', recipient, '-o', str(output), str(bundle)])
 

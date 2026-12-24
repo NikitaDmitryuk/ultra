@@ -9,6 +9,7 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/config"
 	"github.com/NikitaDmitryuk/ultra/internal/db"
 	"github.com/NikitaDmitryuk/ultra/internal/runtimestate"
+	"github.com/NikitaDmitryuk/ultra/internal/stats"
 	"github.com/google/uuid"
 )
 
@@ -38,40 +39,17 @@ func drainJournal(ctx context.Context, spec *config.Spec, path string) error {
 	return drainJournalStore(ctx, state, db.NewTrafficRepo(database))
 }
 
-type journalReceiver interface {
-	RecordBatch(context.Context, runtimestate.TrafficBatch) error
-}
-
-func drainJournalStore(ctx context.Context, state *runtimestate.Store, receiver journalReceiver) error {
-	replay := func() error {
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			batches, err := state.PendingBatches(64)
-			if err != nil {
-				return err
-			}
-			if len(batches) == 0 {
-				return nil
-			}
-			for _, batch := range batches {
-				if err := receiver.RecordBatch(ctx, batch); err != nil {
-					return err
-				}
-				if err := state.AckBatch(batch.BatchID); err != nil {
-					return err
-				}
-			}
-		}
-	}
+func drainJournalStore(ctx context.Context, state *runtimestate.Store, receiver stats.BatchReceiver) error {
 	// Make space first, then flush reservations left by a crash or shutdown even
 	// when no measured traffic batch exists. Cumulative charges are idempotent.
-	if err := replay(); err != nil {
+	if err := stats.ReplayPending(ctx, state, receiver); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := state.AppendBatchFull(runtimestate.TrafficBatch{NodeID: state.NodeID(), BatchID: uuid.NewString(), CollectedAt: time.Now().UTC()}); err != nil {
 		return err
 	}
-	return replay()
+	return stats.ReplayPending(ctx, state, receiver)
 }

@@ -21,6 +21,15 @@ import (
 
 // ProbeExit tests payload delivery through this exact outbound, not the current default route.
 func (r *Runner) ProbeExit(ctx context.Context, n exits.Node, targets []string) exits.Health {
+	return r.probeExit(ctx, n, targets, exits.OutboundTag(n.ID))
+}
+
+// ProbeGamingExit verifies the QUIC transport to a gaming-capable exit.
+func (r *Runner) ProbeGamingExit(ctx context.Context, n exits.Node, targets []string) exits.Health {
+	return r.probeExit(ctx, n, targets, exits.GamingOutboundTag(n.ID))
+}
+
+func (r *Runner) probeExit(ctx context.Context, n exits.Node, targets []string, outboundTag string) exits.Health {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	h := exits.Health{ID: n.ID}
@@ -42,7 +51,7 @@ func (r *Runner) ProbeExit(ctx context.Context, n exits.Node, targets []string) 
 				return nil, err
 			}
 			ctx = session.ContextWithContent(ctx, &session.Content{SkipDNSResolve: true})
-			ctx = session.SetForcedOutboundTagToContext(ctx, exits.OutboundTag(n.ID))
+			ctx = session.SetForcedOutboundTagToContext(ctx, outboundTag)
 			return core.Dial(ctx, inst, dest)
 		}}
 	defer tr.CloseIdleConnections()

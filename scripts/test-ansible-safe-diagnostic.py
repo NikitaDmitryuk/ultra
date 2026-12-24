@@ -18,6 +18,19 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 callback = module.CallbackModule()
 
+with tempfile.TemporaryDirectory(prefix='ultra-ansible-diagnostic-') as directory:
+    target = Path(directory) / 'diagnostic.json'
+    code = 'experimental_retirement_full_refresh_proof_unavailable'
+    os.environ['ULTRA_ANSIBLE_DIAGNOSTIC_FILE'] = str(target)
+    try:
+        callback.record(SimpleNamespace(
+            _task=SimpleNamespace(name='Require full refresh proof', action='ultra_retire_experiment'),
+            _host=SimpleNamespace(name='bridge'),
+            _result={'ultra_safe_failure_code': code}), 'task_failed')
+    finally:
+        os.environ.pop('ULTRA_ANSIBLE_DIAGNOSTIC_FILE', None)
+    assert json.loads(target.read_text()) == {'stage': 'Require full refresh proof', 'node': 'bridge', 'code': code}
+
 def read_diagnostic(target, result):
     if not target.exists():
         raise AssertionError(

@@ -1,31 +1,29 @@
 #!/usr/bin/python
 """Validate the separate, fail-closed retirement of the legacy experimental ingress."""
-import base64
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-import pwd
 import re
 from pathlib import Path
 import stat
-import time
 from ansible.module_utils.basic import AnsibleModule
 
 DESCRIPTOR = '/etc/ultra-relay/experimental-profile.json'
 OWNED = ('/etc/ultra-experimental/spec.json', '/etc/systemd/system/ultra-experimental.service')
 JOURNAL = '/var/lib/ultra-ingress/retired-experiment.json'
+RECEIPT = '/var/lib/ultra-ingress/managed.json'
+HOOKS = ('/etc/letsencrypt/renewal-hooks/deploy/ultra-ansible',
+         '/etc/letsencrypt/renewal-hooks/deploy/ultra-vpn')
+FULL_REFRESH_UNAVAILABLE = 'experimental_retirement_full_refresh_proof_unavailable'
 
 
-def trusted(path, bot=False):
+class RefreshProofUnavailable(ValueError):
+    pass
+
+
+def trusted(path):
     info = path.lstat()
-    owners = {os.geteuid()}
-    if bot:
-        try:
-            owners.add(pwd.getpwnam('ultra-bot').pw_uid)
-        except KeyError:
-            pass
-    if not stat.S_ISREG(info.st_mode) or info.st_uid not in owners or info.st_mode & 0o022:
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
         raise ValueError('retirement_untrusted_file')
     return path.read_bytes()
 
@@ -38,21 +36,20 @@ def discover(root=Path('/')):
     names = (DESCRIPTOR, JOURNAL) + OWNED
     if any((root / name.lstrip('/')).exists() or (root / name.lstrip('/')).is_symlink() for name in names):
         return True
-    receipt = root / 'var/lib/ultra-ingress/managed.json'
+    receipt = root / RECEIPT.lstrip('/')
     if receipt.exists() or receipt.is_symlink():
         return any(name in json.loads(trusted(receipt)) for name in (DESCRIPTOR,) + OWNED)
     return False
 
 
-def retired_hook(root=Path('/')):
-    name = '/etc/letsencrypt/renewal-hooks/deploy/ultra-ansible'
+def retired_hook(name, root=Path('/')):
     path = root / name.lstrip('/')
     if not path.exists() and not path.is_symlink():
         return {}
     raw = trusted(path)
     if b'ultra-experimental' not in raw:
         return {}
-    receipt = json.loads(trusted(root / 'var/lib/ultra-ingress/managed.json'))
+    receipt = json.loads(trusted(root / RECEIPT.lstrip('/')))
     if receipt.get(name) != sha(raw):
         raise ValueError('retirement_renewal_hook_unowned')
     lines = raw.decode().splitlines(keepends=True)
@@ -63,18 +60,56 @@ def retired_hook(root=Path('/')):
         '    install -o ultra-experimental -g ultra-experimental -m 600 "$RENEWED_LINEAGE/privkey.pem" /etc/ultra-experimental/privkey.pem\n',
         '    /opt/ultra-experimental/ultra-relay -transport-spec /etc/ultra-experimental/spec.json -check\n',
         '    systemctl restart ultra-experimental.service\n', 'fi\n']
-    if start is None or lines[start + 1:start + 6] != expected:
-        raise ValueError('retirement_renewal_hook_unknown')
-    content = ''.join(lines[:start] + lines[start + 6:])
+    if start is not None and lines[start + 1:start + 6] == expected:
+        end = start + 6
+    else:
+        legacy = [
+            'if systemctl is-active --quiet ultra-experimental; then\n',
+            ' install -o ultra-experimental -g ultra-experimental -m 600 "$RENEWED_LINEAGE/fullchain.pem" /etc/ultra-experimental/fullchain.pem\n',
+            ' install -o ultra-experimental -g ultra-experimental -m 600 "$RENEWED_LINEAGE/privkey.pem" /etc/ultra-experimental/privkey.pem\n',
+            ' /opt/ultra-experimental/ultra-relay -transport-spec /etc/ultra-experimental/spec.json -check\n',
+            ' systemctl restart ultra-experimental\n', 'fi\n']
+        start = next((i for i in range(len(lines)) if lines[i:i + len(legacy)] == legacy), None)
+        if start is None or name != '/etc/letsencrypt/renewal-hooks/deploy/ultra-vpn':
+            raise ValueError('retirement_renewal_hook_unknown')
+        end = start + len(legacy)
+    content = ''.join(lines[:start] + lines[end:])
     if 'ultra-experimental' in content:
         raise ValueError('retirement_renewal_hook_unknown')
     return {'path': name, 'content': content}
 
 
+def retired_hooks(root=Path('/')):
+    hooks = [retired_hook(name, root) for name in HOOKS]
+    return [hook for hook in hooks if hook]
+
+
+def pending_hook(root=Path('/')):
+    receipt = root / RECEIPT.lstrip('/')
+    pending = receipt.with_name(receipt.name + '.pending')
+    if not pending.exists() and not pending.is_symlink():
+        return None
+    transaction = json.loads(trusted(pending))
+    name = transaction['path']
+    if name not in HOOKS:
+        if name in (DESCRIPTOR,) + OWNED:
+            return None
+        raise ValueError('retirement_unrelated_transaction_pending')
+    before, after = transaction['before'], transaction['after']
+    if (transaction.get('version') != 1 or any(not isinstance(digest, str)
+            or not re.fullmatch(r'[a-f0-9]{64}', digest) for digest in (before, after))):
+        raise ValueError('retirement_renewal_transaction_invalid')
+    raw = trusted(root / name.lstrip('/'))
+    current = sha(raw)
+    if (current not in (before, after) or json.loads(trusted(receipt)).get(name) not in (before, after)):
+        raise ValueError('retirement_renewal_transaction_drift')
+    return name
+
+
 def inspect(phase, root=Path('/')):
     def path(name):
         return root / name.lstrip('/')
-    receipt = json.loads(trusted(path('/var/lib/ultra-ingress/managed.json')))
+    receipt = json.loads(trusted(path(RECEIPT)))
     journal = path(JOURNAL)
     if journal.exists() or journal.is_symlink():
         state = json.loads(trusted(journal))
@@ -90,8 +125,7 @@ def inspect(phase, root=Path('/')):
         recorded = deployment['ingress']
         if any(type(value) is not int or recorded.get(key) != value for key, value in ports.items()):
             raise ValueError('retirement_backup_port_metadata_required')
-        state = {'version': 1, 'descriptor_sha256': sha(descriptor), 'profile': profile,
-                 'prepared_at': time.time(), 'files': {}}
+        state = {'version': 1, 'descriptor_sha256': sha(descriptor), 'profile': profile, 'files': {}}
         for name in OWNED:
             live = path(name)
             if live.exists() or live.is_symlink():
@@ -122,26 +156,14 @@ def inspect(phase, root=Path('/')):
             if sha(trusted(live)) != expected or receipt.get(name) != expected:
                 raise ValueError('retirement_owned_file_drift')
         elif name in receipt:
-            pending = json.loads(trusted(path('/var/lib/ultra-ingress/managed.json.pending')))
+            pending = json.loads(trusted(path(RECEIPT + '.pending')))
             if (pending.get('version') != 1 or pending.get('path') != name
                     or pending.get('before') != expected or pending.get('after') is not None):
                 raise ValueError('retirement_owned_receipt_drift')
     if phase == 'verify':
         if path(DESCRIPTOR).exists() or path(DESCRIPTOR).is_symlink() or DESCRIPTOR in receipt:
             raise ValueError('retirement_descriptor_still_published')
-        cache = path('/var/lib/ultra-bot/subscriptions.json')
-        raw = trusted(cache, bot=True)
-        if cache.stat().st_mtime <= state['prepared_at']:
-            raise ValueError('retirement_cache_refresh_required')
-        snapshot = json.loads(raw)
-        if snapshot.get('version') != 1 or not isinstance(snapshot.get('entries'), dict):
-            raise ValueError('retirement_cache_invalid')
-        for entry in snapshot['entries'].values():
-            confirmed = datetime.fromisoformat(entry['confirmed_at'].replace('Z', '+00:00')).timestamp()
-            body = base64.b64decode(entry['body'], validate=True)
-            if (confirmed <= state['prepared_at'] or confirmed > datetime.now(timezone.utc).timestamp() + 60
-                    or 'Эксперимент'.encode() in body or b'"remarks":"Experiment' in body):
-                raise ValueError('retirement_cache_refresh_required')
+        raise RefreshProofUnavailable(FULL_REFRESH_UNAVAILABLE)
     return state
 
 
@@ -175,18 +197,22 @@ def persist(state, journal, check_mode=False):
 
 
 def main():
-    module = AnsibleModule(argument_spec={'phase': {'type': 'str', 'choices': ['discover', 'prepare', 'verify'], 'required': True}},
+    module = AnsibleModule(argument_spec={'phase': {'type': 'str', 'choices': ['pending-hook', 'discover', 'prepare', 'verify'], 'required': True}},
                            supports_check_mode=True)
     try:
+        if module.params['phase'] == 'pending-hook':
+            module.exit_json(changed=False, path=pending_hook())
         if module.params['phase'] == 'discover':
-            module.exit_json(changed=False, needed=discover(), hook=retired_hook())
+            module.exit_json(changed=False, needed=discover(), hooks=retired_hooks())
         state = inspect(module.params['phase'])
-        hook = retired_hook()
+        hooks = retired_hooks()
         journal = Path(JOURNAL)
         changed = persist(state, journal, module.check_mode)
-        module.exit_json(changed=changed, files=list(state['files']), hook=hook)
-    except (OSError, ValueError, KeyError, TypeError):
-        module.fail_json(msg='experimental_retirement_proof_failed')
+        module.exit_json(changed=changed, files=list(state['files']), hooks=hooks)
+    except RefreshProofUnavailable as error:
+        module.fail_json(msg=str(error), ultra_safe_failure_code=FULL_REFRESH_UNAVAILABLE)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        module.fail_json(msg='experimental_retirement_proof_failed: check ownership, recovery metadata and both renewal hooks')
 
 
 if __name__ == '__main__':

@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('tls_fence', ROOT / 'deploy/ansible/library/ultra_tunnel_tls_fence.py')
@@ -32,6 +34,7 @@ class Host:
         self.polls = 0
         self.timer = 'active'
         self.unmanaged = False
+        self.recovery_units = {'list-unit-files': 'certbot.service static -\ncertbot.timer enabled enabled\n'}
         write(root, fence.STATE + '/pair.lock', b'')
         (root / 'etc/systemd/system').mkdir(parents=True, mode=0o700)
         service = b'[Service]\nType=oneshot\nExecStart=/usr/bin/certbot -q renew\n'
@@ -56,6 +59,8 @@ class Host:
             if '-pubkey' in argv or '-pubout' in argv:
                 return 'public-key-fixture\n'
             return 'certificate-valid-fixture\n'
+        if argv[1] in ('list-units', 'list-unit-files'):
+            return self.recovery_units.get(argv[1], '')
         if argv[1] == 'show':
             name = argv[-1]
             masked = (self.root / 'etc/systemd/system' / name).is_symlink()
@@ -90,9 +95,9 @@ class Host:
         cert = leaf + chain
         write(self.root, '/etc/ultra-relay/fullchain.pem', cert)
         write(self.root, '/etc/ultra-relay/privkey.pem', key)
-        spec = {'role': 'exit', 'tunnel_tls_provision': 'acme_letsencrypt', 'mimic_preset': 'standard',
-                'tunnel_transport': 'splithttp', 'splithttp_host': domain, 'splithttp_path': '/ultra-xhttp',
-                'splithttp_tls': {'server_name': domain, 'sni_mode': 'send'},
+        spec = {'role': 'exit', 'tunnel_tls_provision': 'acme_letsencrypt',
+                'splithttp_host': domain, 'splithttp_path': '/ultra-xhttp',
+                'splithttp_tls': {'server_name': domain},
                 'exit': {'tunnel_uuid': 'private-tunnel-fixture', 'port': 9443, 'address': '192.0.2.2'},
                 'exit_cert': {'cert_file': '/etc/ultra-relay/fullchain.pem', 'key_file': '/etc/ultra-relay/privkey.pem'},
                 'vless_port': 9443}
@@ -128,6 +133,11 @@ class Host:
 
 
 class FenceTests(unittest.TestCase):
+    def test_deploy_hook_reloads_nginx_before_relay_restart(self):
+        hook = TEMPLATE.read_text()
+        self.assertLess(hook.index('nginx -t'), hook.index('systemctl reload nginx.service'))
+        self.assertLess(hook.index('systemctl reload nginx.service'), hook.index('systemctl restart ultra-relay.service'))
+
     @unittest.skipUnless(shutil.which('openssl'), 'openssl unavailable')
     def test_real_crypto_validation_uses_private_copies_and_public_ca_hostname(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -545,6 +555,140 @@ class FenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'busy'):
                     host.execute('acquire')
             self.assertEqual(host.execute('acquire')['state'], 'frozen')
+
+    def test_recovery_artifacts_rejected_before_any_fence_or_bootstrap_mutation(self):
+        for artifact in ('pending', '.candidate-orphan', '.retired-orphan', 'unit-file',
+                         'unit-dropin', 'loaded-unit', 'enabled-unit', 'hook', 'unmanaged'):
+            with self.subTest(artifact=artifact), tempfile.TemporaryDirectory() as tmp:
+                host = Host(Path(tmp))
+                host.closure()
+                if artifact in ('pending', '.candidate-orphan', '.retired-orphan'):
+                    host.tool.path(fence.STATE + '/' + artifact).symlink_to('/missing')
+                elif artifact in ('unit-file', 'unit-dropin'):
+                    suffix = '.d' if artifact == 'unit-dropin' else ''
+                    host.tool.path('/etc/systemd/system/' + fence.RECOVERY_UNITS[0] + suffix).symlink_to('/missing')
+                elif artifact in ('loaded-unit', 'enabled-unit'):
+                    host.recovery_units['list-units' if artifact == 'loaded-unit' else 'list-unit-files'] = (
+                        fence.RECOVERY_UNITS[0] + (' loaded inactive dead description\n' if artifact == 'loaded-unit' else ' static -\n'))
+                elif artifact == 'hook':
+                    host.tool.path(fence.HOOK).write_bytes(host.hook + b'--reconcile\n')
+                else:
+                    host.unmanaged = True
+                for action in ('bootstrap', 'inspect', 'acquire'):
+                    with self.assertRaises(ValueError):
+                        if action == 'bootstrap':
+                            host.tool.bootstrap_preflight('tunnel.example.com')
+                        else:
+                            host.execute(action)
+                self.assertIsNone(host.tool.journal())
+                self.assertFalse(host.tool.path(fence.STATE + '/blocked').exists())
+                self.assertFalse(host.tool.path(fence.STATE + '/control.lock').exists())
+                self.assertFalse(any(cmd[1] in ('stop', 'start', 'daemon-reload') for cmd in host.calls))
+
+    def test_recovery_unit_file_listing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host(Path(tmp))
+            host.tool.reject_recovery()
+            self.assertIn(['/usr/bin/systemctl', 'list-unit-files', '--no-legend', '--no-pager', '--plain'], host.calls)
+            host.recovery_units['list-unit-files'] += 'example.service static ignored\n'
+            host.tool.reject_recovery()
+            host.recovery_units['list-unit-files'] += fence.RECOVERY_UNITS[0] + '.extra.service disabled disabled\n'
+            host.tool.reject_recovery()
+            for name in fence.RECOVERY_UNITS:
+                with self.subTest(name=name):
+                    host.recovery_units['list-unit-files'] = 'certbot.timer enabled enabled\n' + name + ' disabled enabled\n'
+                    with self.assertRaisesRegex(ValueError, 'recovery_unit_present'):
+                        host.tool.reject_recovery()
+            for output in ('', 'malformed output with too many fields\n', 'certbot.timer\n',
+                           'certbot.timer invented enabled\n', 'certbot.timer enabled invented\n'):
+                with self.subTest(output=output):
+                    host.recovery_units['list-unit-files'] = output
+                    with self.assertRaisesRegex(ValueError, 'unit_unverified'):
+                        host.tool.reject_recovery()
+            host.fail = 'list-unit-files'
+            with self.assertRaisesRegex(ValueError, 'command_failed'):
+                host.tool.reject_recovery()
+
+    def test_large_unit_file_output_command_limit(self):
+        row = 'example.service disabled enabled\n'
+        argv = [sys.executable, '-c', 'import sys; sys.stdout.write(%r * 4000)' % row]
+        with mock.patch.object(fence, 'UNIT_FILE_LIST_COMMAND', argv):
+            output = fence.Fence.command(argv)
+            self.assertGreater(len(output), 65536)
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host(Path(tmp))
+            host.recovery_units['list-unit-files'] = output
+            host.tool.reject_recovery()
+        with self.assertRaisesRegex(ValueError, 'command_failed'):
+            fence.Fence.command(argv)
+        huge = [sys.executable, '-c', 'import sys; sys.stdout.write("x" * (8 * 1024 * 1024 + 1))']
+        with mock.patch.object(fence, 'UNIT_FILE_LIST_COMMAND', huge):
+            with self.assertRaisesRegex(ValueError, 'command_failed'):
+                fence.Fence.command(huge)
+
+    def test_command_timeout_kills_process_holding_stdout_open(self):
+        argv = [sys.executable, '-c', 'import time; time.sleep(60)']
+        processes = []
+        popen = subprocess.Popen
+
+        def start(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            processes.append(process)
+            return process
+        with mock.patch.object(fence.selectors.DefaultSelector, 'select', return_value=[]) as select, \
+                mock.patch.object(fence.subprocess, 'Popen', side_effect=start):
+            with self.assertRaisesRegex(ValueError, 'command_failed'):
+                fence.Fence.command(argv)
+        select.assert_called_once()
+        process = processes[0]
+        self.assertIsNotNone(process.poll())
+        self.assertTrue(process.stdout.closed)
+
+    def test_bootstrap_preflight_clean_retry_and_busy_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host(Path(tmp))
+            self.assertTrue(host.tool.bootstrap_preflight('tunnel.example.com')['verified'])
+            with host.tool.lock('pair.lock'):
+                with self.assertRaisesRegex(ValueError, 'busy'):
+                    host.tool.bootstrap_preflight('tunnel.example.com')
+            host.tool.path(fence.HOOK).unlink()
+            shutil.rmtree(host.tool.path(fence.STATE))
+            self.assertTrue(host.tool.bootstrap_preflight('tunnel.example.com')['verified'])
+            self.assertFalse(host.tool.path(fence.STATE).exists())
+
+    def test_recovery_child_and_managed_certbot_are_detected_without_hook_argv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host(Path(tmp))
+            proc = host.tool.path('/proc/42')
+            proc.mkdir(parents=True)
+            (proc / 'cmdline').write_bytes(b'nginx\0-t\0')
+            (proc / 'cgroup').write_bytes(b'0::/system.slice/ultra-tunnel-tls-reconcile.service\n')
+            host.tool.process_check = host.tool.owned_processes
+            host.tool.bootstrap_process_check = lambda: host.tool.owned_processes(allow_managed=False)
+            for action in ('bootstrap', 'acquire'):
+                with self.assertRaisesRegex(ValueError, 'recovery_process_present'):
+                    if action == 'bootstrap':
+                        host.tool.bootstrap_preflight('tunnel.example.com')
+                    else:
+                        host.execute(action)
+            self.assertIsNone(host.tool.journal())
+            (proc / 'cmdline').write_bytes(b'/usr/bin/python3\0/usr/bin/certbot\0renew\0')
+            (proc / 'cgroup').write_bytes(b'0::/system.slice/certbot.service\n')
+            with self.assertRaisesRegex(ValueError, 'unmanaged_renewal'):
+                host.tool.bootstrap_preflight('tunnel.example.com')
+            self.assertTrue(host.execute('acquire')['verified'])
+
+    def test_frozen_state_with_recovery_artifact_cannot_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host = Host(Path(tmp))
+            host.closure()
+            host.execute('acquire')
+            host.tool.path(fence.STATE + '/pending').mkdir()
+            for action in ('status', 'capture', 'release', 'restore'):
+                with self.assertRaisesRegex(ValueError, 'recovery_state_present'):
+                    host.execute(action)
+            self.assertEqual(host.tool.journal()['state'], 'frozen')
+            self.assertTrue(host.tool.path(fence.STATE + '/blocked').exists())
 
     def test_real_shell_hook_refuses_fence_before_reading_pair(self):
         with tempfile.TemporaryDirectory() as tmp:
