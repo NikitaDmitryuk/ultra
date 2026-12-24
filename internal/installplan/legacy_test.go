@@ -162,7 +162,8 @@ func TestConfigSeparatesBridgeAddressFromSSHTarget(t *testing.T) {
 		}
 		return nil
 	}, EnvRoot: dir})
-	if report.OK || len(report.Issues) != 1 || report.Issues[0].Node != "bridge" || len(xhttpPorts) != 3 || xhttpPorts[0] != 443 || xhttpPorts[1] != 80 {
+	if report.OK || len(report.Issues) != 1 || report.Issues[0].Node != "bridge" || len(xhttpPorts) != 3 || xhttpPorts[0] != 443 ||
+		xhttpPorts[1] != 80 {
 		t.Fatalf("doctor XHTTP ingress: report=%#v ports=%v", report, xhttpPorts)
 	}
 	p.Bridge.ReuseSpec = true
@@ -181,7 +182,8 @@ func TestConfigSeparatesBridgeAddressFromSSHTarget(t *testing.T) {
 				ports = append(ports, port)
 				return nil
 			}})
-			if !report.OK || len(report.Issues) != 1 || report.Issues[0].Code != CodeBridgeIngressUnknown || report.Issues[0].Severity != SeverityWarning {
+			if !report.OK || len(report.Issues) != 1 || report.Issues[0].Code != CodeBridgeIngressUnknown ||
+				report.Issues[0].Severity != SeverityWarning {
 				t.Fatalf("doctor must report unknown reused endpoint: %#v", report)
 			}
 			if (!ingress && len(ports) != 0) || (ingress && (len(ports) != 1 || ports[0] != 80)) {

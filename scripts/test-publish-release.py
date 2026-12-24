@@ -2,8 +2,12 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -79,7 +83,8 @@ class TestPublication(unittest.TestCase):
         self.api = Fake()
 
     def publish(self):
-        p.publish(self.api, 'o/r', 'v1.2.3', COMMIT, self.directory)
+        p.publish(self.api, 'o/r', 'v1.2.3', COMMIT,
+                  {name: (self.directory / name).read_bytes() for name in p.ASSETS if (self.directory / name).exists()})
 
     def assert_not_published(self):
         self.assertFalse(any(method == 'PATCH' for method, _ in self.api.calls))
@@ -145,6 +150,95 @@ class TestPublication(unittest.TestCase):
         with self.assertRaises(p.Failure): self.publish()
         self.assertEqual(self.api.calls, [])
 
+    def test_snapshot_used_after_sources_and_mapping_change(self):
+        bundle = {name: (self.directory / name).read_bytes() for name in p.ASSETS}
+        original = self.api.request
+        def mutate(method, url, data=None, content_type=None):
+            if '/git/ref/' in url:
+                for name in p.ASSETS:
+                    (self.directory / name).write_bytes(b'changed')
+                    bundle[name] = b'changed'
+            return original(method, url, data, content_type)
+        self.api.request = mutate
+        p.publish(self.api, 'o/r', 'v1.2.3', COMMIT, bundle)
+        self.assertEqual({row['name']: row['digest'] for row in self.api.assets},
+                         {name: 'sha256:' + hashlib.sha256(name.encode()).hexdigest() for name in p.ASSETS})
+
+    def test_verified_snapshot_is_signed_and_published_after_path_replacement(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('snapshot_test', Path(__file__).with_name('release-snapshot.py'))
+        snapshot = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(snapshot)
+        names = set(p.ASSETS) - {'checksums.txt.minisig', 'release-manifest.json.minisig'}
+        (self.directory / 'release-manifest.json').write_text(json.dumps({'source_commit': COMMIT, 'version': 'v1.2.3'}))
+        captured = snapshot.capture_bundle(self.directory, names=names, max_file_bytes=1000, max_total_bytes=10000, max_files=20)
+        signed_inputs = []
+        def validate(directory, workflow):
+            for name in names:
+                (directory / name).write_bytes(b'replaced')
+            return captured
+        validator = types.SimpleNamespace(validate_bundle=validate, release_snapshot=snapshot)
+        fake_spec = types.SimpleNamespace(loader=types.SimpleNamespace(exec_module=lambda module: None))
+        def sign(command, **kwargs):
+            source, output = kwargs['pass_fds']
+            raw = os.read(source, 10000)
+            signed_inputs.append(raw)
+            os.write(output, b'signature:' + raw)
+        with patch.object(p.importlib.util, 'spec_from_file_location', return_value=fake_spec), \
+             patch.object(p.importlib.util, 'module_from_spec', return_value=validator), \
+             patch.object(p.subprocess, 'run', side_effect=sign), \
+             patch.object(p, 'API', return_value=self.api), \
+             patch.dict('os.environ', {'GH_TOKEN': 'fake'}), \
+             patch('sys.argv', ['publish-release.py', '--repository', 'o/r', '--tag', 'v1.2.3', '--commit', COMMIT, '--directory', str(self.directory), '--workflow', str(Path(__file__)), '--secret-key', '/key']):
+            p.main()
+        self.assertEqual(signed_inputs, [captured['checksums.txt'], captured['release-manifest.json']])
+        expected = dict(captured)
+        expected.update({name + '.minisig': b'signature:' + captured[name] for name in ('checksums.txt', 'release-manifest.json')})
+        self.assertEqual({row['name']: row['digest'] for row in self.api.assets},
+                         {name: 'sha256:' + hashlib.sha256(raw).hexdigest() for name, raw in expected.items()})
+
+    def test_validation_and_identity_fail_before_signing_or_api(self):
+        for outcome in (AssertionError('invalid bundle'), {'source_commit': 'b' * 40, 'version': 'v1.2.3'}):
+            validator = types.SimpleNamespace(validate_bundle=lambda *args: None)
+            if isinstance(outcome, Exception):
+                def validate(*args):
+                    raise outcome
+                validator.validate_bundle = validate
+            else:
+                validator.validate_bundle = lambda *args: {'release-manifest.json': json.dumps(outcome).encode()}
+            fake_spec = types.SimpleNamespace(loader=types.SimpleNamespace(exec_module=lambda module: None))
+            with patch.object(p.importlib.util, 'spec_from_file_location', return_value=fake_spec), \
+                 patch.object(p.importlib.util, 'module_from_spec', return_value=validator), \
+                 patch.object(p.subprocess, 'run') as sign:
+                with self.assertRaises((AssertionError, p.Failure)):
+                    p.sign_and_publish(self.api, 'o/r', 'v1.2.3', COMMIT, self.directory, 'workflow', '/key')
+                sign.assert_not_called()
+            self.assertEqual(self.api.calls, [])
+
+    @unittest.skipUnless(shutil.which('minisign'), 'minisign not installed')
+    def test_real_minisign_signs_captured_metadata(self):
+        spec = importlib.util.spec_from_file_location('snapshot_real', Path(__file__).with_name('release-snapshot.py'))
+        snapshot = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(snapshot)
+        names = set(p.ASSETS) - {'checksums.txt.minisig', 'release-manifest.json.minisig'}
+        (self.directory / 'release-manifest.json').write_text(json.dumps({'source_commit': COMMIT, 'version': 'v1.2.3'}))
+        captured = snapshot.capture_bundle(self.directory, names=names, max_file_bytes=1000, max_total_bytes=10000, max_files=20)
+        public, secret = self.directory / 'test.pub', self.directory / 'test.key'
+        subprocess.run(['minisign', '-G', '-W', '-p', str(public), '-s', str(secret)], check=True, capture_output=True)
+        validator = types.SimpleNamespace(validate_bundle=lambda *_: captured, release_snapshot=snapshot)
+        fake_spec = types.SimpleNamespace(loader=types.SimpleNamespace(exec_module=lambda module: None))
+        published = {}
+        with patch.object(p.importlib.util, 'spec_from_file_location', return_value=fake_spec), \
+             patch.object(p.importlib.util, 'module_from_spec', return_value=validator), \
+             patch.object(p, 'publish', side_effect=lambda api, repo, tag, commit, bundle: published.update(bundle)):
+            p.sign_and_publish(self.api, 'o/r', 'v1.2.3', COMMIT, self.directory, 'workflow', secret)
+        for name in ('checksums.txt', 'release-manifest.json'):
+            self.assertEqual(published[name], captured[name])
+            message, signature = self.directory / ('verify-' + name), self.directory / ('verify-' + name + '.minisig')
+            message.write_bytes(published[name])
+            signature.write_bytes(published[name + '.minisig'])
+            subprocess.run(['minisign', '-Vm', str(message), '-x', str(signature), '-p', str(public)], check=True, capture_output=True)
+
     def test_lost_mutation_response_requires_manual_reconciliation(self):
         for stage in ('create', 'upload', 'publish'):
             with self.subTest(stage=stage):
@@ -193,9 +287,9 @@ class TestPublication(unittest.TestCase):
         self.assert_not_published()
 
     def test_cli_reports_reconciliation_requirement(self):
-        with patch.object(p, 'publish', side_effect=p.Failure('lost response')), \
+        with patch.object(p, 'sign_and_publish', side_effect=p.Failure('lost response')), \
              patch.object(p, 'API'), patch.dict('os.environ', {'GH_TOKEN': 'fake'}), \
-             patch('sys.argv', ['publish-release.py', '--repository', 'o/r', '--tag', 'v1.2.3', '--commit', COMMIT, '--directory', str(self.directory)]):
+             patch('sys.argv', ['publish-release.py', '--repository', 'o/r', '--tag', 'v1.2.3', '--commit', COMMIT, '--directory', str(self.directory), '--workflow', str(Path(__file__)), '--secret-key', '/key']):
             with self.assertRaisesRegex(SystemExit, 'reconcile.*read-only.*do not automatically delete or overwrite'):
                 p.main()
 

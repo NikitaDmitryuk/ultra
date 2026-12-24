@@ -150,7 +150,10 @@ func TestAutomationReleasePreflightRejectsIncompleteAndModified(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "ssh-direct-socket.py"), helper, 0600); err != nil {
 		t.Fatal(err)
 	}
-	manifest["assets"] = append(append([]map[string]any{}, assets...), map[string]any{"name": "ssh-direct-socket.py", "size": len(helper), "sha256": digestSHA256(helper)})
+	manifest["assets"] = append(
+		append([]map[string]any{}, assets...),
+		map[string]any{"name": "ssh-direct-socket.py", "size": len(helper), "sha256": digestSHA256(helper)},
+	)
 	write()
 	statusPlan.SSH.ManualUpdateDirectInterface = "eth0"
 	statusPlan.Automation.Version = "v9.9.9"

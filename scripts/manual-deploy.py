@@ -233,11 +233,9 @@ def build_candidate(repo, root, commit, version):
     return bundle
 
 
-def config_candidate(raw, version, release, recover_vpn_without_happ_ping=False):
+def config_candidate(raw, version, release):
     replacements = {'ULTRA_AUTOMATION_VERSION': version,
                     'ULTRA_AUTOMATION_RELEASE_DIR': str(release)}
-    if recover_vpn_without_happ_ping:
-        replacements.update(EXIT_PING_ENABLE=False, HAPP_EXIT_PING_ENABLE=False)
     seen = set()
     lines = []
     for line in raw.decode().splitlines(keepends=True):
@@ -371,10 +369,10 @@ def main():
                         help='build and verify candidate without changing config or hosts')
     parser.add_argument('--config', help='canonical config; defaults to checkout install.config')
     parser.add_argument('--recover-vpn-without-happ-ping', action='store_true',
-                        help='save the current config and disable Happ latency publication for recovery')
+                        help=argparse.SUPPRESS)
     arguments = parser.parse_args()
-    require(not (arguments.build_only and arguments.recover_vpn_without_happ_ping),
-            'happ_ping_recovery_requires_deploy')
+    require(not arguments.recover_vpn_without_happ_ping,
+            'happ_ping_is_mandatory_remove_recovery_option_and_configure_provider_id')
     repo = Path(__file__).resolve().parents[1]
     config = Path(os.path.abspath(arguments.config)) if arguments.config else repo / 'install.config'
     if not arguments.build_only:
@@ -415,15 +413,8 @@ def main():
                 else:
                     previous_configs.append(deployed_config)
                 previous_configs.extend(attempted_configs(root))
-                candidate_raw = config_candidate(raw, version, bundle, arguments.recover_vpn_without_happ_ping)
+                candidate_raw = config_candidate(raw, version, bundle)
                 validate_config_policy(candidate_raw)
-                if arguments.recover_vpn_without_happ_ping:
-                    saved = root / ('happ-ping-before-recovery-' + sha(raw) + '.config')
-                    try:
-                        require(canonical_file(saved) == raw, 'happ_ping_recovery_config_conflict')
-                    except FileNotFoundError:
-                        atomic_write(saved, raw)
-                    print('manual-deploy: Happ latency publication disabled for VPN recovery', flush=True)
                 attempt_preexisted = (root / 'replacement-attempts' / (sha(candidate_raw) + '.config')).exists()
                 attempted = remember_attempt(root, candidate_raw)
                 previous_configs.append(attempted)

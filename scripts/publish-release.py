@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,17 +42,17 @@ class API:
             raise Failure('API request failed') from exc
 
 
-def publish(api, repository, tag, commit, directory):
+def publish(api, repository, tag, commit, bundle):
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository) or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag) or not re.fullmatch(r'[a-f0-9]{40}', commit):
         raise Failure('invalid identity')
     base = 'https://api.github.com/repos/' + repository
+    bundle = dict(bundle)
     expected = {}
+    if set(bundle) != set(ASSETS):
+        raise Failure('invalid asset inventory')
     for name in ASSETS:
-        path = directory / name
-        if path.is_symlink() or not path.is_file():
-            raise Failure('missing asset')
-        raw = path.read_bytes()
-        if not raw:
+        raw = bundle[name]
+        if type(raw) is not bytes or not raw:
             raise Failure('empty asset')
         expected[name] = (len(raw), 'sha256:' + hashlib.sha256(raw).hexdigest())
 
@@ -106,9 +107,7 @@ def publish(api, repository, tag, commit, directory):
     if upload != expected_upload:
         raise Failure('invalid upload URL')
     for name in ASSETS:
-        raw = (directory / name).read_bytes()
-        if (len(raw), 'sha256:' + hashlib.sha256(raw).hexdigest()) != expected[name]:
-            raise Failure('local asset changed')
+        raw = bundle[name]
         asset = api.request('POST', upload.split('{', 1)[0] + '?' + urllib.parse.urlencode({'name': name}), raw, 'application/octet-stream')
         if not isinstance(asset, dict) or asset.get('name') != name or asset.get('state') != 'uploaded' or asset.get('size') != len(raw):
             raise Failure('invalid upload response')
@@ -131,19 +130,51 @@ def publish(api, repository, tag, commit, directory):
         raise Failure('invalid publish response')
 
 
+def sign_and_publish(api, repository, tag, commit, directory, workflow, secret_key):
+    """Validate, sign and publish one in-process snapshot; caller enforces gates."""
+    spec = importlib.util.spec_from_file_location('release_validator', Path(__file__).with_name('test-release-assets.py'))
+    validator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(validator)
+    captured = validator.validate_bundle(directory, workflow)
+    manifest = json.loads(captured['release-manifest.json'])
+    if manifest.get('source_commit') != commit or manifest.get('version') != tag:
+        raise Failure('manifest identity mismatch')
+    signed = dict(captured)
+    for name in ('checksums.txt', 'release-manifest.json'):
+        source = validator.release_snapshot.sealed_memfd(captured[name])
+        try:
+            output = os.memfd_create('release-signature', os.MFD_CLOEXEC)
+            try:
+                subprocess.run(['minisign', '-S', '-s', str(secret_key), '-m', f'/proc/self/fd/{source}',
+                                '-x', f'/proc/self/fd/{output}', '-W'], check=True, pass_fds=(source, output))
+                os.lseek(output, 0, os.SEEK_SET)
+                signature = os.read(output, 65537)
+                if not signature or len(signature) > 65536:
+                    raise Failure('invalid signature size')
+                signed[name + '.minisig'] = signature
+            finally:
+                os.close(output)
+        finally:
+            os.close(source)
+    publish(api, repository, tag, commit, signed)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--repository', required=True)
     parser.add_argument('--tag', required=True)
     parser.add_argument('--commit', required=True)
     parser.add_argument('--directory', type=Path, required=True)
+    parser.add_argument('--workflow', type=Path, required=True)
+    parser.add_argument('--secret-key', type=Path, required=True)
     args = parser.parse_args()
     token = os.environ.get('GH_TOKEN')
     if not token:
         raise SystemExit('release_publication_failed')
     try:
-        publish(API(token), args.repository, args.tag, args.commit, args.directory)
-    except (Failure, OSError, ValueError):
+        sign_and_publish(API(token), args.repository, args.tag, args.commit, args.directory,
+                         args.workflow.read_text(), args.secret_key)
+    except (Failure, OSError, ValueError, AssertionError, subprocess.SubprocessError):
         raise SystemExit('release_publication_failed: reconcile release, assets and tag read-only before any retry; do not automatically delete or overwrite') from None
 
 

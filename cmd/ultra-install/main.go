@@ -14,6 +14,20 @@ func main() {
 		)
 		return
 	}
+	if len(args) > 0 && args[0] == "candidate-schema-binding" {
+		if len(args) != 1 {
+			fmt.Fprintln(os.Stderr, "ultra-install: candidate-schema-binding takes no arguments")
+			os.Exit(2)
+		}
+		if err := writeCandidateSchemaBinding(os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "ultra-install: candidate schema binding:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(args) > 0 && args[0] == "clean-reinstall-inspect" {
+		os.Exit(runCleanReinstallInspect(args[1:], os.Stdout, os.Stderr))
+	}
 	if handlePlanSubcommand(args) {
 		return
 	}

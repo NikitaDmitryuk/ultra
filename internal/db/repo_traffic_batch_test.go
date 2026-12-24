@@ -164,7 +164,9 @@ func TestReplayBacklogPreservesPingBlockAndResumesUncertainCommit(t *testing.T) 
 	for i := range total {
 		id := uuid.UUID{14: byte((i + 1) >> 8), 15: byte(i + 1)}
 		b := runtimestate.TrafficBatch{NodeID: state.NodeID(), BatchID: id.String(), CollectedAt: at,
-			Samples: []runtimestate.Sample{{AccountID: account, ExitID: exit, ExitTag: "to-exit-" + exit, UplinkBytes: 2, ChargeTotalBytes: 100}}}
+			Samples: []runtimestate.Sample{
+				{AccountID: account, ExitID: exit, ExitTag: "to-exit-" + exit, UplinkBytes: 2, ChargeTotalBytes: 100},
+			}}
 		if i%64 == 63 {
 			b.Version = runtimestate.TrafficBatchV2
 			b.Samples[0].CollectedAt = at
@@ -199,7 +201,16 @@ func TestReplayBacklogPreservesPingBlockAndResumesUncertainCommit(t *testing.T) 
  (SELECT uplink_bytes FROM traffic_hourly WHERE user_uuid=$4 AND exit_tag='exit-ping-block')`, state.NodeID(), account, exit, user).
 		Scan(&batches, &physical, &charged, &blocked, &blockCharge, &hourly); err != nil ||
 		batches != total || physical != total*2 || charged != 100 || blocked != 12 || blockCharge != 0 || hourly != blocked {
-		t.Fatalf("replay totals: batches=%d physical=%d charged=%d block=%d/%d hourly=%d err=%v", batches, physical, charged, blocked, blockCharge, hourly, err)
+		t.Fatalf(
+			"replay totals: batches=%d physical=%d charged=%d block=%d/%d hourly=%d err=%v",
+			batches,
+			physical,
+			charged,
+			blocked,
+			blockCharge,
+			hourly,
+			err,
+		)
 	}
 }
 
@@ -251,14 +262,22 @@ func TestReplayDeletedPre025ExitRequiresHistoricalBudgetEvidence(t *testing.T) {
 	exec(`INSERT INTO exit_nodes(id,name,address,port,tunnel_uuid) VALUES($1::uuid,'retired static','192.0.2.1',443,$1::text)`, exit)
 	exec(`INSERT INTO exit_traffic_budgets(exit_id,monthly_bytes,source) VALUES($1,1000000,'manual')`, exit)
 	exec(`INSERT INTO traffic_accounts(account_id) VALUES($1)`, account)
-	exec(`INSERT INTO account_exit_usage(account_id,exit_id,period,uplink_bytes,charged_bytes) VALUES($1,$2,$3,11,20)`, account, exit, period)
+	exec(
+		`INSERT INTO account_exit_usage(account_id,exit_id,period,uplink_bytes,charged_bytes) VALUES($1,$2,$3,11,20)`,
+		account,
+		exit,
+		period,
+	)
 	// Capture the positive evidence an operator could retrieve from a pre-delete backup.
 	var historicalScope string
-	if err := d.Pool.QueryRow(ctx, `SELECT source FROM exit_traffic_budgets WHERE exit_id=$1`, exit).Scan(&historicalScope); err != nil || historicalScope != "manual" {
+	if err := d.Pool.QueryRow(ctx, `SELECT source FROM exit_traffic_budgets WHERE exit_id=$1`, exit).Scan(&historicalScope); err != nil ||
+		historicalScope != "manual" {
 		t.Fatalf("historical budget scope: %q %v", historicalScope, err)
 	}
 	b := runtimestate.TrafficBatch{NodeID: state.NodeID(), BatchID: uuid.NewString(), CollectedAt: now,
-		Samples: []runtimestate.Sample{{AccountID: account, ExitID: exit, ExitTag: "to-exit-" + exit, UplinkBytes: 3, ChargeTotalBytes: 30}}}
+		Samples: []runtimestate.Sample{
+			{AccountID: account, ExitID: exit, ExitTag: "to-exit-" + exit, UplinkBytes: 3, ChargeTotalBytes: 30},
+		}}
 	if err := state.AppendBatch(b); err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +315,8 @@ func TestReplayDeletedPre025ExitRequiresHistoricalBudgetEvidence(t *testing.T) {
 	}
 	var up, charged int64
 	if err := d.Pool.QueryRow(ctx, `SELECT uplink_bytes,charged_bytes FROM account_exit_usage WHERE account_id=$1 AND exit_id=$2 AND period=$3`, account, exit, period).
-		Scan(&up, &charged); err != nil || up != 14 || charged != 30 {
+		Scan(&up, &charged); err != nil || up != 14 ||
+		charged != 30 {
 		t.Fatalf("unexpected replay usage %d/%d: %v", up, charged, err)
 	}
 }
@@ -661,7 +681,8 @@ func TestFullCheckpointRestoresOlderDatabaseWithoutIdleLedgerGrowth(t *testing.T
 	for range 3 {
 		checkpoint(true)
 	}
-	if err = d.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM traffic_batches WHERE node_id=$1`, state.NodeID()).Scan(&after); err != nil || after != before+1 {
+	if err = d.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM traffic_batches WHERE node_id=$1`, state.NodeID()).Scan(&after); err != nil ||
+		after != before+1 {
 		t.Fatalf("recovery ledger growth %d -> %d: %v", before, after, err)
 	}
 	var charged, up, down int64

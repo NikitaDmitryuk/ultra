@@ -25,6 +25,8 @@ func handlePlanSubcommand(args []string) bool {
 	switch args[0] {
 	case "replace-production":
 		exitOnErr("production replacement", runProductionReplacement(args[1:], os.Stdout))
+	case "live-exit-ping":
+		exitOnErr("live exit ping", runLiveExitPing(args[1:], os.Stdout))
 	case "manual-update-inventory":
 		exitOnErr("manual update inventory", runManualUpdateInventory(args[1:], os.Stdout))
 	case "manual-update-prepare":
@@ -179,6 +181,7 @@ func runRenderCommand(args []string) {
 		os.Exit(2)
 	}
 	p := readPlanOrExit(*planPath)
+	exitOnErr("exit ping policy", installplan.RequireExitPing(p))
 	ds, err := installplan.RenderDesiredState(p)
 	exitOnErr("render", err)
 	exitOnErr("render mkdir", os.MkdirAll(*out, 0o700))
@@ -214,6 +217,7 @@ func runApplyPlanCommand(args []string) {
 	format := fs.String("format", "human", "human or jsonl")
 	_ = fs.Parse(args)
 	p := readDeploymentOrExit(*planPath, *configPath)
+	exitOnErr("exit ping policy", installplan.RequireExitPing(p))
 	p.AdoptRuntime = *adoptRuntime
 	p.BridgeNative = *bridgeNative
 	if strings.TrimSpace(*secretsPath) != "" {
@@ -239,6 +243,7 @@ func runApplyRemoteCommand(args []string) {
 	format := fs.String("format", "human", "human or jsonl")
 	_ = fs.Parse(args)
 	p := readPlanOrExit(*planPath)
+	exitOnErr("exit ping policy", installplan.RequireExitPing(p))
 	p.AdoptRuntime, p.BridgeNative = *adoptRuntime, *bridgeNative
 	if strings.TrimSpace(*secretsPath) != "" {
 		p.Secrets.EnvFile = *secretsPath

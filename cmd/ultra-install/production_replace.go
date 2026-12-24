@@ -177,15 +177,16 @@ func executeProductionReplacement(
 		return err
 	}
 	finalize := func() error {
-		if err := run("primary-after-bootstrap", check); err != nil {
-			return err
-		}
-		return steps.Checkpoint("completed")
+		return run("primary-after-bootstrap", check)
 	}
 	if steps.Finalize != nil {
-		return steps.Finalize(ctx, finalize)
+		if err := steps.Finalize(ctx, finalize); err != nil {
+			return err
+		}
+	} else if err := finalize(); err != nil {
+		return err
 	}
-	return finalize()
+	return steps.Checkpoint("completed")
 }
 
 func replacementTargets(p *installplan.InstallPlan) ([]replacementTarget, error) {
@@ -330,6 +331,9 @@ func runProductionReplacement(args []string, output io.Writer) (result error) {
 	if err != nil {
 		return errors.New("replacement_config_invalid")
 	}
+	if err = installplan.RequireExitPing(p); err != nil {
+		return fmt.Errorf("replacement_exit_ping_policy: %w", err)
+	}
 	if err = authorizePreservedPrimaryBootstrap(p); err != nil {
 		return err
 	}
@@ -414,9 +418,6 @@ func runProductionReplacement(args []string, output io.Writer) (result error) {
 	if err != nil {
 		return err
 	}
-	if err = observeReplacementPingPolicy(ctx, p); err != nil {
-		return err
-	}
 	if err = validateReplacementTopology(p, before, manifest.DatabaseSchemaMax); err != nil {
 		return err
 	}
@@ -471,6 +472,9 @@ func runProductionReplacement(args []string, output io.Writer) (result error) {
 		PrimarySHA256: digestSHA256(mustReplacementJSON(before)),
 	}
 	ctx, reservation, err := deployansible.ReserveReplacement(ctx, binding, func(previous deployansible.ReplacementReservation) error {
+		if err := checkReplacementPingRecovery(previous.Binding.Workspace); err != nil {
+			return err
+		}
 		return validateReplacementReservationScope(previous, p, scopePlans, before)
 	})
 	if err != nil {
@@ -583,10 +587,7 @@ func runProductionReplacement(args []string, output io.Writer) (result error) {
 			return remote(ctx, target, "clean")
 		},
 		Checkpoint: func(stage string) error {
-			if _, err := fmt.Fprintln(output, "replace-production: "+stage); err != nil {
-				return err
-			}
-			return replaceUpgradeMetadata(
+			if err := replaceUpgradeMetadata(
 				filepath.Join(*state, "stage.json"),
 				mustReplacementJSON(
 					map[string]string{
@@ -595,7 +596,11 @@ func runProductionReplacement(args []string, output io.Writer) (result error) {
 						"manifest_sha256": *manifestSHA,
 					},
 				),
-			)
+			); err != nil {
+				return err
+			}
+			_, err := fmt.Fprintln(output, "replace-production: "+stage)
+			return err
 		},
 		RetireJournal: func() error {
 			return removeProductionReplacementJournal(journal)

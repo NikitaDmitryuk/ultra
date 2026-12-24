@@ -15,6 +15,7 @@ else:
 // specs/environment leave their hosts. Strict SSH is tested before any fence.
 const replacementPingCaptureProgram = replacementPingInstallerDefinitions + `import os,sys,json,stat,pwd,subprocess,tempfile,ipaddress,re
 from pathlib import Path
+` + sshPinProbeProgram + `
 def need(v,c):
  if not v:raise ValueError(c)
 def safe(p,private=False):
@@ -42,16 +43,21 @@ for n in r['nodes']:
  for candidate_index,candidate in enumerate(candidates):
   with tempfile.NamedTemporaryFile(mode='w+',prefix='ultra-exit-ping-pins-') as f:
    f.write(candidate);f.flush()
-   q=subprocess.run(['ssh-keygen','-F',n['address'],'-f',f.name],capture_output=True,text=True,timeout=5)
-   lines=[line for line in q.stdout.splitlines() if line and not line.startswith('#')]
-   need(q.returncode in (0,1),'exit_ping_host_pin_lookup_failed')
-   if q.returncode or not lines:
-    need(not (operation_exists and candidate_index==0),'exit_ping_verified_host_pin_unavailable')
-    continue
-   # Never promote a wildcard/CA/global match into host-bound trust.
-   need(not any(len(line.split())<3 or (not line.split()[0].startswith('|1|') and line.split()[0] not in (n['address'],'['+n['address']+']:22')) for line in lines),'exit_ping_ambiguous_host_pin')
-   keys={tuple(line.split()[1:3]) for line in lines}
-   sources.append((keys,'\n'.join(lines)+'\n'))
+   groups=[]
+   for host in (n['address'],'['+n['address']+']:22'):
+    q=subprocess.run(['ssh-keygen','-F',host,'-f',f.name],capture_output=True,text=True,timeout=5)
+    lines=[line for line in q.stdout.splitlines() if line and not line.startswith('#')]
+    need(q.returncode in (0,1) and not q.stderr and (q.returncode==0)==bool(lines) and len(lines)==pin_probe(f.name,host),'exit_ping_host_pin_lookup_failed')
+    if q.returncode:continue
+    need(bool(lines) and not any(len(line.split())<3 or (not line.split()[0].startswith('|1|') and line.split()[0]!=host) for line in lines),'exit_ping_ambiguous_host_pin')
+    validate_pin_entries(lines)
+    groups.append([line.split() for line in lines])
+   if not groups:
+     need(not (operation_exists and candidate_index==0),'exit_ping_verified_host_pin_unavailable')
+     continue
+   keys={tuple(entry[1:3]) for entry in groups[0]}
+   need(all({tuple(entry[1:3]) for entry in group}==keys for group in groups),'exit_ping_ambiguous_host_pin')
+   sources.append((keys,''.join(n['address']+' '+' '.join(entry[1:])+'\n' for entry in groups[0])))
  need(not sources or all(keys==sources[0][0] for keys,_ in sources),'exit_ping_ambiguous_host_pin')
  if sources:
   exact=sources[0][1]

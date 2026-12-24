@@ -1,0 +1,75 @@
+---
+- name: Stage clean reinstall relay inputs locally only
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Validate pinned input digests
+      ansible.builtin.assert:
+        that:
+          - clean_relay_binary_sha256 is match('^[a-f0-9]{64}$')
+          - clean_relay_spec_sha256 is match('^[a-f0-9]{64}$')
+    - name: Inspect pinned inputs
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+        checksum_algorithm: sha256
+        follow: false
+      loop:
+        - { path: "{{ clean_relay_binary }}", digest: "{{ clean_relay_binary_sha256 }}" }
+        - { path: "{{ clean_relay_spec }}", digest: "{{ clean_relay_spec_sha256 }}" }
+      register: clean_inputs
+      no_log: true
+    - name: Require regular pinned inputs
+      ansible.builtin.assert:
+        that:
+          - item.stat.isreg | default(false)
+          - not (item.stat.islnk | default(false))
+          - item.stat.checksum | default('') == item.item.digest
+      loop: "{{ clean_inputs.results }}"
+      no_log: true
+    - name: Create private local staging directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: ultra-clean-stage-
+      register: clean_stage
+    - name: Copy and verify staged inputs
+      block:
+        - name: Copy pinned inputs into staging
+          ansible.builtin.copy:
+            src: "{{ item.path }}"
+            dest: "{{ clean_stage.path }}/{{ item.name }}"
+            mode: "{{ item.mode }}"
+          loop:
+            - { path: "{{ clean_relay_binary }}", name: relay, mode: '0700', digest: "{{ clean_relay_binary_sha256 }}" }
+            - { path: "{{ clean_relay_spec }}", name: spec.json, mode: '0600', digest: "{{ clean_relay_spec_sha256 }}" }
+          no_log: true
+          diff: false
+        - name: Inspect staged inputs
+          ansible.builtin.stat:
+            path: "{{ clean_stage.path }}/{{ item.name }}"
+            checksum_algorithm: sha256
+            follow: false
+          loop:
+            - { name: relay, digest: "{{ clean_relay_binary_sha256 }}" }
+            - { name: spec.json, digest: "{{ clean_relay_spec_sha256 }}" }
+          register: clean_staged_inputs
+          no_log: true
+        - name: Require staged input digests
+          ansible.builtin.assert:
+            that:
+              - item.stat.isreg | default(false)
+              - item.stat.checksum | default('') == item.item.digest
+          loop: "{{ clean_staged_inputs.results }}"
+          no_log: true
+      rescue:
+        - name: Remove incomplete staging directory
+          ansible.builtin.file:
+            path: "{{ clean_stage.path }}"
+            state: absent
+        - name: Report staging failure
+          ansible.builtin.fail:
+            msg: clean_reinstall_local_staging_failed
+    - name: Report local staging directory
+      ansible.builtin.debug:
+        msg: "Local staging only; no installation or activation: {{ clean_stage.path }}"

@@ -24,6 +24,9 @@ class OperationMappingTests(unittest.TestCase):
             'commit-release.yml', 'publish-release.yml', 'verify-release.yml',
         }
         current = {path.name for path in (SOURCE / 'playbooks').glob('*.yml')}
+        # Local synthetic staging is intentionally not a controller operation.
+        self.assertIn('clean-reinstall-stage.yml', current)
+        current.remove('clean-reinstall-stage.yml')
         self.assertFalse(retired & current, 'retired runtime playbooks must not be shipped')
         self.assertEqual(selected, current)
         for operation in ('upgrade', 'rollback', 'commit-release',

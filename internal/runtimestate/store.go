@@ -155,7 +155,8 @@ func (b TrafficBatch) Validate() error {
 		return errors.New("invalid traffic batch envelope")
 	}
 	for _, s := range b.Samples {
-		if s.AccountID == "" || strings.HasPrefix(s.ExitID, "@pool:") || strings.ContainsRune(s.ExitID, 0) || strings.ContainsRune(s.ExitTag, 0) ||
+		if s.AccountID == "" || strings.HasPrefix(s.ExitID, "@pool:") || strings.ContainsRune(s.ExitID, 0) ||
+			strings.ContainsRune(s.ExitTag, 0) ||
 			s.UplinkBytes < 0 ||
 			s.DownlinkBytes < 0 ||
 			s.ChargeTotalBytes < 0 {

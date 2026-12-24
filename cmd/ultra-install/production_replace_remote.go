@@ -307,11 +307,72 @@ def fence_admit_unit(name,properties,cgroup_pids,managed):
  return True
 `
 
+// Read-only evidence for a future fence. Two matching observations do not
+// prevent a later start; callers must not treat this as a durable fence.
+const replacementFenceSnapshotDefinitions = replacementFenceAdmissionDefinitions + `
+fence_fields=('LoadState','ActiveState','SubState','MainPID','ControlPID','ControlGroup','Job',
+ 'ExecStop','ExecStopPost','KillMode','Requires','Requisite','BindsTo','PartOf',
+ 'Conflicts','RequiredBy','RequisiteOf','BoundBy','ConsistsOf','ConflictedBy','TriggeredBy','Triggers','FragmentPath','DropInPaths')
+def fence_systemd_snapshot(name):
+ try:
+  result=subprocess.run(['systemctl','show',name,'--all','--property='+','.join(fence_fields)],capture_output=True,text=True,timeout=15)
+  if result.returncode not in (0,1):raise ValueError()
+  rows=result.stdout.splitlines();properties={}
+  for row in rows:
+   key,sep,value=row.partition('=')
+   if not sep or key not in fence_fields or key in properties:raise ValueError()
+   properties[key]=value
+  if set(properties)!=set(fence_fields) or (result.returncode and properties['LoadState'] not in ('not-found','masked')):raise ValueError()
+  return properties
+ except (OSError,subprocess.SubprocessError,ValueError):raise ValueError('replacement_fence_properties_unavailable') from None
+
+def fence_cgroup_empty(name,root='/sys/fs/cgroup',mountinfo='/proc/self/mountinfo',allow_absent=False):
+ # Only the unified hierarchy mounted at its root can prove the expected path.
+ try:
+  with open(mountinfo,'r') as f:lines=f.read().splitlines()
+  matches=[]
+  for line in lines:
+   fields=line.split();i=fields.index('-')
+   if len(fields)<i+4:raise ValueError()
+   if fields[4]==root:matches.append((fields[3],fields[i+1]))
+   elif fields[4].startswith(root.rstrip('/')+'/'):raise ValueError()
+  if matches!=[('/','cgroup2')]:raise ValueError()
+  if not re.fullmatch(r'ultra-[A-Za-z0-9_.@-]+\.(?:service|socket|timer|path)',name):raise ValueError()
+  base=Path(root)
+  for p in (base,base/'system.slice'):
+   s=p.lstat()
+   if not stat.S_ISDIR(s.st_mode) or stat.S_ISLNK(s.st_mode):raise ValueError()
+  group=base/'system.slice'/name
+  try:s=group.lstat()
+  except FileNotFoundError:
+   if allow_absent:return []
+   raise ValueError() from None
+  if not stat.S_ISDIR(s.st_mode) or stat.S_ISLNK(s.st_mode):raise ValueError()
+  events=(group/'cgroup.events').read_text().splitlines()
+  values={}
+  for line in events:
+   fields=line.split()
+   if len(fields)!=2 or fields[0] in values or not fields[1].isdigit():raise ValueError()
+   values[fields[0]]=fields[1]
+  if values.get('populated')!='0':raise ValueError()
+  return []
+ except (OSError,ValueError,IndexError):raise ValueError('replacement_fence_cgroup_unavailable') from None
+
+def fence_snapshot_admit(name,managed):
+ before=fence_systemd_snapshot(name)
+ pids=fence_cgroup_empty(name,allow_absent=before['ControlGroup']=='')
+ fence_admit_unit(name,before,pids,managed)
+ after=fence_systemd_snapshot(name)
+ if before!=after:raise ValueError('replacement_fence_snapshot_changed')
+ fence_cgroup_empty(name,allow_absent=after['ControlGroup']=='')
+ return before
+`
+
 // Runs over the same pinned root SSH transport as the read-only discovery.
 // No PostgreSQL paths, services, binaries or processes enter this allowlist.
 const replacementHostProgram = `import os,sys,json,re,stat,subprocess,signal,time,shutil,hashlib,ipaddress,fcntl,pwd,tempfile,ctypes
 from pathlib import Path
-` + replacementMountDefinitions + replacementDropinDefinitions + `
+` + replacementMountDefinitions + replacementDropinDefinitions + replacementFenceSnapshotDefinitions + `
 mode,role,binding,primary,routes,retained_bridge=sys.argv[1:]
 def need(value,code):
  if not value:raise ValueError(code)

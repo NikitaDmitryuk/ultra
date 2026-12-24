@@ -3,7 +3,9 @@
 import argparse
 import errno
 import hashlib
+import gzip
 import importlib.util
+import io
 import json
 import os
 import fcntl
@@ -28,6 +30,10 @@ _release_spec.loader.exec_module(release_builder)
 _bundle_spec = importlib.util.spec_from_file_location('ansible_bundle', ROOT / 'scripts/build-ansible-bundle.py')
 ansible_bundle = importlib.util.module_from_spec(_bundle_spec)
 _bundle_spec.loader.exec_module(ansible_bundle)
+
+_snapshot_spec = importlib.util.spec_from_file_location('release_snapshot', ROOT / 'scripts/release-snapshot.py')
+release_snapshot = importlib.util.module_from_spec(_snapshot_spec)
+_snapshot_spec.loader.exec_module(release_snapshot)
 
 
 def release_inventory(makefile):
@@ -58,17 +64,49 @@ def assert_publication(workflow, manifest, checksums):
         raise AssertionError('release assets not published: ' + ', '.join(sorted(missing)))
 
 
-def archive_files(path):
-    with tarfile.open(path, 'r:gz') as archive:
-        result = {}
-        for member in archive.getmembers():
-            name = member.name.removeprefix('./')
-            if member.isdir():
-                continue
-            if not member.isfile() or name.startswith('/') or '..' in Path(name).parts or name in result:
-                raise AssertionError('unsafe or duplicate archive entry: ' + member.name)
-            result[name] = archive.extractfile(member).read()
-        return result
+def inspect_archive(raw, *, max_unpacked=1024 * 1024 * 1024,
+                    max_tar=2 * 1024 * 1024 * 1024, max_entries=100000):
+    """Inspect an immutable gzip archive with limits on both payload and tar stream."""
+    if not isinstance(raw, bytes):
+        raise TypeError('archive input must be immutable bytes')
+    result, seen = {}, set()
+    total = 0
+
+    class BoundedReader:
+        def __init__(self, stream):
+            self.stream = stream
+            self.count = 0
+
+        def read(self, size=-1):
+            remaining = max_tar - self.count
+            data = self.stream.read(min(size, remaining + 1) if size >= 0 else remaining + 1)
+            self.count += len(data)
+            if self.count > max_tar:
+                raise ValueError('archive tar stream exceeds limit')
+            return data
+
+    with gzip.GzipFile(fileobj=io.BytesIO(raw), mode='rb') as compressed:
+        stream = BoundedReader(compressed)
+        with tarfile.open(fileobj=stream, mode='r|', bufsize=512) as archive:
+            for member in archive:
+                name = member.name.removeprefix('./').rstrip('/')
+                canonical = Path(name).as_posix()
+                if (not name or name.startswith('/') or '..' in Path(name).parts
+                        or canonical in seen or not (member.isdir() or member.isfile())):
+                    raise ValueError('unsafe or duplicate archive entry: ' + member.name)
+                seen.add(canonical)
+                if len(seen) > max_entries:
+                    raise ValueError('archive entry count exceeds limit')
+                if member.isdir():
+                    continue
+                total += member.size
+                if total > max_unpacked:
+                    raise ValueError('archive unpacked size exceeds limit')
+                result[name] = archive.extractfile(member).read()
+        while chunk := stream.read(1024 * 1024):
+            if chunk.strip(b'\0'):
+                raise ValueError('unexpected data after archive end')
+    return result
 
 
 def highest_migration_version():
@@ -81,12 +119,14 @@ def highest_migration_version():
     return max(versions)
 
 
-def validate_bundle(directory, workflow):
-    """Inspect actual build output without executing downloaded binaries or wheels."""
+def validate_manifest_subset(bundle, workflow):
+    """Validate manifest and checksums against captured immutable asset bytes only."""
     if not __debug__:
         raise RuntimeError('release validation requires assertions enabled')
-    manifest = json.loads((directory / 'release-manifest.json').read_text())
-    checksums = (directory / 'checksums.txt').read_text()
+    if type(bundle['release-manifest.json']) is not bytes or type(bundle['checksums.txt']) is not bytes:
+        raise TypeError('manifest and checksums must be immutable bytes')
+    manifest = json.loads(bundle['release-manifest.json'])
+    checksums = bundle['checksums.txt'].decode()
     expected = set(release_inventory((ROOT / 'Makefile').read_text())) | {'checksums.txt'}
     rows = manifest['assets']
     assert len(expected) == 15 and len(rows) == 15 and {row['name'] for row in rows} == expected, 'complete 15-asset manifest required'
@@ -101,18 +141,36 @@ def validate_bundle(directory, workflow):
         checksum_rows[match[2]] = match[1]
     assert set(checksum_rows) == expected - {'checksums.txt'}, 'incomplete checksum inventory'
     for row in rows:
-        raw = (directory / row['name']).read_bytes()
+        raw = bundle[row['name']]
+        if type(raw) is not bytes:
+            raise TypeError('asset input must be immutable bytes')
         digest = hashlib.sha256(raw).hexdigest()
         assert raw and row['size'] == len(raw) and row['sha256'] == digest, 'manifest mismatch: ' + row['name']
         if row['name'] != 'checksums.txt':
             assert checksum_rows[row['name']] == digest, 'checksum mismatch: ' + row['name']
+
+
+def validate_bundle(directory, workflow):
+    """Inspect actual build output without executing downloaded binaries or wheels."""
+    if not __debug__:
+        raise RuntimeError('release validation requires assertions enabled')
+    names = set(release_inventory((ROOT / 'Makefile').read_text())) | {'checksums.txt', 'release-manifest.json'}
+    bundle = release_snapshot.capture_bundle(directory, names=names,
+        max_file_bytes=1024 * 1024 * 1024, max_total_bytes=2 * 1024 * 1024 * 1024,
+        max_files=20)
+    validate_captured_bundle(bundle, workflow)
+    return bundle
+
+
+def validate_captured_bundle(bundle, workflow):
+    """Validate every release asset against the same captured bytes."""
+    validate_manifest_subset(bundle, workflow)
     for architecture, machine in [('amd64', 62), ('arm64', 183)]:
         for application in ['install', 'relay', 'bot', 'client']:
             name = 'ultra-' + application + '-linux-' + architecture
-            with (directory / name).open('rb') as binary:
-                header = binary.read(20)
+            header = bundle[name][:20]
             assert header[:6] == b'\x7fELF\x02\x01' and int.from_bytes(header[18:20], 'little') == machine, 'wrong ELF architecture: ' + name
-        runtime = archive_files(directory / ('ultra-ansible-runtime-linux-' + architecture + '.tar.gz'))
+        runtime = inspect_archive(bundle['ultra-ansible-runtime-linux-' + architecture + '.tar.gz'])
         pins = (ROOT / 'deploy/ansible/requirements.txt').read_text().splitlines()
         locked = runtime.pop('requirements.lock').decode().splitlines()
         assert [line.split(' --hash=', 1)[0] for line in locked] == pins, 'runtime pins differ from source'
@@ -129,7 +187,7 @@ def validate_bundle(directory, workflow):
             assert set(re.findall(r' --hash=sha256:([0-9a-f]{64})', line)) == {hashlib.sha256(runtime[name]).hexdigest() for name in wheels}, 'runtime lock contains missing wheels'
             for python in [312, 313, 314]:
                 assert any('-none-any.whl' in name or '-cp' + str(python) + '-' in name or re.search(r'-cp(\d+)-abi3-', name) and int(re.search(r'-cp(\d+)-abi3-', name)[1]) <= python for name in wheels), 'wheel missing for Python ' + str(python) + ': ' + package
-    ansible = archive_files(directory / 'ultra-ansible.tar.gz')
+    ansible = inspect_archive(bundle['ultra-ansible.tar.gz'])
     assert {'ansible.cfg', 'requirements.txt', 'controller.py', 'playbooks/bootstrap.yml', 'playbooks/bootstrap-automation.yml'} <= ansible.keys(), 'incomplete Ansible sources'
     expected_ansible = {path.relative_to(ROOT / 'deploy/ansible').as_posix() for path in (ROOT / 'deploy/ansible').rglob('*') if path.is_file() and '__pycache__' not in path.parts and path.suffix != '.pyc' and (path.relative_to(ROOT / 'deploy/ansible').parts[0] in ['playbooks', 'roles', 'library', 'callback_plugins', 'module_utils', 'files'] or path.name in ['ansible.cfg', 'requirements.txt', 'controller.py'])}
     age_assets = ansible_bundle.bundled_age()
@@ -140,7 +198,7 @@ def validate_bundle(directory, workflow):
             continue
         source = ROOT / 'deploy/ansible' / name
         assert source.is_file() and source.read_bytes() == raw, 'Ansible archive differs from source: ' + name
-    recovery = archive_files(directory / 'ultra-recovery.tar.gz')
+    recovery = inspect_archive(bundle['ultra-recovery.tar.gz'])
     recovery_sources = [path for path in (ROOT / 'deploy/recovery').iterdir()
                         if (path.suffix in ['.py', '.service', '.timer'] or path.name == 'ssh_policy.json')
                         and not path.name.startswith(('test_', 'vm_', 'test-'))]
@@ -149,8 +207,44 @@ def validate_bundle(directory, workflow):
     assert set(recovery) == required_recovery, 'incomplete recovery tools'
     for name, raw in recovery.items():
         assert (ROOT / 'deploy/recovery' / name).read_bytes() == raw, 'recovery archive differs from source: ' + name
-    assert (directory / 'mobile-bootstrap.sh').read_bytes() == (ROOT / 'deploy/mobile-bootstrap.sh').read_bytes(), 'mobile bootstrap differs from source'
-    assert (directory / 'ssh-direct-socket.py').read_bytes() == (ROOT / 'scripts/ssh-direct-socket.py').read_bytes(), 'direct SSH helper differs from source'
+    assert bundle['mobile-bootstrap.sh'] == (ROOT / 'deploy/mobile-bootstrap.sh').read_bytes(), 'mobile bootstrap differs from source'
+    assert bundle['ssh-direct-socket.py'] == (ROOT / 'scripts/ssh-direct-socket.py').read_bytes(), 'direct SSH helper differs from source'
+
+
+class ArchiveInspector(unittest.TestCase):
+    @staticmethod
+    def make_archive(entries):
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode='w:gz') as archive:
+            for name, data in entries:
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+        return output.getvalue()
+
+    def test_immutable_input_and_valid_files(self):
+        raw = self.make_archive([('./one', b'abc'), ('dir/two', b'd')])
+        self.assertEqual(inspect_archive(raw), {'one': b'abc', 'dir/two': b'd'})
+        with self.assertRaises(TypeError):
+            inspect_archive(bytearray(raw))
+
+    def test_unsafe_and_duplicate_paths(self):
+        for names in [('../escape',), ('/absolute',), ('one', './one'), ('a/b', 'a/./b')]:
+            with self.subTest(names=names), self.assertRaises(ValueError):
+                inspect_archive(self.make_archive([(name, b'x') for name in names]))
+
+    def test_bounded_payload_stream_and_entries(self):
+        raw = self.make_archive([('one', b'abc'), ('two', b'def')])
+        for options in [dict(max_unpacked=5), dict(max_tar=512), dict(max_entries=1)]:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                inspect_archive(raw, **options)
+
+    def test_malformed_archive(self):
+        raw = self.make_archive([('one', b'abc')])
+        trailing = gzip.compress(gzip.decompress(raw) + gzip.decompress(raw))
+        for bad in [b'not gzip', raw[:-4], gzip.compress(b'not a tar archive'), trailing]:
+            with self.subTest(bad=bad[:12]), self.assertRaises((ValueError, OSError, EOFError, tarfile.TarError)):
+                inspect_archive(bad)
 
 
 class ReleaseBuilderProvenance(unittest.TestCase):
@@ -542,6 +636,40 @@ m.publish(*map(pathlib.Path,sys.argv[2:]))
         error, message = ((AssertionError, 'wrong ELF architecture') if __debug__ else
                           (RuntimeError, 'release validation requires assertions enabled'))
         with self.assertRaisesRegex(error, message):
+            validate_bundle(self.directory, self.workflow)
+
+    def test_manifest_subset_uses_captured_bytes_after_replacement(self):
+        spec = importlib.util.spec_from_file_location('release_snapshot', ROOT / 'scripts/release-snapshot.py')
+        snapshot = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(snapshot)
+        captured = snapshot.capture_bundle(self.directory, max_file_bytes=1024 * 1024,
+                                           max_total_bytes=4 * 1024 * 1024, max_files=20)
+        for name in (self.names[0], 'checksums.txt', 'release-manifest.json'):
+            path = self.directory / name
+            path.unlink()
+            path.write_bytes(b'replacement')
+        validate_manifest_subset(captured, self.workflow)
+        altered = dict(captured)
+        altered[self.names[0]] = b'replacement'
+        with self.assertRaisesRegex(AssertionError, 'manifest mismatch'):
+            validate_manifest_subset(altered, self.workflow)
+        altered = dict(captured)
+        altered['checksums.txt'] = bytearray(altered['checksums.txt'])
+        with self.assertRaises(TypeError):
+            validate_manifest_subset(altered, self.workflow)
+
+    def test_bundle_validation_never_reopens_assets_after_capture(self):
+        captured = release_snapshot.capture_bundle(self.directory, max_file_bytes=1024 * 1024,
+                                                   max_total_bytes=4 * 1024 * 1024, max_files=20)
+        original = validate_captured_bundle
+        def replace_then_validate(bundle, workflow):
+            for name in captured:
+                (self.directory / name).unlink()
+            self.assertIs(bundle, captured)
+            with self.assertRaisesRegex(AssertionError, 'wrong ELF architecture'):
+                original(bundle, workflow)
+        with patch.object(release_snapshot, 'capture_bundle', return_value=captured), \
+             patch(__name__ + '.validate_captured_bundle', side_effect=replace_then_validate):
             validate_bundle(self.directory, self.workflow)
 
     def test_migration_manifest_uses_validated_embedded_catalog(self):

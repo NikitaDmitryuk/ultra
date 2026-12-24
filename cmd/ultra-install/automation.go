@@ -76,6 +76,9 @@ func runAutomationCommand(action string, args []string) {
 		return
 	}
 	p := readDeploymentForOperationOrExit(*plan, *configPath, action == "status")
+	if action == "bootstrap" {
+		exitOnErr("exit ping policy", installplan.RequireExitPing(p))
+	}
 	if *preservePrimary {
 		if err := authorizePreservedPrimaryBootstrap(p); err != nil {
 			exitOnErr("preserved primary authorization", err)
@@ -133,7 +136,7 @@ func runAutomationCommand(action string, args []string) {
 			return
 		}
 	}
-	applyPlanN(p, "human")
+	applyPlanN(p, "human", *stageExitPing)
 }
 
 func verifyProductionCandidateRelease(releaseDir, sourceCommit, version, manifestSHA, executable string) (*automationRelease, error) {

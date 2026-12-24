@@ -70,40 +70,24 @@ func TestReplacementPingPlanningCoverageAndCompatibility(t *testing.T) {
 		})
 	}
 	p.Features.HappExitPing = nil
-	if r, err := planReplacementPing(p, replacementPrimary{}, "", ""); err != nil || r != nil {
-		t.Fatal("disabled feature changed historical replacement")
+	if _, err := planReplacementPing(p, replacementPrimary{}, "", ""); err == nil {
+		t.Fatal("replacement accepted missing required ping policy")
 	}
 }
 
-func TestReplacementPingEffectivePolicy(t *testing.T) {
-	yes, no := true, false
+func TestReplacementDesiredPingIgnoresHistoricalDisabledState(t *testing.T) {
 	provider := "fixture-provider"
-	for _, tc := range []struct {
-		name                                               string
-		publication, dataplane                             *bool
-		installedPublication, installedExit, valid, wanted bool
-	}{
-		{"omitted disabled", nil, nil, false, false, true, false},
-		{"omitted published requires explicit", nil, nil, true, true, false, false},
-		{"explicit false rollback", &no, nil, true, true, true, false},
-		{"dataplane inherits", &yes, nil, false, true, true, true},
-		{"explicit true", &yes, &yes, false, false, true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := &installplan.InstallPlan{
-				Features: installplan.FeatureConfig{HappExitPing: tc.publication, ExitPing: tc.dataplane, HappProviderID: &provider},
-			}
-			err := resolveReplacementPingPolicy(p, tc.installedExit, tc.installedPublication)
-			if (err == nil) != tc.valid {
-				t.Fatalf("policy %v", err)
-			}
-			if tc.valid && replacementPingRequested(p) != tc.wanted {
-				t.Fatal("effective publication changed")
-			}
-			if tc.name == "dataplane inherits" && (p.Features.ExitPing == nil || !*p.Features.ExitPing) {
-				t.Fatal("inherited dataplane lost")
-			}
-		})
+	p := &installplan.InstallPlan{Features: installplan.FeatureConfig{HappProviderID: &provider}}
+	if err := installplan.RequireExitPing(p); err != nil {
+		t.Fatal(err)
+	}
+	if !replacementPingRequested(p) || p.Features.ExitPing == nil || !*p.Features.ExitPing {
+		t.Fatal("replacement did not enable desired policy")
+	}
+	no := false
+	p.Features.HappExitPing = &no
+	if err := installplan.RequireExitPing(p); err == nil {
+		t.Fatal("replacement accepted explicit disabled policy")
 	}
 }
 
@@ -249,7 +233,8 @@ if mode in ('same-keys','conflicting-keys','extra-key','empty-operation'):
 def run(args,**kwargs):
  calls.append(args)
  if args[0]=='ssh-keygen':
-  content=Path(args[-1]).read_text();return types.SimpleNamespace(returncode=0 if content else 1,stdout=content)
+  if args[1]=='-l':return types.SimpleNamespace(returncode=0,stdout='',stderr='')
+  content=Path(args[-1]).read_text() if args[2]==address else '';return types.SimpleNamespace(returncode=0 if content else 1,stdout=content,stderr='')
  assert args[0]=='ssh' and 'StrictHostKeyChecking=yes' in args and 'UpdateHostKeys=no' in args and 'GlobalKnownHostsFile=/dev/null' in args
  assert not any('accept-new' in a or 'Checking=no' in a for a in args)
  return types.SimpleNamespace(returncode=1 if mode=='bad-ssh' else 0)

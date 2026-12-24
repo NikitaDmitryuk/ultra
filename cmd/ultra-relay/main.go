@@ -146,7 +146,11 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		if err := drainJournal(ctx, spec, *runtimeState); err != nil {
-			log.Error("journal drain failed; keep relay stopped and retain the journal", "deadline_exceeded", errors.Is(err, context.DeadlineExceeded))
+			log.Error(
+				"journal drain failed; keep relay stopped and retain the journal",
+				"deadline_exceeded",
+				errors.Is(err, context.DeadlineExceeded),
+			)
 			os.Exit(1)
 		}
 		log.Info("journal drained and committed; retain the state file for compatible upgrades")

@@ -25,7 +25,11 @@ func TestPingBlockCheckpoint(t *testing.T) {
 			account := uuid.NewString()
 			var meter XrayInstance = &measuredStub{next: map[string]map[string][2]int64{account: {"exit-ping-block": {1, 2}}}}
 			if bucketed {
-				meter = &bucketMeasuredStub{values: map[string]map[string]map[time.Time][2]int64{account: {"exit-ping-block": {time.Now().UTC().Truncate(time.Hour): {1, 2}}}}}
+				meter = &bucketMeasuredStub{
+					values: map[string]map[string]map[time.Time][2]int64{
+						account: {"exit-ping-block": {time.Now().UTC().Truncate(time.Hour): {1, 2}}},
+					},
+				}
 			}
 			if err := NewDurable(meter, nil, state, nil).Checkpoint(context.Background()); err != nil {
 				t.Fatal(err)

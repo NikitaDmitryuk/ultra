@@ -63,7 +63,15 @@ func Doctor(ctx context.Context, p *InstallPlan, opts DoctorOptions) DoctorRepor
 	}
 	if opts.DialTCP != nil {
 		if p.Bridge.ReuseSpec {
-			issues = append(issues, Issue{Severity: SeverityWarning, Code: CodeBridgeIngressUnknown, Node: "bridge", Message: "reused bridge public VPN endpoint is unknown; reachability was not checked"})
+			issues = append(
+				issues,
+				Issue{
+					Severity: SeverityWarning,
+					Code:     CodeBridgeIngressUnknown,
+					Node:     "bridge",
+					Message:  "reused bridge public VPN endpoint is unknown; reachability was not checked",
+				},
+			)
 		} else if p.Automation != nil && p.Automation.Ingress != nil {
 			bridgePort := 443
 			if err := opts.DialTCP(ctx, p.Bridge.Address, bridgePort); err != nil {

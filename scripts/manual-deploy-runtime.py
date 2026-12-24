@@ -82,7 +82,9 @@ def main():
     parser.add_argument('--output', required=True)
     arguments = parser.parse_args()
     offline = os.environ.get('ULTRA_VERIFIED_RUNTIME_DIR')
-    if offline:
+    if os.environ.get('ULTRA_BUILD_OFFLINE') == '1':
+        subprocess.run([sys.executable, str(ROOT / 'scripts/build-ansible-runtime.py'), '--architecture', arguments.architecture, '--output', arguments.output], check=True)
+    elif offline:
         directory = Path(offline)
         validate_pair(directory, ROOT / 'deploy/ansible/requirements.txt')
         output = Path(arguments.output)

@@ -191,6 +191,10 @@ ansible-dist:
 	python3 scripts/build-release.py --ansible-only
 
 test-ansible:
+	python3 scripts/test-build-release-offline.py
+	python3 scripts/test-clean-reinstall-ansible.py
+	python3 scripts/test-clean-reinstall-stage.py
+	python3 scripts/test-clean-reinstall-fail-closed.py
 	python3 scripts/generate-ansible-ssh-policy.py --check
 	python3 scripts/test-ansible-ssh-policy.py
 	python3 scripts/test-bridge-cpu-weight.py
@@ -236,7 +240,8 @@ test-replacement-ssh:
 # every configured non-DB host while preserving the PostgreSQL primary.
 .PHONY: deploy deploy-build test-manual-deploy
 deploy:
-	python3 scripts/manual-deploy.py $(if $(INSTALL_CONFIG),--config "$(INSTALL_CONFIG)",) $(if $(filter 1,$(RECOVER_VPN_WITHOUT_HAPP_PING)),--recover-vpn-without-happ-ping,)
+	$(if $(filter-out 0,$(strip $(RECOVER_VPN_WITHOUT_HAPP_PING))),$(error RECOVER_VPN_WITHOUT_HAPP_PING is no longer supported; Happ ping is mandatory),)
+	python3 scripts/manual-deploy.py $(if $(INSTALL_CONFIG),--config "$(INSTALL_CONFIG)",)
 
 deploy-build:
 	python3 scripts/manual-deploy.py --build-only

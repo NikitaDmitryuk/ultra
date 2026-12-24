@@ -100,8 +100,16 @@ func TestSubscriptionQuotaRuntimeFailureIsNotExhaustion(t *testing.T) {
 		t.Fatal("missing exit runtime limit must be reported as unavailable")
 	}
 	checkUnknown()
-	limits = append(limits,
-		runtimestate.QuotaLimit{AccountID: owner, ExitID: exit, PoolScope: "vultr", Period: period, LimitBytes: 0, ExpiresAt: now.Add(time.Hour)},
+	limits = append(
+		limits,
+		runtimestate.QuotaLimit{
+			AccountID:  owner,
+			ExitID:     exit,
+			PoolScope:  "vultr",
+			Period:     period,
+			LimitBytes: 0,
+			ExpiresAt:  now.Add(time.Hour),
+		},
 		runtimestate.QuotaLimit{ExitID: exit, PoolScope: "vultr", Period: period, LimitBytes: 800, ExpiresAt: now.Add(time.Hour)},
 	)
 	if err := state.SetQuotaLimits(limits); err != nil {

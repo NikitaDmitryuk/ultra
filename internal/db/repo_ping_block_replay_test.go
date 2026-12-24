@@ -18,7 +18,15 @@ func TestPingBlockReplay(t *testing.T) {
 	if _, err := d.Pool.Exec(ctx, `INSERT INTO quota_exit_membership VALUES ($1,'vultr')`, uuid.NewString()); err != nil {
 		t.Fatal(err)
 	}
-	b := runtimestate.TrafficBatch{Version: 1, NodeID: uuid.NewString(), BatchID: uuid.NewString(), CollectedAt: time.Now().UTC(), Samples: []runtimestate.Sample{{AccountID: uuid.NewString(), ExitID: "exit-ping-block", ExitTag: "exit-ping-block", UplinkBytes: 10}}}
+	b := runtimestate.TrafficBatch{
+		Version:     1,
+		NodeID:      uuid.NewString(),
+		BatchID:     uuid.NewString(),
+		CollectedAt: time.Now().UTC(),
+		Samples: []runtimestate.Sample{
+			{AccountID: uuid.NewString(), ExitID: "exit-ping-block", ExitTag: "exit-ping-block", UplinkBytes: 10},
+		},
+	}
 	raw, err := json.Marshal(b)
 	if err != nil {
 		t.Fatal(err)
@@ -37,15 +45,19 @@ func TestPingBlockReplay(t *testing.T) {
 		t.Fatal("original batch mutated")
 	}
 	var stored []byte
-	if err := d.Pool.QueryRow(ctx, `SELECT digest FROM traffic_batches WHERE node_id=$1 AND batch_id=$2`, b.NodeID, b.BatchID).Scan(&stored); err != nil || !bytes.Equal(stored, digest[:]) {
+	if err := d.Pool.QueryRow(ctx, `SELECT digest FROM traffic_batches WHERE node_id=$1 AND batch_id=$2`, b.NodeID, b.BatchID).Scan(&stored); err != nil ||
+		!bytes.Equal(stored, digest[:]) {
 		t.Fatalf("digest: %x %v", stored, err)
 	}
 	var up, charge int64
-	if err := d.Pool.QueryRow(ctx, `SELECT uplink_bytes,charged_bytes FROM account_exit_usage WHERE account_id=$1 AND exit_id='block'`, b.Samples[0].AccountID).Scan(&up, &charge); err != nil || up != 10 || charge != 0 {
+	if err := d.Pool.QueryRow(ctx, `SELECT uplink_bytes,charged_bytes FROM account_exit_usage WHERE account_id=$1 AND exit_id='block'`, b.Samples[0].AccountID).Scan(&up, &charge); err != nil ||
+		up != 10 ||
+		charge != 0 {
 		t.Fatalf("usage: %d %d %v", up, charge, err)
 	}
 	var exists bool
-	if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM quota_exit_membership WHERE exit_id IN ('block','exit-ping-block'))`).Scan(&exists); err != nil || exists {
+	if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM quota_exit_membership WHERE exit_id IN ('block','exit-ping-block'))`).Scan(&exists); err != nil ||
+		exists {
 		t.Fatalf("membership: %v %v", exists, err)
 	}
 	for _, tc := range []struct {
@@ -70,7 +82,8 @@ func TestPingBlockReplay(t *testing.T) {
 				t.Fatal("record accepted unsafe route")
 			}
 			var exists bool
-			if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM traffic_batches WHERE batch_id=$1)`, bad.BatchID).Scan(&exists); err != nil || exists {
+			if err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM traffic_batches WHERE batch_id=$1)`, bad.BatchID).Scan(&exists); err != nil ||
+				exists {
 				t.Fatalf("identity persisted: %v %v", exists, err)
 			}
 		})
@@ -93,7 +106,9 @@ func TestReplayRequiresPhysicalMembershipWithoutVultr(t *testing.T) {
 	exit := uuid.NewString()
 	b := runtimestate.TrafficBatch{
 		Version: runtimestate.TrafficBatchV1, NodeID: uuid.NewString(), BatchID: uuid.NewString(), CollectedAt: time.Now().UTC(),
-		Samples: []runtimestate.Sample{{AccountID: uuid.NewString(), ExitID: exit, ExitTag: "to-exit-" + exit, UplinkBytes: 3, ChargeTotalBytes: 7}},
+		Samples: []runtimestate.Sample{
+			{AccountID: uuid.NewString(), ExitID: exit, ExitTag: "to-exit-" + exit, UplinkBytes: 3, ChargeTotalBytes: 7},
+		},
 	}
 	check := func(wantOK bool) {
 		t.Helper()

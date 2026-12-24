@@ -395,15 +395,9 @@ func (c Client) CompleteRecoveryFence(ctx context.Context, completion SignedReco
 	return errors.New("recovery_completion_unsupported")
 }
 
-// Execute also has direct callers. Under a provisioned anchor it must either
-// participate in the existing worker lease or hold its own infrastructure lock.
+// Execute also has direct callers. Even without a provisioned recovery anchor,
+// it must participate in the worker lease or acquire a locally admitted lock.
 func recoveryExecutionAdmission(ctx context.Context, directory string) (func(), error) {
-	// Avoid changing direct Execute's behavior without provisioned trust/state.
-	_, aerr := os.Lstat(filepath.Join(directory, "recovery-anchor.json"))
-	_, jerr := os.Lstat(filepath.Join(directory, "recovery-fence.json"))
-	if os.IsNotExist(aerr) && os.IsNotExist(jerr) {
-		return func() {}, nil
-	}
 	lease, leased := ctx.Value(operationLeaseKey{}).(*operationLease)
 	if leased {
 		lease.run.Lock()
@@ -421,9 +415,13 @@ func recoveryExecutionAdmission(ctx context.Context, directory string) (func(), 
 			lease.run.Unlock()
 			return nil, errRecoveryFenced
 		}
+		if err := localLifecycleAdmission(directory); err != nil {
+			lease.run.Unlock()
+			return nil, err
+		}
 		return func() { lease.run.Unlock() }, nil
 	}
-	lock, err := controllerLock(filepath.Join(directory, "infrastructure.lock"))
+	lock, err := localInfrastructureLock(directory)
 	if err != nil {
 		return nil, err
 	}

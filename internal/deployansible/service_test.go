@@ -302,6 +302,58 @@ func TestLifecycleRetirementDispatchAuthorization(t *testing.T) {
 	}
 }
 
+func TestLivePingExclusiveAdmissionFailsClosed(t *testing.T) {
+	root := lifecycleTestDirectory(t)
+	gate, err := openLifecycleGate(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.close()
+	const id = "11111111-2222-3333-4444-555555555555"
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(root, "controller.sock"), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close() //nolint:errcheck
+	for _, action := range []string{"live-ping-exclusive-admission-v2", "live-ping-release-status", "live-ping-release"} {
+		done := make(chan Response, 1)
+		go func() {
+			conn, err := listener.AcceptUnix()
+			if err != nil {
+				done <- Response{Code: "accept_failed"}
+				return
+			}
+			defer conn.Close() //nolint:errcheck
+			done <- handleConnection(conn, root, uint32(os.Geteuid()), gate)
+		}()
+		conn, err := net.DialUnix("unix", nil, listener.Addr().(*net.UnixAddr))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = sendRequest(conn, []byte(`{"action":"`+action+`","id":"`+id+`"}`+"\n"), nil)
+		if err != nil {
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+		select {
+		case result := <-done:
+			want := "live_ping_legacy_dispatch_exclusion_unverified"
+			if os.Geteuid() != 0 {
+				want = "controller_access_denied"
+			}
+			if result.Code != want || result.State != "" {
+				t.Fatal(action, result)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("broker response timed out")
+		}
+		_ = conn.Close()
+	}
+	if gate.blocked() || gate.current.ID != "" {
+		t.Fatal("capability query mutated lifecycle")
+	}
+}
+
 func readProjectedFixture(t *testing.T, directory string) Response {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(directory, "receipt.json"))

@@ -446,6 +446,14 @@ func handleConnection(conn *net.UnixConn, state string, allowedUID uint32, gate 
 		return Response{State: "ready"}
 	}
 	switch message.Action {
+	case "live-ping-release-status", "live-ping-release", "live-ping-exclusive-admission-v2":
+		if uid != 0 {
+			return Response{Code: "controller_access_denied"}
+		}
+		// Neither the receipt nor a free flock excludes older independent root
+		// dispatchers. Do not advertise the stronger contract or allow the old
+		// rollout client to acquire/release based on the obsolete status API.
+		return Response{Code: "live_ping_legacy_dispatch_exclusion_unverified"}
 	case "lease-supersede":
 		if uid != 0 {
 			return Response{Code: "controller_access_denied"}

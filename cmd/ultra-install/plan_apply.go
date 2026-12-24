@@ -16,7 +16,7 @@ import (
 	"github.com/NikitaDmitryuk/ultra/internal/installplan"
 )
 
-func applyPlanN(p *installplan.InstallPlan, format string) {
+func applyPlanN(p *installplan.InstallPlan, format string, staging ...bool) {
 	exitOnErr("bootstrap plan", installplan.ValidateBootstrapPlan(p))
 	if p.Secrets.DatabaseDumpFile != "" {
 		exitOnErr("local database dump preflight", installplan.VerifyDatabaseDump(p.Secrets.DatabaseDumpFile, p.Secrets.DatabaseDumpSHA256))
@@ -45,6 +45,9 @@ func applyPlanN(p *installplan.InstallPlan, format string) {
 	ctx, releaseReservation, err := deployansible.ImportReplacementReservation(ctx, stateRoot)
 	exitOnErr("replacement reservation handoff", err)
 	defer releaseReservation()
+	if len(staging) != 0 && staging[0] {
+		exitOnErr("exit ping staging requires replacement handoff", deployansible.RequireReplacementHandoff(ctx))
+	}
 
 	planRoot := filepath.Join(stateRoot, "bootstrap-"+hex.EncodeToString(planHash[:]))
 	exitOnErr("private bootstrap state", ensurePrivateBootstrapDirectory(stateRoot))

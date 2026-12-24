@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/NikitaDmitryuk/ultra/internal/config"
+	"github.com/NikitaDmitryuk/ultra/internal/exits"
 	"github.com/NikitaDmitryuk/ultra/internal/proxy"
 )
 
@@ -33,7 +34,7 @@ func TestReplacementPingTransactionGatesAndRollback(t *testing.T) {
 		name, fail string
 		want       []string
 	}{
-		{"success", "", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "publish:0", "primary-after-bootstrap", "completed", "release"}},
+		{"success", "", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "publish:0", "primary-after-bootstrap", "release"}},
 		{"uncertain stage", "stage:0", []string{"stage:0", "stop-stage:0", "disable:0", "release"}},
 		{"snapshot changed after drain", "verify:1", []string{"stage:0", "verify:1", "stop-stage:0", "disable:0", "release"}},
 		{"uncertain update", "update:1", []string{"stage:0", "verify:1", "update:1", "stop-stage:0", "disable:0", "rollback:1", "release"}},
@@ -41,8 +42,7 @@ func TestReplacementPingTransactionGatesAndRollback(t *testing.T) {
 		{"snapshot changed before publish", "verify:2", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "stop-stage:0", "disable:0", "rollback:1", "release"}},
 		{"uncertain publication", "publish:0", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "publish:0", "stop-stage:0", "disable:0", "rollback:1", "release"}},
 		{"post-publication primary failed", "primary-after-bootstrap", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "publish:0", "primary-after-bootstrap", "stop-stage:0", "disable:0", "rollback:1", "release"}},
-		{"completion checkpoint failed", "completed", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "publish:0", "primary-after-bootstrap", "completed", "stop-stage:0", "disable:0", "rollback:1", "release"}},
-		{"uncertain commit release", "release", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "publish:0", "primary-after-bootstrap", "completed", "release"}},
+		{"uncertain commit release", "release", []string{"stage:0", "verify:1", "update:1", "probe:0", "probe:1", "verify:2", "publish:0", "primary-after-bootstrap", "release"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			binding := strings.Repeat("a", 64)
@@ -56,9 +56,15 @@ func TestReplacementPingTransactionGatesAndRollback(t *testing.T) {
 				}
 				return nil
 			}
-			err := finishReplacementPingTransaction(context.Background(), rollout, t.TempDir(),
+			state := t.TempDir()
+			err := finishReplacementPingTransaction(context.Background(), rollout, state,
 				func(context.Context) error { checks++; return invoke(fmt.Sprintf("verify:%d", checks)) },
 				func(_ context.Context, mode string, index int) ([]byte, error) {
+					if mode == "stage" || mode == "update" {
+						if err := checkReplacementPingRecovery(state); err == nil {
+							t.Fatalf("takeover admitted during %s", mode)
+						}
+					}
 					if err := invoke(fmt.Sprintf("%s:%d", mode, index)); err != nil {
 						return nil, err
 					}
@@ -69,7 +75,7 @@ func TestReplacementPingTransactionGatesAndRollback(t *testing.T) {
 					if err := invoke("primary-after-bootstrap"); err != nil {
 						return err
 					}
-					return invoke("completed")
+					return nil
 				},
 			)
 			if (err == nil) != (tc.fail == "") {
@@ -78,7 +84,120 @@ func TestReplacementPingTransactionGatesAndRollback(t *testing.T) {
 			if !reflect.DeepEqual(calls, tc.want) {
 				t.Fatalf("calls = %v, want %v", calls, tc.want)
 			}
+			for _, file := range []string{"exit-ping-publication-confirmed.json", "exit-ping-completed.json"} {
+				_, statErr := os.Stat(filepath.Join(state, file))
+				want := tc.fail == "" || (tc.fail == "release" && file == "exit-ping-publication-confirmed.json")
+				if (statErr == nil) != want {
+					t.Fatalf("%s present=%v, want %v (error %v)", file, statErr == nil, want, statErr)
+				}
+			}
+			if tc.fail == "release" {
+				if err := checkReplacementPingRecovery(state); err == nil {
+					t.Fatal("retry admitted after uncertain release")
+				}
+			}
+			if tc.fail != "release" {
+				if _, err := os.Stat(filepath.Join(state, "exit-ping-publication-pending.json")); !os.IsNotExist(err) {
+					t.Fatalf("pending marker not removed: %v", err)
+				}
+			}
 		})
+	}
+}
+
+func TestReplacementPingCrashRecoveryBarrier(t *testing.T) {
+	for _, name := range []string{"exit-ping-publication-pending.json", "exit-ping-publication-confirmed.json"} {
+		t.Run(name, func(t *testing.T) {
+			state := t.TempDir()
+			if err := checkReplacementPingRecovery(state); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(state, name), []byte("fixture"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := checkReplacementPingRecovery(state); err == nil {
+				t.Fatal("crash recovery admitted")
+			}
+		})
+	}
+}
+
+func TestReplacementPingUncertainPublicationCleanupRetainsBarrier(t *testing.T) {
+	state := t.TempDir()
+	rollout := &replacementPingRollout{Binding: strings.Repeat("a", 64), Nodes: []replacementPingRoute{{}}}
+	err := finishReplacementPingTransaction(context.Background(), rollout, state,
+		func(context.Context) error { return nil },
+		func(_ context.Context, mode string, _ int) ([]byte, error) {
+			if mode == "publish" || mode == "disable" {
+				return nil, errors.New("uncertain")
+			}
+			return nil, nil
+		},
+		func(context.Context) error { t.Fatal("release after unverified cleanup"); return nil },
+		func() error { return nil },
+	)
+	if err == nil || checkReplacementPingRecovery(state) == nil {
+		t.Fatal("uncertain cleanup did not retain recovery barrier", err)
+	}
+}
+
+func TestReplacementPingEarlyUncertainCleanupRetainsBarrier(t *testing.T) {
+	for _, tc := range []struct{ fail, cleanup string }{{"stage", "stop-stage"}, {"update", "rollback"}} {
+		t.Run(tc.fail, func(t *testing.T) {
+			state := t.TempDir()
+			rollout := &replacementPingRollout{Binding: strings.Repeat("a", 64), Nodes: []replacementPingRoute{{Retained: true}}}
+			err := finishReplacementPingTransaction(context.Background(), rollout, state,
+				func(context.Context) error { return nil },
+				func(_ context.Context, mode string, _ int) ([]byte, error) {
+					if mode == tc.fail || mode == tc.cleanup {
+						return nil, errors.New("uncertain")
+					}
+					return nil, nil
+				},
+				func(context.Context) error { t.Fatal("release after unverified cleanup"); return nil },
+				func() error { return nil },
+			)
+			if err == nil || checkReplacementPingRecovery(state) == nil {
+				t.Fatal("takeover admitted after uncertain cleanup", err)
+			}
+		})
+	}
+}
+
+func TestReplacementCompletionAfterRelease(t *testing.T) {
+	for _, releaseFails := range []bool{false, true} {
+		var events []string
+		steps := replacementSteps{
+			Checkpoint:        func(stage string) error { events = append(events, stage); return nil },
+			Observe:           func(context.Context) (replacementPrimary, error) { return replacementPrimary{}, nil },
+			PrepareSSH:        func(context.Context, replacementTarget) error { return nil },
+			PreparePrimarySSH: func(context.Context) error { return nil },
+			Sessions:          func(context.Context, replacementTarget) error { return nil },
+			PrimarySessions:   func(context.Context) error { return nil },
+			Quiescent:         func(context.Context, replacementTarget) error { return nil },
+			PrimaryQuiescent:  func(context.Context) error { return nil },
+			Clean:             func(context.Context, replacementTarget, []exits.BootstrapEntry) error { return nil },
+			RetireJournal:     func() error { return nil },
+			Bootstrap:         func(context.Context) error { return nil },
+			Finalize: func(_ context.Context, verify func() error) error {
+				if err := verify(); err != nil {
+					return err
+				}
+				events = append(events, "release")
+				if releaseFails {
+					return errors.New("release response lost")
+				}
+				return nil
+			},
+		}
+		err := executeProductionReplacement(context.Background(), nil, replacementPrimary{}, steps)
+		if (err != nil) != releaseFails {
+			t.Fatalf("releaseFails=%v: %v", releaseFails, err)
+		}
+		joined := strings.Join(events, ",")
+		if strings.Contains(joined, "completed") == releaseFails || (!releaseFails && !strings.HasSuffix(joined, "release,completed")) {
+			t.Fatalf("releaseFails=%v stages/output: %s", releaseFails, joined)
+		}
 	}
 }
 

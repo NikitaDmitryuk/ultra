@@ -313,6 +313,28 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(audit['records'], result['records'])
         self.assertEqual(completed.stat().st_mode & 0o777, 0o600)
 
+    def test_operator_refuses_pending_release_with_free_lock(self):
+        stage, _, _, _ = self.frozen_fixture()
+        operation = self.payload['operation']
+        for directory in (self.root, self.root / 'operator'):
+            with self.subTest(directory=directory):
+                journal = directory / 'lifecycle.json'
+                receipt = directory / ('lifecycle-live-ping-release-' + operation + '.json')
+                journal.write_bytes(helper.canonical({'id': operation, 'phase': 'applying'}))
+                journal.chmod(0o600)
+                receipt.write_bytes(helper.canonical({'id': operation, 'phase': 'released'}))
+                receipt.chmod(0o600)
+                with patch.object(helper.subprocess, 'run') as run:
+                    with self.assertRaisesRegex(ValueError, 'lifecycle_release_pending'):
+                        helper.operator(stage)
+                    run.assert_not_called()
+                journal.unlink()
+                with patch.object(helper.subprocess, 'run') as run:
+                    with self.assertRaisesRegex(ValueError, 'lifecycle_journal_invalid'):
+                        helper.operator(stage)
+                    run.assert_not_called()
+                receipt.unlink()
+
     def test_timeout_after_commit_reconciles_exact_intent_and_completion(self):
         stage, job, mode, save = self.frozen_fixture()
         originals = {path: path.read_bytes() for path in stage.parent.rglob('*.json')}

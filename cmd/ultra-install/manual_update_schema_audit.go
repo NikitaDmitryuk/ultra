@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"github.com/NikitaDmitryuk/ultra/internal/installplan"
+	"github.com/NikitaDmitryuk/ultra/internal/operatorssh"
 )
 
 type manualUpdateSchemaAudit struct {
@@ -74,10 +75,10 @@ func readManualUpdateSchemaAudit(
 ) ([]manualUpdateSchemaAudit, error) {
 	results := make([]manualUpdateSchemaAudit, 0, len(hosts))
 	for i, host := range hosts {
-		raw, err := host.call(ctx, plan,
-			[]string{"python3", "-c", manualUpdateSchemaAuditProgram, "/etc/ultra-relay/spec.json"}, nil, false)
+		raw, err := host.callSchemaAudit(ctx, plan,
+			[]string{"python3", "-c", manualUpdateSchemaAuditProgram, "/etc/ultra-relay/spec.json"})
 		if err != nil {
-			return nil, fmt.Errorf("active schema audit failed for %s %d", host.role, i+1)
+			return nil, manualUpdateSchemaAuditError(host.role, i+1, err)
 		}
 		var result manualUpdateSchemaAudit
 		if json.Unmarshal(raw, &result) != nil || result.Role != expectedSchemaAuditRole(host.role) ||
@@ -88,6 +89,41 @@ func readManualUpdateSchemaAudit(
 		results = append(results, result)
 	}
 	return results, nil
+}
+
+func manualUpdateSchemaAuditError(role string, index int, err error) error {
+	switch role {
+	case "bridge", "exit", "managed exit":
+	default:
+		role = "node"
+	}
+	var sshErr *operatorssh.Error
+	if errors.As(err, &sshErr) && sshErr != nil {
+		return fmt.Errorf("active schema audit failed for %s %d: %s", role, index, sshErr.Error())
+	}
+	var managedErr managedAuditFailure
+	if errors.As(err, &managedErr) {
+		switch managedErr {
+		case "managed_preflight_failed",
+			"managed_key_trust_failed",
+			"managed_pins_trust_failed",
+			"managed_exact_pins_failed",
+			"managed_ssh_or_command_failed",
+			"managed_operation_pins_other_failed",
+			"managed_operation_pins_keygen_exception",
+			"managed_operation_pins_keygen_nonzero",
+			"managed_operation_pins_empty",
+			"managed_operation_pins_entry_rejected",
+			"managed_fallback_pins_prepare_failed",
+			"managed_fallback_pins_other_failed",
+			"managed_fallback_pins_keygen_exception",
+			"managed_fallback_pins_keygen_nonzero",
+			"managed_fallback_pins_empty",
+			"managed_fallback_pins_entry_rejected":
+			return fmt.Errorf("active schema audit failed for %s %d: %s", role, index, managedErr)
+		}
+	}
+	return fmt.Errorf("active schema audit failed for %s %d: unknown failure", role, index)
 }
 
 func expectedSchemaAuditRole(role string) string {

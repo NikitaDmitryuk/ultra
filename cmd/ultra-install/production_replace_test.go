@@ -742,6 +742,14 @@ reject({'ActiveState':'active','SubState':'running','MainPID':'123'},'replacemen
 reject({'ControlGroup':'/system.slice/ssh.service'},'replacement_fence_cgroup_unsupported')
 reject({},'replacement_fence_cgroup_not_empty',[12])
 reject({},'replacement_fence_cgroup_unavailable',['12'])
+for pids in (None, [0], [-1], [True], [1.5]):
+ p=dict(base)
+ try:fence_admit_unit(name,p,pids,managed)
+ except ValueError as e:assert str(e)=='replacement_fence_cgroup_unavailable',(pids,str(e))
+ else:raise AssertionError(('invalid cgroup accepted',pids))
+reject({'LoadState':'error'},'replacement_fence_unit_load_unsupported')
+reject({'ControlPID':'123'},'replacement_fence_unit_not_idle')
+reject({'SubState':'running'},'replacement_fence_unit_not_idle')
 reject({},'replacement_fence_unit_unknown',units=set())
 p=dict(base);del p['ExecStop']
 try:fence_admit_unit(name,p,[],managed)

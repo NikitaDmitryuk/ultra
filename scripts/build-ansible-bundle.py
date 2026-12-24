@@ -34,6 +34,8 @@ def download_age(architecture):
             raise ValueError('cached official age archive missing: ' + architecture)
         raw = cached.read_bytes()
     else:
+        if os.environ.get('ULTRA_BUILD_OFFLINE') == '1':
+            raise ValueError('offline build requires ULTRA_AGE_ARCHIVE_DIR')
         url = f'https://github.com/FiloSottile/age/releases/download/{AGE_VERSION}/{age_name(architecture)}'
         with urllib.request.urlopen(url, timeout=120) as response:
             raw = response.read(32 * 1024 * 1024 + 1)

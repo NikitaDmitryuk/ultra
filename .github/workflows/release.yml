@@ -92,4 +92,10 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/publish-release.py --repository "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --directory release-upload
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          [ -n "$MINISIGN_SECRET_KEY" ] || exit 1
+          umask 077
+          trap 'rm -f minisign.key' EXIT
+          printf '%s' "$MINISIGN_SECRET_KEY" > minisign.key
+          python3 scripts/publish-release.py --repository "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --directory release-upload --workflow .github/workflows/release.yml --secret-key minisign.key
